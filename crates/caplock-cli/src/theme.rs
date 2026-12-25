@@ -1,7 +1,23 @@
 //! Obsidian-Cyan Vault terminal theme (`owo-colors`) and structured output helpers.
 
+use std::fmt;
+
 use owo_colors::OwoColorize as _;
 use serde::Serialize;
+
+/// Sentinel error indicating that a command already rendered its final error/JSON payload
+/// (e.g., `audit-mcp --fail-on-findings --json` or a rejected `revoke --json`) so `main`
+/// should exit non-zero without printing a second JSON document or duplicate error banner.
+#[derive(Debug)]
+pub struct AlreadyReportedError;
+
+impl fmt::Display for AlreadyReportedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("command failed after reporting structured output")
+    }
+}
+
+impl std::error::Error for AlreadyReportedError {}
 
 /// Terminal styling context for the Obsidian-Cyan Vault CLI theme.
 #[derive(Debug, Clone, Copy)]

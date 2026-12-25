@@ -100,7 +100,7 @@ All Tier-2/3 mutating, secret-touching, or external-egress tool invocations requ
   "permit_id": "0194b8f5-9012-7b11-88c3-9a01f2d34e55",
   "ibct_digest": "blake3:44f9e81c...",
   "agent_checksum": "blake3:c3d4...",
-  "call_digest": "sha256(JCS(target_uri || tool_name || canonical_args))",
+  "call_digest": "sha256:JCS(target_uri, tool_name, canonical_args, agent_checksum, nonce, exp)",
   "tool_manifest_hash": "blake3:91d4f2...5c81",
   "taint_state": {
     "confidentiality_mask": "0x00000000",
@@ -121,7 +121,7 @@ All Tier-2/3 mutating, secret-touching, or external-egress tool invocations requ
 ```
 
 ### Verification Rules
-1. `call_digest` MUST equal `SHA-256(RFC8785_JCS(target_uri || tool_name || canonical_args))` — any parameter substitution after permit minting triggers `EBDP_SUBSTITUTION` and fires `ContainmentTrigger/v1`.
+1. `call_digest` MUST equal `SHA-256(RFC8785_JCS({agent_checksum, canonical_args, exp, nonce, target_uri, tool_name}))` — any parameter substitution after permit minting triggers `EBDP_SUBSTITUTION` and fires `ContainmentTrigger/v1`.
 2. `permit_id` and `nonce` MUST be absent from the proxy's replay ring buffer and inserted atomically before forwarding.
 3. `now <= exp` and `epoch_watermark.tenant_epoch` MUST not be superseded by an active revocation covering `branch_prefix`.
 
@@ -141,7 +141,7 @@ Every data value, tool response, and agent context carries a deterministic label
   - `0x0004` — `INT_DB` (Authenticated internal database / structured internal service)
   - `0x0008` — `UNTRUSTED` (External web, email, GitHub issues, third-party RAG, unpinned MCP)
   - `0x8000` — `TAINT_VIOLATION` (Explicitly poisoned / quarantined flow)
-  - Join operation: bitwise OR / maximum degradation ($I_1 \sqcup I_2 = \max(I_1, I_2)$).
+  - Join operation: bitwise OR ($I_1 \sqcup I_2 = I_1 \mid I_2$), with effective integrity determined by the highest-degradation bit set (unknown high bits `0x0010..=0x4000` fail-closed as `UNTRUSTED`).
 
 ### 4.2 Hard Context Split Invariant (Anti-Confused-Deputy Law)
 

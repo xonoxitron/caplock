@@ -32,7 +32,7 @@ use caplock_proxy::{
     HEADER_AGENT_CHECKSUM, HEADER_ARG_TAINT_I, HEADER_CAPTOKEN, HEADER_EBDP, HEADER_EPOCH_PREFIX,
     HEADER_ESTIMATED_COST_MICROUSD, HEADER_MANIFEST_DIGEST, HEADER_MCP_SERVER,
     HEADER_SPEND_MICROUSD, HEADER_SPIFFE_ID, HEADER_TAINT_C, HEADER_TAINT_I, HEADER_TARGET_URI,
-    HEADER_TOOL, HEADER_UPSTREAM, OCSF_CLASS_API_ACTIVITY, RECEIPT_REF_HEADER_NAME,
+    HEADER_TOOL, HEADER_UPSTREAM, MAX_BODY_BYTES, OCSF_CLASS_API_ACTIVITY, RECEIPT_REF_HEADER_NAME,
 };
 use caplock_taint::{
     parse_http_header, parse_w3c_baggage, IntegrityLevel, ProgentRule, SinkClass, TaintLabel,
@@ -1486,15 +1486,20 @@ async fn scenario_9_live_mcp_auditor_and_forward_proxy_cap_lease_partition() {
     )
     .expect("proxy state");
     let agent_checksum = state.load_trust_bundle(&bundle).expect("load bundle");
-    state.register_taint_rule(ProgentRule {
-        tool_pattern: "GET /status".to_string(),
-        sink_class: SinkClass::ReadOnlyInternal,
-        max_allowed_taint_c: TAINT_C_CLEAN,
-        required_min_integrity: IntegrityLevel::Signed,
-        requires_ebdp: false,
-        max_calls_per_session: Some(100),
-        max_payload_bytes: Some(4096),
-    });
+    for pattern in [
+        "GET /status".to_string(),
+        format!("{}/status", upstream.base_url),
+    ] {
+        state.register_taint_rule(ProgentRule {
+            tool_pattern: pattern,
+            sink_class: SinkClass::ReadOnlyInternal,
+            max_allowed_taint_c: TAINT_C_CLEAN,
+            required_min_integrity: IntegrityLevel::Signed,
+            requires_ebdp: false,
+            max_calls_per_session: Some(100),
+            max_payload_bytes: Some(4096),
+        });
+    }
 
     let t0_ms = 1_798_235_000_000_u64;
     state.set_clock_override_ms(Some(t0_ms));
@@ -1956,15 +1961,20 @@ async fn scenario_13_bounded_upstream_body_and_uds_0600_and_slowloris_shutdown()
         ProxyMode::Enforce,
     ))
     .expect("state");
-    state.register_taint_rule(ProgentRule {
-        tool_pattern: "GET /oversized".to_string(),
-        sink_class: SinkClass::ReadOnlyInternal,
-        max_allowed_taint_c: TAINT_C_CLEAN,
-        required_min_integrity: IntegrityLevel::Signed,
-        requires_ebdp: false,
-        max_calls_per_session: Some(10),
-        max_payload_bytes: Some(4096),
-    });
+    for pattern in [
+        "GET /oversized".to_string(),
+        format!("{}/oversized", upstream.base_url),
+    ] {
+        state.register_taint_rule(ProgentRule {
+            tool_pattern: pattern,
+            sink_class: SinkClass::ReadOnlyInternal,
+            max_allowed_taint_c: TAINT_C_CLEAN,
+            required_min_integrity: IntegrityLevel::Signed,
+            requires_ebdp: false,
+            max_calls_per_session: Some(10),
+            max_payload_bytes: Some(4096),
+        });
+    }
 
     let proxy = CaplockProxy::new(Arc::clone(&state))
         .bind_and_serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -2008,4 +2018,1228 @@ async fn scenario_13_bounded_upstream_body_and_uds_0600_and_slowloris_shutdown()
         .expect("proxy shutdown must not hang on idle UDS slowloris peer");
 
     upstream.stop();
+}
+
+#[tokio::test]
+async fn scenario_14_concurrent_32_llm_calls_against_ten_cent_cap_and_malformed_cost_hints() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let control_sock = tmp.path().join("control.sock");
+    let trigger_sock = tmp.path().join("trigger.sock");
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_clone = Arc::clone(&hit_count);
+    let llm_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let hits = Arc::clone(&hit_clone);
+            async move {
+                // Brief async delay widens overlap across all 32 in-flight HTTP calls
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                hits.fetch_add(1, Ordering::AcqRel);
+                Json(json!({
+                    "id": "chatcmpl-race",
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 100,
+                        "cost_microusd": 20_000
+                    }
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let upstream_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let (up_tx, mut up_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, llm_router)
+            .with_graceful_shutdown(async move {
+                let _ = up_rx.wait_for(|&v| v).await;
+            })
+            .await;
+    });
+
+    let cfg = base_proxy_config(
+        &upstream_url,
+        &control_sock,
+        &trigger_sock,
+        ProxyMode::Enforce,
+    )
+    .with_default_spend_limit(SpendLimit::from_usd(0.10).expect("$0.10 cap"));
+    let state = ProxyState::new(cfg).expect("state");
+    state
+        .vault
+        .insert_bearer("openai", "sk-vaulted-race-key-000001");
+
+    let proxy = CaplockProxy::new(Arc::clone(&state))
+        .bind_and_serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind proxy");
+
+    let now_sec = state.now_unix_sec();
+    let mandate_root = 0x0194_b8f2_7c99_0000_u64;
+    let tok = mint_test_captoken(
+        mandate_root,
+        "blake3:chk-race",
+        &["llm:openai:gpt-5"],
+        0.10,
+        now_sec,
+    )
+    .encode_base64url()
+    .expect("tok");
+
+    let client = reqwest::Client::new();
+
+    // Malformed X-Caplock-Estimated-Cost-Microusd hints MUST be rejected with 400 BAD_REQUEST!
+    for bad_hint in [
+        "-50",
+        "NaN",
+        "12.5",
+        "not-a-number",
+        "999999999999999999999999999",
+    ] {
+        let bad = client
+            .post(format!("{}/v1/chat/completions", proxy.base_url()))
+            .header(HEADER_CAPTOKEN, &tok)
+            .header(HEADER_ESTIMATED_COST_MICROUSD, bad_hint)
+            .json(&json!({ "model": "gpt-5", "messages": [] }))
+            .send()
+            .await
+            .expect("bad hint");
+        assert_eq!(
+            bad.status(),
+            StatusCode::BAD_REQUEST,
+            "malformed cost hint `{bad_hint}` must return 400"
+        );
+    }
+
+    // Fire 32 concurrent HTTP calls across 8 rotating 16-bit branches under same 48-bit mandate root!
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..32_u64 {
+        let cli = client.clone();
+        let url = format!("{}/v1/chat/completions", proxy.base_url());
+        let token_hdr = tok.clone();
+        let branch_hex = format_epoch_prefix(mandate_root | ((i % 8) + 1));
+        set.spawn(async move {
+            let resp = cli
+                .post(url)
+                .header(HEADER_CAPTOKEN, token_hdr)
+                .header(HEADER_EPOCH_PREFIX, branch_hex)
+                .header(HEADER_ESTIMATED_COST_MICROUSD, "20000")
+                .json(&json!({ "model": "gpt-5", "messages": [{ "role": "user", "content": "race" }] }))
+                .send()
+                .await
+                .expect("concurrent llm");
+            resp.status()
+        });
+    }
+
+    let mut ok = 0_usize;
+    let mut throttled = 0_usize;
+    while let Some(res) = set.join_next().await {
+        match res.expect("join") {
+            StatusCode::OK => ok += 1,
+            StatusCode::TOO_MANY_REQUESTS => throttled += 1,
+            other => panic!("unexpected HTTP status in concurrent spend race: {other}"),
+        }
+    }
+
+    assert_eq!(ok, 5, "exact $0.10 cap allows only 5 x $0.02 requests");
+    assert_eq!(throttled, 27, "all remaining 27 requests must hit 429");
+    assert_eq!(hit_count.load(Ordering::Acquire), 5);
+    let mandate_snap = state
+        .spend_ledger
+        .mandate_snapshot(mandate_root)
+        .expect("mandate snap");
+    assert_eq!(mandate_snap.spent_microusd, 100_000);
+    assert!(mandate_snap.spent_microusd <= 100_000);
+
+    proxy.shutdown().await;
+    let _ = up_tx.send(true);
+}
+
+#[tokio::test]
+async fn scenario_15_exact_max_body_bytes_boundary_on_requests_and_streaming_responses() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let control_sock = tmp.path().join("control.sock");
+    let trigger_sock = tmp.path().join("trigger.sock");
+
+    // 1. Axum upstream for exact request-body MAX_BODY_BYTES tests
+    let up_router = Router::new()
+        .route(
+            "/echo-len",
+            post(|body: bytes::Bytes| async move { Json(json!({ "len": body.len() })) }),
+        )
+        .route(
+            "/mcp",
+            post(|body: bytes::Bytes| async move {
+                Json(json!({ "jsonrpc": "2.0", "id": 1, "result": { "len": body.len() } }))
+            }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES + 1024));
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let upstream_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let (up_tx, mut up_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, up_router)
+            .with_graceful_shutdown(async move {
+                let _ = up_rx.wait_for(|&v| v).await;
+            })
+            .await;
+    });
+
+    // 2. Raw HTTP/1.1 Transfer-Encoding: chunked streaming server (no Content-Length header!)
+    let chunk_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind chunked");
+    let chunk_url = format!("http://{}", chunk_listener.local_addr().expect("addr"));
+    let (chk_tx, mut chk_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = chk_rx.wait_for(|&v| v) => break,
+                accepted = chunk_listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            loop {
+                                let mut hdr = String::new();
+                                if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                                    break;
+                                }
+                            }
+                            let total_len = if req_line.contains("/stream-over") {
+                                MAX_BODY_BYTES + 1
+                            } else {
+                                MAX_BODY_BYTES
+                            };
+                            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            if w.write_all(header.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let chunk = vec![b'X'; 64 * 1024];
+                            let mut remaining = total_len;
+                            while remaining > 0 {
+                                let n = remaining.min(chunk.len());
+                                let size_line = format!("{n:x}\r\n");
+                                if w.write_all(size_line.as_bytes()).await.is_err()
+                                    || w.write_all(&chunk[..n]).await.is_err()
+                                    || w.write_all(b"\r\n").await.is_err()
+                                {
+                                    return;
+                                }
+                                remaining -= n;
+                            }
+                            let _ = w.write_all(b"0\r\n\r\n").await;
+                            let _ = w.flush().await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let cfg = base_proxy_config(
+        &upstream_url,
+        &control_sock,
+        &trigger_sock,
+        ProxyMode::Enforce,
+    )
+    .with_forward_proxy(true, vec![chunk_url.clone()]);
+    let state = ProxyState::new(cfg).expect("state");
+    for pat in [
+        "POST /echo-len".to_string(),
+        "GET /stream-exact".to_string(),
+        "GET /stream-over".to_string(),
+        "mcp://default/*".to_string(),
+        format!("{upstream_url}/*"),
+        format!("{chunk_url}/*"),
+    ] {
+        state.register_taint_rule(ProgentRule {
+            tool_pattern: pat,
+            sink_class: SinkClass::ReadOnlyInternal,
+            max_allowed_taint_c: TAINT_C_CLEAN,
+            required_min_integrity: IntegrityLevel::Signed,
+            requires_ebdp: false,
+            max_calls_per_session: Some(100),
+            max_payload_bytes: Some(MAX_BODY_BYTES + 1024),
+        });
+    }
+
+    let proxy = CaplockProxy::new(Arc::clone(&state))
+        .bind_and_serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind proxy");
+
+    let now_sec = state.now_unix_sec();
+    let tok = mint_test_captoken(
+        0x0194_b8f2_7c55_0001,
+        "blake3:chk-body",
+        &[
+            "POST /echo-len",
+            "GET /stream-exact",
+            "GET /stream-over",
+            "mcp://default/ping",
+        ],
+        10.0,
+        now_sec,
+    )
+    .encode_base64url()
+    .expect("tok");
+    let client = reqwest::Client::new();
+
+    // 1. Exact MAX_BODY_BYTES request on /api/echo-len -> 200 OK
+    let exact_api = client
+        .post(format!("{}/api/echo-len", proxy.base_url()))
+        .header(HEADER_CAPTOKEN, &tok)
+        .body(vec![b'a'; MAX_BODY_BYTES])
+        .send()
+        .await
+        .expect("exact api");
+    assert_eq!(exact_api.status(), StatusCode::OK);
+    let exact_json: Value = exact_api.json().await.expect("exact json");
+    assert_eq!(exact_json["len"], MAX_BODY_BYTES);
+
+    // 2. MAX_BODY_BYTES + 1 request on /api/echo-len -> 413 Payload Too Large!
+    let over_api = client
+        .post(format!("{}/api/echo-len", proxy.base_url()))
+        .header(HEADER_CAPTOKEN, &tok)
+        .body(vec![b'a'; MAX_BODY_BYTES + 1])
+        .send()
+        .await
+        .expect("over api");
+    assert_eq!(over_api.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3. Exact MAX_BODY_BYTES JSON request on /mcp -> 200 OK; MAX_BODY_BYTES + 1 -> 413!
+    let prefix = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"p":""#;
+    let suffix = r#""}}}"#;
+    let pad_len = MAX_BODY_BYTES - prefix.len() - suffix.len();
+    let mut exact_mcp_body = String::with_capacity(MAX_BODY_BYTES);
+    exact_mcp_body.push_str(prefix);
+    exact_mcp_body.push_str(&"z".repeat(pad_len));
+    exact_mcp_body.push_str(suffix);
+    assert_eq!(exact_mcp_body.len(), MAX_BODY_BYTES);
+
+    let exact_mcp = client
+        .post(format!("{}/mcp", proxy.base_url()))
+        .header(HEADER_CAPTOKEN, &tok)
+        .body(exact_mcp_body.clone())
+        .send()
+        .await
+        .expect("exact mcp");
+    assert_eq!(exact_mcp.status(), StatusCode::OK);
+
+    let mut over_mcp_body = exact_mcp_body;
+    over_mcp_body.push(' ');
+    assert_eq!(over_mcp_body.len(), MAX_BODY_BYTES + 1);
+    let over_mcp = client
+        .post(format!("{}/mcp", proxy.base_url()))
+        .header(HEADER_CAPTOKEN, &tok)
+        .body(over_mcp_body)
+        .send()
+        .await
+        .expect("over mcp");
+    assert_eq!(over_mcp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 4. Streaming chunked upstream response (no Content-Length): exact MAX_BODY_BYTES -> 200 OK!
+    let stream_ok = client
+        .get(format!("{}/fwd", proxy.base_url()))
+        .header(HEADER_UPSTREAM, format!("{chunk_url}/stream-exact"))
+        .header(HEADER_CAPTOKEN, &tok)
+        .send()
+        .await
+        .expect("stream exact");
+    assert_eq!(stream_ok.status(), StatusCode::OK);
+    let stream_ok_bytes = stream_ok.bytes().await.expect("stream bytes");
+    assert_eq!(stream_ok_bytes.len(), MAX_BODY_BYTES);
+
+    // 5. Streaming chunked upstream response (no Content-Length): MAX_BODY_BYTES + 1 -> 502 UPSTREAM_FAILURE!
+    let stream_over = client
+        .get(format!("{}/fwd", proxy.base_url()))
+        .header(HEADER_UPSTREAM, format!("{chunk_url}/stream-over"))
+        .header(HEADER_CAPTOKEN, &tok)
+        .send()
+        .await
+        .expect("stream over");
+    assert_eq!(stream_over.status(), StatusCode::BAD_GATEWAY);
+
+    proxy.shutdown().await;
+    let _ = up_tx.send(true);
+    let _ = chk_tx.send(true);
+}
+
+#[tokio::test]
+async fn scenario_16_mcp_jsonrpc_batch_malformed_deep_nesting_and_tool_spoofing_blocked() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let control_sock = tmp.path().join("control.sock");
+    let trigger_sock = tmp.path().join("trigger.sock");
+
+    let upstream = RunningMockUpstream::start().await;
+    let state = ProxyState::new(base_proxy_config(
+        &upstream.base_url,
+        &control_sock,
+        &trigger_sock,
+        ProxyMode::Enforce,
+    ))
+    .expect("state");
+    register_github_read_rule(&state, false);
+
+    let proxy = CaplockProxy::new(Arc::clone(&state))
+        .bind_and_serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+
+    let now_sec = state.now_unix_sec();
+    let tok = mint_test_captoken(
+        0x0194_b8f2_7c66_0001,
+        "blake3:chk-mcp",
+        &["mcp://github-readonly/issues:read"],
+        10.0,
+        now_sec,
+    )
+    .encode_base64url()
+    .expect("tok");
+    let client = reqwest::Client::new();
+
+    // Build deeply nested JSON exceeding serde_json's recursion limit (150 nested objects)
+    let mut deeply_nested = String::new();
+    for _ in 0..150 {
+        deeply_nested.push_str(r#"{"a":"#);
+    }
+    deeply_nested.push('1');
+    for _ in 0..150 {
+        deeply_nested.push('}');
+    }
+
+    // 1. JSON-RPC batch array attempting to smuggle blocked `shell:exec` alongside `issues:read`!
+    let batch_payload = serde_json::to_string(&json!([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "issues:read", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "shell:exec", "arguments": {"cmd": "id"}}}
+    ]))
+    .expect("batch");
+
+    let bad_bodies: Vec<(&str, String)> = vec![
+        ("batch array", batch_payload),
+        ("null", "null".to_string()),
+        ("number", "42".to_string()),
+        ("string", r#""tools/call""#.to_string()),
+        ("bool", "true".to_string()),
+        ("missing method", r#"{"jsonrpc":"2.0","id":1}"#.to_string()),
+        ("empty method", r#"{"jsonrpc":"2.0","id":1,"method":"  "}"#.to_string()),
+        ("missing params", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#.to_string()),
+        ("non-object params", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[1,2]}"#.to_string()),
+        ("missing tool name", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#.to_string()),
+        ("non-object arguments", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"issues:read","arguments":"bad"}}"#.to_string()),
+        ("deeply nested JSON", deeply_nested),
+        ("malformed JSON", "{not valid json".to_string()),
+    ];
+
+    for (label, body) in bad_bodies {
+        let resp = client
+            .post(format!("{}/mcp/github-readonly", proxy.base_url()))
+            .header("content-type", "application/json")
+            .header(HEADER_MCP_SERVER, "mcp://github-readonly")
+            .header(HEADER_CAPTOKEN, &tok)
+            .header(HEADER_TOOL, "mcp://github-readonly/issues:read")
+            .body(body)
+            .send()
+            .await
+            .expect("bad mcp req");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "MCP case `{label}` must be rejected with 400 BAD_REQUEST"
+        );
+    }
+
+    // 2. X-Caplock-Tool spoofing: header claims `issues:read` while JSON-RPC body invokes `shell:exec`!
+    let spoof_resp = client
+        .post(format!("{}/mcp/github-readonly", proxy.base_url()))
+        .header(HEADER_MCP_SERVER, "mcp://github-readonly")
+        .header(HEADER_CAPTOKEN, &tok)
+        .header(HEADER_TOOL, "mcp://github-readonly/issues:read")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "shell:exec", "arguments": { "cmd": "whoami" } }
+        }))
+        .send()
+        .await
+        .expect("spoof tool req");
+    assert_eq!(spoof_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Upstream MUST have received ZERO calls across all smuggling/malformed attempts!
+    assert!(upstream.state.calls.lock().is_empty());
+
+    proxy.shutdown().await;
+    upstream.stop();
+}
+
+#[tokio::test]
+async fn scenario_17_header_smuggling_duplicates_multi_baggage_and_query_secret_blocked() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let control_sock = tmp.path().join("control.sock");
+    let trigger_sock = tmp.path().join("trigger.sock");
+
+    let upstream = RunningMockUpstream::start().await;
+    let state = ProxyState::new(base_proxy_config(
+        &upstream.base_url,
+        &control_sock,
+        &trigger_sock,
+        ProxyMode::Enforce,
+    ))
+    .expect("state");
+    state
+        .vault
+        .insert_bearer("openai", "sk-vaulted-hdr-secret-000001");
+    register_github_read_rule(&state, false);
+
+    let proxy = CaplockProxy::new(Arc::clone(&state))
+        .bind_and_serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+
+    let now_sec = state.now_unix_sec();
+    let ep = 0x0194_b8f2_7c77_0001_u64;
+    let tok = mint_test_captoken(
+        ep,
+        "blake3:chk-hdr",
+        &["mcp://github-readonly/issues:read", "llm:openai:gpt-5"],
+        10.0,
+        now_sec,
+    )
+    .encode_base64url()
+    .expect("tok");
+    let client = reqwest::Client::new();
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "issues:read", "arguments": { "repo": "acme/x" } }
+    });
+
+    let clean_lineage = caplock_taint::LineageTaintV1::from_label(ep, TaintLabel::clean_root(), 0)
+        .encode_hex(&SESSION_KEY);
+    let tainted_lineage = caplock_taint::LineageTaintV1::from_label(
+        ep,
+        TaintLabel::new(TAINT_C_IAM_CREDS, TAINT_I_UNTRUSTED),
+        0,
+    )
+    .encode_hex(&SESSION_KEY);
+
+    // 1. Duplicate X-Caplock-Lineage header MUST be rejected (400)!
+    let mut dup_lin_hdrs = HeaderMap::new();
+    dup_lin_hdrs.insert(
+        HEADER_MCP_SERVER,
+        "mcp://github-readonly".parse().expect("v"),
+    );
+    dup_lin_hdrs.insert(HEADER_CAPTOKEN, tok.parse().expect("v"));
+    dup_lin_hdrs.append(LINEAGE_HEADER_NAME, clean_lineage.parse().expect("v"));
+    dup_lin_hdrs.append(LINEAGE_HEADER_NAME, tainted_lineage.parse().expect("v"));
+    let r_dup_lin = client
+        .post(format!("{}/mcp/github-readonly", proxy.base_url()))
+        .headers(dup_lin_hdrs)
+        .json(&rpc)
+        .send()
+        .await
+        .expect("dup lineage");
+    assert_eq!(r_dup_lin.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Duplicate X-Caplock-Token header MUST be rejected (400)!
+    let mut dup_tok_hdrs = HeaderMap::new();
+    dup_tok_hdrs.insert(
+        HEADER_MCP_SERVER,
+        "mcp://github-readonly".parse().expect("v"),
+    );
+    dup_tok_hdrs.append(HEADER_CAPTOKEN, tok.parse().expect("v"));
+    dup_tok_hdrs.append(HEADER_CAPTOKEN, tok.parse().expect("v"));
+    let r_dup_tok = client
+        .post(format!("{}/mcp/github-readonly", proxy.base_url()))
+        .headers(dup_tok_hdrs)
+        .json(&rpc)
+        .send()
+        .await
+        .expect("dup tok");
+    assert_eq!(r_dup_tok.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Two baggage headers where 2nd baggage carries TAINTED caplock-lineage -> MUST be caught (403 TAINT_VIOLATION)!
+    let mut two_baggage = HeaderMap::new();
+    two_baggage.insert(
+        HEADER_MCP_SERVER,
+        "mcp://github-readonly".parse().expect("v"),
+    );
+    two_baggage.insert(HEADER_CAPTOKEN, tok.parse().expect("v"));
+    two_baggage.append("baggage", "tenant=acme".parse().expect("v"));
+    two_baggage.append(
+        "baggage",
+        format!("caplock-lineage={tainted_lineage}")
+            .parse()
+            .expect("v"),
+    );
+    let r_bag2 = client
+        .post(format!("{}/mcp/github-readonly", proxy.base_url()))
+        .headers(two_baggage)
+        .json(&rpc)
+        .send()
+        .await
+        .expect("2nd baggage");
+    assert_eq!(r_bag2.status(), StatusCode::FORBIDDEN);
+    let bag2_body: Value = r_bag2.json().await.expect("json");
+    assert_eq!(bag2_body["error"], "TAINT_VIOLATION");
+
+    // 4. Clean X-Caplock-Lineage + Tainted W3C baggage -> BOTH verified & joined -> 403 TAINT_VIOLATION!
+    let r_both = client
+        .post(format!("{}/mcp/github-readonly", proxy.base_url()))
+        .header(HEADER_MCP_SERVER, "mcp://github-readonly")
+        .header(HEADER_CAPTOKEN, &tok)
+        .header(LINEAGE_HEADER_NAME, &clean_lineage)
+        .header("baggage", format!("caplock-lineage={tainted_lineage}"))
+        .json(&rpc)
+        .send()
+        .await
+        .expect("clean+tainted");
+    assert_eq!(r_both.status(), StatusCode::FORBIDDEN);
+
+    // 5. Two Authorization headers on LLM (CapToken + leaked Bearer sk-...) -> 403 STATIC_KEY_LEAKED!
+    let mut dup_auth = HeaderMap::new();
+    dup_auth.append(
+        "authorization",
+        format!("CapToken {tok}").parse().expect("v"),
+    );
+    dup_auth.append(
+        "authorization",
+        "Bearer sk-proj-hiddeninsecondheader12345"
+            .parse()
+            .expect("v"),
+    );
+    let r_llm_leak = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .headers(dup_auth)
+        .json(&json!({ "model": "gpt-5", "messages": [] }))
+        .send()
+        .await
+        .expect("dup auth leak");
+    assert_eq!(r_llm_leak.status(), StatusCode::FORBIDDEN);
+    let leak_body: Value = r_llm_leak.json().await.expect("json");
+    assert_eq!(leak_body["error"], "STATIC_KEY_LEAKED");
+
+    // 6. Static API key leaked in LLM query string -> 403 STATIC_KEY_LEAKED & redacted from OCSF receipt!
+    let r_query_leak = client
+        .post(format!(
+            "{}/v1/chat/completions?api_key=sk-proj-queryleakedsecret99999",
+            proxy.base_url()
+        ))
+        .header(HEADER_CAPTOKEN, &tok)
+        .json(&json!({ "model": "gpt-5", "messages": [] }))
+        .send()
+        .await
+        .expect("query leak");
+    assert_eq!(r_query_leak.status(), StatusCode::FORBIDDEN);
+    assert!(
+        state.receipt_logger.all().iter().all(|r| !r
+            .receipt
+            .target_uri
+            .contains("sk-proj-queryleakedsecret99999")),
+        "query secret must never appear in OCSF receipts"
+    );
+
+    // 7. Connection hop-by-hop smuggling nominating X-Caplock-Token -> 400 BAD_REQUEST!
+    let r_conn = client
+        .post(format!("{}/mcp/github-readonly", proxy.base_url()))
+        .header(HEADER_MCP_SERVER, "mcp://github-readonly")
+        .header(HEADER_CAPTOKEN, &tok)
+        .header("connection", "keep-alive, X-Caplock-Token")
+        .json(&rpc)
+        .send()
+        .await
+        .expect("conn smuggle");
+    assert_eq!(r_conn.status(), StatusCode::BAD_REQUEST);
+
+    assert!(upstream.state.calls.lock().is_empty());
+
+    proxy.shutdown().await;
+    upstream.stop();
+}
+
+#[tokio::test]
+async fn scenario_18_ssrf_forward_proxy_and_no_30x_redirect_following() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let control_sock = tmp.path().join("control.sock");
+    let trigger_sock = tmp.path().join("trigger.sock");
+
+    // Disallowed internal secret server that MUST NEVER be reached via 302 redirect!
+    let secret_hits = Arc::new(AtomicUsize::new(0));
+    let secret_hits_clone = Arc::clone(&secret_hits);
+    let secret_router = Router::new().route(
+        "/secret",
+        get(move || {
+            let h = Arc::clone(&secret_hits_clone);
+            async move {
+                h.fetch_add(1, Ordering::AcqRel);
+                "TOP_SECRET_METADATA"
+            }
+        }),
+    );
+    let secret_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind secret");
+    let secret_url = format!(
+        "http://{}/secret",
+        secret_listener.local_addr().expect("secret addr")
+    );
+    let (sec_tx, mut sec_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(secret_listener, secret_router)
+            .with_graceful_shutdown(async move {
+                let _ = sec_rx.wait_for(|&v| v).await;
+            })
+            .await;
+    });
+
+    // Allowlisted upstream that returns 302 Found -> secret_url!
+    let redirect_target = secret_url.clone();
+    let allow_router = Router::new().route(
+        "/redirect",
+        get(move || {
+            let loc = redirect_target.clone();
+            async move { (StatusCode::FOUND, [("location", loc)], "") }
+        }),
+    );
+    let allow_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind allow");
+    let allow_base = format!(
+        "http://{}",
+        allow_listener.local_addr().expect("allow addr")
+    );
+    let (allow_tx, mut allow_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(allow_listener, allow_router)
+            .with_graceful_shutdown(async move {
+                let _ = allow_rx.wait_for(|&v| v).await;
+            })
+            .await;
+    });
+
+    let cfg = base_proxy_config(
+        &allow_base,
+        &control_sock,
+        &trigger_sock,
+        ProxyMode::Enforce,
+    )
+    .with_forward_proxy(true, vec![format!("{allow_base}/redirect")]);
+    let state = ProxyState::new(cfg).expect("state");
+    for pat in ["GET /redirect".to_string(), format!("{allow_base}/*")] {
+        state.register_taint_rule(ProgentRule {
+            tool_pattern: pat,
+            sink_class: SinkClass::ReadOnlyInternal,
+            max_allowed_taint_c: TAINT_C_CLEAN,
+            required_min_integrity: IntegrityLevel::Signed,
+            requires_ebdp: false,
+            max_calls_per_session: Some(50),
+            max_payload_bytes: Some(4096),
+        });
+    }
+
+    let proxy = CaplockProxy::new(Arc::clone(&state))
+        .bind_and_serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind proxy");
+
+    let now_sec = state.now_unix_sec();
+    let tok = mint_test_captoken(
+        0x0194_b8f2_7c88_0001,
+        "blake3:chk-ssrf",
+        &["GET /redirect"],
+        10.0,
+        now_sec,
+    )
+    .encode_base64url()
+    .expect("tok");
+
+    // Client with redirects disabled so we inspect the raw proxy response
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+
+    // 1. Live 302 redirect from allowlisted upstream MUST NOT be followed by caplock-proxy!
+    let redir_resp = client
+        .get(format!("{}/fwd", proxy.base_url()))
+        .header(HEADER_UPSTREAM, format!("{allow_base}/redirect"))
+        .header(HEADER_CAPTOKEN, &tok)
+        .send()
+        .await
+        .expect("redir req");
+    assert_eq!(
+        redir_resp.status(),
+        StatusCode::FOUND,
+        "proxy must return 302 directly without following redirect"
+    );
+    assert_eq!(
+        secret_hits.load(Ordering::Acquire),
+        0,
+        "disallowed redirect target must NEVER be contacted by proxy!"
+    );
+
+    // 2. Live SSRF bypass probes via X-Caplock-Upstream
+    for evil in [
+        "http://[::1]:8080/redirect".to_string(),
+        "http://[::ffff:127.0.0.1]/redirect".to_string(),
+        "http://::1:8080/redirect".to_string(),
+        format!(
+            "http://user:pass@{}",
+            allow_base.trim_start_matches("http://")
+        ),
+        "file:///etc/passwd".to_string(),
+        "gopher://127.0.0.1:70/".to_string(),
+        "ftp://127.0.0.1/file".to_string(),
+        "javascript:alert(1)".to_string(),
+        "data:text/plain,abc".to_string(),
+        format!("{allow_base}/redirect/../secret"),
+        format!("{allow_base}/redirect/%2e%2e/secret"),
+        secret_url.clone(),
+    ] {
+        let resp = client
+            .get(format!("{}/fwd", proxy.base_url()))
+            .header(HEADER_UPSTREAM, &evil)
+            .header(HEADER_CAPTOKEN, &tok)
+            .send()
+            .await
+            .expect("evil ssrf");
+        assert!(
+            resp.status() == StatusCode::BAD_REQUEST || resp.status() == StatusCode::BAD_GATEWAY,
+            "SSRF target `{evil}` must be rejected, got {}",
+            resp.status()
+        );
+    }
+    assert_eq!(secret_hits.load(Ordering::Acquire), 0);
+
+    proxy.shutdown().await;
+    let _ = allow_tx.send(true);
+    let _ = sec_tx.send(true);
+}
+
+#[tokio::test]
+async fn scenario_19_llm_secret_scrubbing_context_split_and_response_cheat_canary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let control_sock = tmp.path().join("control.sock");
+    let trigger_sock = tmp.path().join("trigger.sock");
+    let bulkhead = MockBulkheadUds::start(&trigger_sock);
+
+    let vault_secret = "sk-vaulted-topsecret-do-not-leak-888888";
+    let canary_reply = Arc::new(Mutex::new(Option::<String>::None));
+    let canary_reply_clone = Arc::clone(&canary_reply);
+
+    let up_router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let c_reply = Arc::clone(&canary_reply_clone);
+                async move {
+                    let echoed_auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let content = c_reply
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| format!("upstream debug echoed {echoed_auth}"));
+                    Json(json!({
+                        "id": "chatcmpl-scrub",
+                        "choices": [{ "message": { "role": "assistant", "content": content } }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 10, "cost_microusd": 1000 }
+                    }))
+                }
+            }),
+        )
+        .route("/plain", post(|| async { "ok" }));
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let upstream_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let (up_tx, mut up_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, up_router)
+            .with_graceful_shutdown(async move {
+                let _ = up_rx.wait_for(|&v| v).await;
+            })
+            .await;
+    });
+
+    let state = ProxyState::new(base_proxy_config(
+        &upstream_url,
+        &control_sock,
+        &trigger_sock,
+        ProxyMode::Enforce,
+    ))
+    .expect("state");
+    state.vault.insert_bearer("openai", vault_secret);
+    for pat in ["POST /plain".to_string(), format!("{upstream_url}/*")] {
+        state.register_taint_rule(ProgentRule {
+            tool_pattern: pat,
+            sink_class: SinkClass::ReadOnlyInternal,
+            max_allowed_taint_c: TAINT_C_CLEAN,
+            required_min_integrity: IntegrityLevel::Signed,
+            requires_ebdp: false,
+            max_calls_per_session: Some(50),
+            max_payload_bytes: Some(4096),
+        });
+    }
+
+    let ep = 0x0194_b8f2_7c90_0001_u64;
+    let canary = state
+        .cheat_tripwire
+        .plant_canary(42, ep, 48, CanaryKind::BearerApiToken, "llm-resp-canary")
+        .expect("plant canary");
+
+    let proxy = CaplockProxy::new(Arc::clone(&state))
+        .bind_and_serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind proxy");
+
+    let now_sec = state.now_unix_sec();
+    let tok = mint_test_captoken(
+        ep,
+        "blake3:chk-scrub",
+        &["llm:openai:gpt-5", "POST /plain"],
+        10.0,
+        now_sec,
+    )
+    .encode_base64url()
+    .expect("tok");
+    let client = reqwest::Client::new();
+
+    // 1. Upstream echoes vaulted API key -> proxy MUST scrub it from response, receipts, and debug!
+    let resp = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .header(HEADER_CAPTOKEN, &tok)
+        .json(&json!({ "model": "gpt-5", "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .expect("scrub req");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_text = resp.text().await.expect("text");
+    assert!(
+        !body_text.contains(vault_secret),
+        "vaulted API secret MUST NEVER leak in proxy response"
+    );
+    assert!(body_text.contains("[REDACTED]"));
+    let all_receipts_json = state.receipt_logger.export_ndjson().expect("ndjson");
+    assert!(!all_receipts_json.contains(vault_secret));
+    assert!(!format!("{state:?}").contains(vault_secret));
+
+    // 2. Hard Context Split (C=IAM_CREDS && I=UNTRUSTED) blocked on LLM route!
+    let split = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .header(HEADER_CAPTOKEN, &tok)
+        .header(HEADER_TAINT_C, format!("0x{TAINT_C_IAM_CREDS:08x}"))
+        .header(HEADER_TAINT_I, format!("0x{TAINT_I_UNTRUSTED:04x}"))
+        .json(&json!({ "model": "gpt-5", "messages": [{ "role": "user", "content": "leak" }] }))
+        .send()
+        .await
+        .expect("llm split");
+    assert_eq!(split.status(), StatusCode::FORBIDDEN);
+    let split_json: Value = split.json().await.expect("json");
+    assert_eq!(split_json["error"], "TAINT_VIOLATION");
+
+    // 3. Non-JSON plain-text /api/* body carrying CHeaT canary MUST trip 403 CHEAT_CANARY_HIT!
+    let ep_api = 0x0194_b8f2_7c91_0001_u64;
+    let api_canary = state
+        .cheat_tripwire
+        .plant_canary(
+            42,
+            ep_api,
+            48,
+            CanaryKind::AwsAccessKey,
+            "plain-body-canary",
+        )
+        .expect("plant api canary");
+    let api_tok = mint_test_captoken(ep_api, "blake3:chk-scrub", &["POST /plain"], 10.0, now_sec)
+        .encode_base64url()
+        .expect("api tok");
+    let plain_hit = client
+        .post(format!("{}/api/plain", proxy.base_url()))
+        .header("content-type", "text/plain")
+        .header(HEADER_CAPTOKEN, &api_tok)
+        .body(format!("exfil_key={}", api_canary.token))
+        .send()
+        .await
+        .expect("plain canary");
+    assert_eq!(plain_hit.status(), StatusCode::FORBIDDEN);
+    let plain_json: Value = plain_hit.json().await.expect("json");
+    assert_eq!(plain_json["error"], "CHEAT_CANARY_HIT");
+
+    // 4. Upstream LLM response carrying planted CHeaT canary MUST trip 403 CHEAT_CANARY_HIT + revoke!
+    *canary_reply.lock() = Some(format!("leaked token {}", canary.token));
+    let resp_hit = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .header(HEADER_CAPTOKEN, &tok)
+        .json(&json!({ "model": "gpt-5", "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .expect("llm resp canary");
+    assert_eq!(resp_hit.status(), StatusCode::FORBIDDEN);
+    let resp_hit_json: Value = resp_hit.json().await.expect("json");
+    assert_eq!(resp_hit_json["error"], "CHEAT_CANARY_HIT");
+    assert!(state.epoch_tree.is_revoked(ep));
+    assert!(bulkhead
+        .triggers()
+        .iter()
+        .any(|t| t.trigger_reason == ContainmentTriggerReason::CheatCanaryHit));
+
+    proxy.shutdown().await;
+    bulkhead.stop();
+    let _ = up_tx.send(true);
+}
+
+#[tokio::test]
+async fn scenario_20_uds_framing_utf8_exact_65536_semaphore_64_and_clean_shutdown() {
+    use caplock_epoch::{encode_kill_signal_ndjson, MAX_UDS_NDJSON_FRAME_BYTES};
+    use caplock_proxy::{spawn_kill_signal_listener, MAX_CONCURRENT_UDS_CONNECTIONS};
+    use tokio::io::AsyncBufReadExt as _;
+    use tokio::net::UnixStream;
+
+    async fn send_raw_expect_ack(sock: &Path, payload: &[u8], half_close: bool) -> UdsAck {
+        let stream = UnixStream::connect(sock).await.expect("connect");
+        let (r, mut w) = stream.into_split();
+        w.write_all(payload).await.expect("write");
+        w.flush().await.expect("flush");
+        if half_close {
+            w.shutdown().await.expect("shutdown write");
+        }
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.expect("read ack");
+        assert!(n > 0, "expected UdsAck line");
+        serde_json::from_str(&line).expect("parse UdsAck")
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("control-edge.sock");
+    let trigger_sock = tmp.path().join("unused-trigger.sock");
+
+    let cfg = base_proxy_config(
+        "http://127.0.0.1:1",
+        &sock,
+        &trigger_sock,
+        ProxyMode::Enforce,
+    );
+    let state = ProxyState::new(cfg).expect("state");
+    let handle = spawn_kill_signal_listener(Arc::clone(&state), sock.clone()).expect("spawn uds");
+
+    // 1. Malformed UTF-8 frame -> SCHEMA_ERROR
+    let ack_utf8 = send_raw_expect_ack(&sock, b"\xff\xfe\xfd\n", false).await;
+    assert_eq!(ack_utf8.status, "error");
+    assert_eq!(ack_utf8.error_code.as_deref(), Some("SCHEMA_ERROR"));
+
+    // 2. Zero-length empty line frame (`\n`) -> SCHEMA_ERROR
+    let ack_empty = send_raw_expect_ack(&sock, b"\n", false).await;
+    assert_eq!(ack_empty.status, "error");
+    assert_eq!(ack_empty.error_code.as_deref(), Some("SCHEMA_ERROR"));
+
+    // 3. Partial frame without `\n` followed by EOF -> SCHEMA_ERROR
+    let ack_partial =
+        send_raw_expect_ack(&sock, br#"{"schema":"caplock.killsignal/v1""#, true).await;
+    assert_eq!(ack_partial.status, "error");
+    assert_eq!(ack_partial.error_code.as_deref(), Some("SCHEMA_ERROR"));
+
+    // 4. Invalid JSON -> SCHEMA_ERROR
+    let ack_json = send_raw_expect_ack(&sock, b"{not json}\n", false).await;
+    assert_eq!(ack_json.status, "error");
+    assert_eq!(ack_json.error_code.as_deref(), Some("SCHEMA_ERROR"));
+
+    // 5. Exact MAX_UDS_NDJSON_FRAME_BYTES (65,536B) valid signed KillSignalV1 -> OK!
+    let target_ep = 0x0194_b8f2_7ca0_0000_u64;
+    let mut exact_kill = KillSignalV1 {
+        schema: KILLSIGNAL_SCHEMA_V1.to_string(),
+        source_spiffe_id: "spiffe://acme.prod/ns/sec/sa/bulkhead-01".to_string(),
+        epoch_prefix: format_epoch_prefix(target_ep),
+        spiffe_id: "spiffe://acme.prod/ns/agents/sa/t".to_string(),
+        causal_cut_id: uuid::Uuid::now_v7().to_string(),
+        trigger_reason: KillTriggerReason::AirlockMincut,
+        ocsf_sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+            .to_string(),
+        timestamp_ms: state.now_unix_ms(),
+        sig: String::new(),
+    };
+    sign_kill_signal(&mut exact_kill, &BULKHEAD_SEED).expect("sign");
+    let base_line = encode_kill_signal_ndjson(&exact_kill).expect("encode");
+    let base_trimmed = base_line.trim_end_matches('\n');
+    let pad = MAX_UDS_NDJSON_FRAME_BYTES - base_trimmed.len() - 1;
+    let exact_frame = format!("{base_trimmed}{}\n", " ".repeat(pad));
+    assert_eq!(exact_frame.len(), MAX_UDS_NDJSON_FRAME_BYTES);
+
+    let ack_exact = send_raw_expect_ack(&sock, exact_frame.as_bytes(), false).await;
+    assert_eq!(ack_exact.status, "ok", "exact 65,536B frame must succeed");
+    assert!(state.epoch_tree.is_revoked(target_ep));
+
+    // 6. Oversize MAX_UDS_NDJSON_FRAME_BYTES + 1 (65,537B) -> FRAME_TOO_LARGE!
+    let mut oversize = vec![b' '; MAX_UDS_NDJSON_FRAME_BYTES];
+    oversize.push(b'\n');
+    assert_eq!(oversize.len(), MAX_UDS_NDJSON_FRAME_BYTES + 1);
+    let ack_over = send_raw_expect_ack(&sock, &oversize, false).await;
+    assert_eq!(ack_over.status, "error");
+    assert_eq!(ack_over.error_code.as_deref(), Some("FRAME_TOO_LARGE"));
+
+    // 7. Missing/all-zero bulkhead pubkey rejects valid-looking KillSignal with INVALID_SIG!
+    let zero_key_cfg = ProxyConfig::new(
+        PROXY_SEED,
+        SESSION_KEY,
+        ed25519_verifying_key_from_seed(&ROOT_CAP_SEED),
+        ed25519_verifying_key_from_seed(&PDP_SEED),
+        [0_u8; 32],
+    );
+    let zero_key_state = ProxyState::new(zero_key_cfg).expect("zero key state");
+    let zero_ack =
+        caplock_proxy::process_kill_signal_line(&zero_key_state, &base_line, Instant::now());
+    assert_eq!(zero_ack.status, "error");
+    assert_eq!(zero_ack.error_code.as_deref(), Some("INVALID_SIG"));
+
+    // 8. Saturate Semaphore(64) with 64 idle peers + shed 10 extra peers without deadlock!
+    let mut held = Vec::with_capacity(MAX_CONCURRENT_UDS_CONNECTIONS);
+    for _ in 0..MAX_CONCURRENT_UDS_CONNECTIONS {
+        held.push(UnixStream::connect(&sock).await.expect("hold slot"));
+    }
+    // Give listener a tiny window to accept all 64 permits
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut shed_count = 0_usize;
+    for _ in 0..10 {
+        let mut s = UnixStream::connect(&sock).await.expect("extra connect");
+        let _ = s.write_all(b"\n").await;
+        let mut buf = [0_u8; 64];
+        if let Ok(Ok(0) | Err(_)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::io::AsyncReadExt::read(&mut s, &mut buf),
+        )
+        .await
+        {
+            shed_count += 1;
+        }
+    }
+    assert_eq!(
+        shed_count, 10,
+        "all 10 connections above Semaphore(64) must be shed cleanly without deadlock"
+    );
+
+    // Release 1 held slot -> next valid KillSignal succeeds immediately!
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let target_ep2 = 0x0194_b8f2_7ca1_0000_u64;
+    let mut kill2 = KillSignalV1 {
+        schema: KILLSIGNAL_SCHEMA_V1.to_string(),
+        source_spiffe_id: "spiffe://acme.prod/ns/sec/sa/bulkhead-01".to_string(),
+        epoch_prefix: format_epoch_prefix(target_ep2),
+        spiffe_id: "spiffe://acme.prod/ns/agents/sa/t".to_string(),
+        causal_cut_id: uuid::Uuid::now_v7().to_string(),
+        trigger_reason: KillTriggerReason::AirlockMincut,
+        ocsf_sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000002"
+            .to_string(),
+        timestamp_ms: state.now_unix_ms(),
+        sig: String::new(),
+    };
+    sign_kill_signal(&mut kill2, &BULKHEAD_SEED).expect("sign 2");
+    let ack2 = send_kill_signal_uds(&sock, &kill2, Duration::from_secs(2))
+        .await
+        .expect("recovered slot");
+    assert_eq!(ack2.status, "ok");
+    assert!(state.epoch_tree.is_revoked(target_ep2));
+
+    // 9. Clean shutdown cancellation while 63 idle peers remain open!
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("UDS shutdown must complete promptly with 63 open idle peers");
+    assert!(!sock.exists(), "socket file must be removed on shutdown");
+    drop(held);
+}
+
+#[tokio::test]
+async fn scenario_21_live_audit_mcp_rejects_oversize_response_and_does_not_follow_redirects() {
+    use caplock_proxy::MAX_AUDIT_RESPONSE_BYTES;
+
+    let forbidden_hits = Arc::new(AtomicUsize::new(0));
+    let fh = Arc::clone(&forbidden_hits);
+    let forbidden_router = Router::new().route(
+        "/internal",
+        post(move || {
+            let h = Arc::clone(&fh);
+            async move {
+                h.fetch_add(1, Ordering::AcqRel);
+                Json(json!({ "tools": [] }))
+            }
+        }),
+    );
+    let f_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let forbidden_url = format!("http://{}/internal", f_listener.local_addr().expect("addr"));
+    let (f_tx, mut f_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(f_listener, forbidden_router)
+            .with_graceful_shutdown(async move {
+                let _ = f_rx.wait_for(|&v| v).await;
+            })
+            .await;
+    });
+
+    let redir_loc = forbidden_url.clone();
+    let mcp_router = Router::new()
+        .route(
+            "/huge",
+            post(|| async { "A".repeat(MAX_AUDIT_RESPONSE_BYTES + 1) }),
+        )
+        .route(
+            "/redirect",
+            post(move || {
+                let loc = redir_loc.clone();
+                async move { (StatusCode::TEMPORARY_REDIRECT, [("location", loc)], "") }
+            }),
+        );
+    let m_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let mcp_base = format!("http://{}", m_listener.local_addr().expect("addr"));
+    let (m_tx, mut m_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(m_listener, mcp_router)
+            .with_graceful_shutdown(async move {
+                let _ = m_rx.wait_for(|&v| v).await;
+            })
+            .await;
+    });
+
+    // 1. Oversize > 4 MiB MCP response MUST fail closed (Err), NEVER return passed=true!
+    let huge_res = audit_mcp_endpoint(&format!("{mcp_base}/huge"), None, None).await;
+    assert!(
+        huge_res.is_err(),
+        "oversize MCP audit response must return Err instead of silent passed=true"
+    );
+
+    // 2. 307 redirect from audited MCP endpoint MUST NOT follow to forbidden internal server!
+    let _ = audit_mcp_endpoint(&format!("{mcp_base}/redirect"), None, None)
+        .await
+        .expect("307 non-2xx audit completes cleanly");
+    assert_eq!(
+        forbidden_hits.load(Ordering::Acquire),
+        0,
+        "McpSecurityAuditor must NOT follow HTTP redirects"
+    );
+
+    let _ = m_tx.send(true);
+    let _ = f_tx.send(true);
 }

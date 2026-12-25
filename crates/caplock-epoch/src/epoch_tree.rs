@@ -11,6 +11,7 @@
 //! descendant lineage in `O(1)` time (bounded solely by the set of active prefix bit lengths,
 //! typically `1..=4`, accelerated via an atomic 64-bit active-level mask and Roaring Bitmaps).
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -353,6 +354,11 @@ impl EpochRevocationFrameV1 {
         if self.reserved != 0 {
             return Err(EpochError::NonZeroReserved(self.reserved));
         }
+        if self.command == EpochFrameCommand::LeaseHeartbeat
+            && self.reason_code != RevocationReasonCode::Heartbeat
+        {
+            return Err(EpochError::UnknownReasonCode(self.reason_code.as_wire()));
+        }
         if self.command != EpochFrameCommand::LeaseHeartbeat
             && self.reason_code == RevocationReasonCode::Heartbeat
         {
@@ -552,6 +558,7 @@ impl BuildHasher for PrefixU64BuildHasher {
 #[derive(Debug)]
 struct LevelBucket {
     inline_keys: [u64; 4],
+    /// `0..=4`: all keys live in `inline_keys[..inline_len]`; `> 4`: overflowed to `records` / bitmap.
     inline_len: usize,
     records: HashMap<u64, RevocationRecord, PrefixU64BuildHasher>,
 }
@@ -566,17 +573,24 @@ impl LevelBucket {
     }
 
     fn insert(&mut self, masked_prefix: u64, record: RevocationRecord) -> bool {
-        let newly_inserted = self.records.insert(masked_prefix, record).is_none();
-        if newly_inserted && self.inline_len < self.inline_keys.len() {
-            self.inline_keys[self.inline_len] = masked_prefix;
-            self.inline_len += 1;
+        match self.records.entry(masked_prefix) {
+            Entry::Vacant(slot) => {
+                slot.insert(record);
+                if self.inline_len < self.inline_keys.len() {
+                    self.inline_keys[self.inline_len] = masked_prefix;
+                    self.inline_len += 1;
+                } else {
+                    self.inline_len = self.inline_keys.len() + 1;
+                }
+                true
+            }
+            Entry::Occupied(_) => false,
         }
-        newly_inserted
     }
 
     #[inline]
     fn contains_key(&self, masked_prefix: u64) -> bool {
-        if self.records.len() <= self.inline_keys.len() {
+        if self.inline_len <= self.inline_keys.len() {
             let mut i = 0;
             while i < self.inline_len {
                 if self.inline_keys[i] == masked_prefix {
@@ -828,15 +842,23 @@ impl EpochTree {
     #[inline]
     #[must_use]
     pub fn is_revoked(&self, epoch_prefix: u64) -> bool {
-        let mut active = self.active_bitlens.load(Ordering::Acquire);
-        if active == 0 {
+        if self.active_bitlens.load(Ordering::Acquire) == 0 {
             return false;
         }
         let guard = self.inner.read();
+        let mut active = self.active_bitlens.load(Ordering::Acquire);
         while active != 0 {
             let idx = active.trailing_zeros();
             active &= active - 1;
             if idx == 15 {
+                if let Some(bucket) = &guard.levels[15] {
+                    if bucket.inline_len <= bucket.inline_keys.len() {
+                        if bucket.contains_key(epoch_prefix & 0xFFFF_0000_0000_0000) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
                 let top16 = u32::try_from(epoch_prefix >> 48).unwrap_or(0);
                 if guard.prefix16_bitmap.contains(top16) {
                     return true;
@@ -880,11 +902,11 @@ impl EpochTree {
     /// Returns the shortest (broadest ancestor) [`RevocationRecord`] matching `epoch_prefix`, if any.
     #[must_use]
     pub fn revocation_match(&self, epoch_prefix: u64) -> Option<RevocationRecord> {
-        let mut active = self.active_bitlens.load(Ordering::Acquire);
-        if active == 0 {
+        if self.active_bitlens.load(Ordering::Acquire) == 0 {
             return None;
         }
         let guard = self.inner.read();
+        let mut active = self.active_bitlens.load(Ordering::Acquire);
         while active != 0 {
             let idx = active.trailing_zeros();
             active &= active - 1;
@@ -1058,11 +1080,21 @@ impl EpochGossipSubscriber {
         now_ms: u64,
     ) -> Result<EpochRevocationFrameV1, EpochError> {
         let frame = self.recv_verified(verifying_key).await?;
+        if frame.command == EpochFrameCommand::LeaseHeartbeat {
+            if let Some(enforcer) = lease {
+                let _ = enforcer.record_verified_frame_timestamp(
+                    frame.timestamp_ms,
+                    frame.tenant_epoch,
+                    now_ms,
+                    DEFAULT_HEARTBEAT_FUTURE_SKEW_MS,
+                )?;
+            }
+            let _ = tree.apply_verified_frame(&frame)?;
+            return Ok(frame);
+        }
         let _ = tree.apply_verified_frame(&frame)?;
         if let Some(enforcer) = lease {
-            if frame.command == EpochFrameCommand::LeaseHeartbeat
-                || (frame.flags & FRAME_FLAG_TIER0_FAIL_CLOSED) != 0
-            {
+            if (frame.flags & FRAME_FLAG_TIER0_FAIL_CLOSED) != 0 {
                 let _ = enforcer.record_verified_frame_timestamp(
                     frame.timestamp_ms,
                     frame.tenant_epoch,

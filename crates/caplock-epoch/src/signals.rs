@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _};
 
 use crate::epoch_tree::{
-    parse_epoch_prefix_hex, EpochGossipHub, EpochRevocationFrameV1, EpochTree,
+    parse_epoch_prefix_hex, prefix_bitmask, EpochGossipHub, EpochRevocationFrameV1, EpochTree,
     RevocationReasonCode, EPOCH_REVOCATION_FRAME_BYTES, FRAME_FLAG_TIER0_FAIL_CLOSED,
 };
 use crate::error::EpochError;
@@ -287,19 +287,19 @@ pub fn verify_kill_signal(
             actual: signal.schema.clone(),
         });
     }
-    if signal.source_spiffe_id.is_empty() {
+    if signal.source_spiffe_id.trim().is_empty() {
         return Err(EpochError::InvalidField {
             field: "source_spiffe_id",
             reason: "must not be empty".to_string(),
         });
     }
-    if signal.spiffe_id.is_empty() {
+    if signal.spiffe_id.trim().is_empty() {
         return Err(EpochError::InvalidField {
             field: "spiffe_id",
             reason: "must not be empty".to_string(),
         });
     }
-    if signal.causal_cut_id.is_empty() {
+    if signal.causal_cut_id.trim().is_empty() {
         return Err(EpochError::InvalidField {
             field: "causal_cut_id",
             reason: "must not be empty".to_string(),
@@ -390,13 +390,13 @@ pub fn verify_containment_trigger(
             actual: trigger.schema.clone(),
         });
     }
-    if trigger.source_spiffe_id.is_empty() {
+    if trigger.source_spiffe_id.trim().is_empty() {
         return Err(EpochError::InvalidField {
             field: "source_spiffe_id",
             reason: "must not be empty".to_string(),
         });
     }
-    if trigger.spiffe_id.is_empty() {
+    if trigger.spiffe_id.trim().is_empty() {
         return Err(EpochError::InvalidField {
             field: "spiffe_id",
             reason: "must not be empty".to_string(),
@@ -662,7 +662,19 @@ pub fn apply_kill_signal(
         opts.max_freshness_ms,
     )?;
 
-    // Validate prefix_bit_len before mutating replay state so invalid configs do not poison cache.
+    // Validate prefix_bit_len and replay state BEFORE mutating tree.tenant_epochs so invalid
+    // options or replayed KillSignals can never advance the monotonic epoch counter.
+    let _ = prefix_bitmask(opts.prefix_bit_len)?;
+
+    if let Some(guard) = replay_guard {
+        guard.check_and_record(
+            &signal.causal_cut_id,
+            signal.timestamp_ms,
+            now_ms,
+            opts.max_freshness_ms,
+        )?;
+    }
+
     let reason_code = signal.trigger_reason.to_revocation_reason();
     let tenant_epoch = tree.next_tenant_epoch(opts.tenant_id);
     let mut broadcast_frame = EpochRevocationFrameV1::new_revoke_prefix(
@@ -674,15 +686,6 @@ pub fn apply_kill_signal(
         opts.frame_flags,
         signal.timestamp_ms,
     )?;
-
-    if let Some(guard) = replay_guard {
-        guard.check_and_record(
-            &signal.causal_cut_id,
-            signal.timestamp_ms,
-            now_ms,
-            opts.max_freshness_ms,
-        )?;
-    }
 
     let newly_revoked = tree.revoke_prefix(
         epoch_prefix,

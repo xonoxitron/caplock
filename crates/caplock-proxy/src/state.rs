@@ -190,6 +190,12 @@ impl VaultCredential {
     pub fn formatted_header_value(&self) -> Zeroizing<String> {
         Zeroizing::new(format!("{}{}", self.header_prefix, self.secret.as_str()))
     }
+
+    /// Returns the raw vaulted secret string for internal response scrubbing only.
+    #[must_use]
+    pub(crate) fn secret_str(&self) -> &str {
+        self.secret.as_str()
+    }
 }
 
 /// In-memory zeroizing keyless credential vault holding upstream LLM/API secrets.
@@ -562,6 +568,7 @@ impl ProxyState {
     pub fn new(config: ProxyConfig) -> Result<Arc<Self>, ProxyError> {
         let http_client = Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
                 ProxyError::Io(format!("failed to initialize reqwest rustls client: {e}"))
@@ -764,5 +771,84 @@ impl ProxyState {
     #[must_use]
     pub fn emitted_triggers(&self) -> Vec<ContainmentTriggerV1> {
         self.emitted_triggers.read().iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_state_and_vault_debug_redact_all_secrets() {
+        let cfg = ProxyConfig::new([0xAA; 32], [0xBB; 16], [0x11; 32], [0x22; 32], [0x33; 32]);
+        let state = ProxyState::new(cfg).expect("state");
+        state
+            .vault
+            .insert_bearer("openai", "sk-super-secret-vault-value-999999");
+
+        let state_dbg = format!("{state:?}");
+        assert!(!state_dbg.contains("sk-super-secret-vault-value-999999"));
+        assert!(!state_dbg.contains("170, 170"));
+        assert!(!state_dbg.contains("187, 187"));
+        assert!(state_dbg.contains("<redacted>"));
+
+        let cred = state
+            .vault
+            .resolve("OPENAI")
+            .expect("case-insensitive resolve");
+        let cred_dbg = format!("{cred:?}");
+        assert!(!cred_dbg.contains("sk-super-secret-vault-value-999999"));
+        assert!(cred_dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn proxy_state_concurrent_ring_writes_and_clock_overrides_no_deadlock() {
+        let cfg = ProxyConfig::new([0x11; 32], [0x22; 16], [0x33; 32], [0x44; 32], [0x55; 32]);
+        let state = ProxyState::new(cfg).expect("state");
+
+        let mut threads = Vec::new();
+        for t in 0..8_u64 {
+            let st = Arc::clone(&state);
+            threads.push(std::thread::spawn(move || {
+                for i in 0..1_200_u64 {
+                    let seq = t * 10_000 + i;
+                    st.record_shadow_finding(ShadowFinding {
+                        timestamp_ms: seq,
+                        trace_id: "00000000000000000000000000000000".to_string(),
+                        kind: ShadowFindingKind::MissingCapToken,
+                        route_kind: "api".to_string(),
+                        target_uri: "/test".to_string(),
+                        detail: "d".to_string(),
+                    });
+                    st.record_emitted_trigger(caplock_epoch::ContainmentTriggerV1 {
+                        schema: caplock_epoch::CONTAINMENT_TRIGGER_SCHEMA_V1.to_string(),
+                        source_spiffe_id: DEFAULT_PROXY_SPIFFE_ID.to_string(),
+                        epoch_prefix: "0194b8f27c417e20".to_string(),
+                        spiffe_id: "spiffe://acme/ns/a/sa/b".to_string(),
+                        pid_or_sock_cookie: seq,
+                        trigger_reason: caplock_epoch::ContainmentTriggerReason::TaintViolation,
+                        ocsf_sha256:
+                            "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                                .to_string(),
+                        timestamp_ms: seq,
+                        sig: String::new(),
+                    });
+                    if i % 100 == 0 {
+                        st.set_clock_override_ms(Some(1_700_000_000_000 + seq));
+                        let _ = st.now_unix_ms();
+                        let _ = st.shadow_findings().len();
+                        let _ = st.emitted_triggers().len();
+                    }
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("join");
+        }
+
+        assert_eq!(state.shadow_findings().len(), DEFAULT_MAX_SHADOW_FINDINGS);
+        assert_eq!(state.emitted_triggers().len(), DEFAULT_MAX_EMITTED_TRIGGERS);
+        state.set_clock_override_ms(None);
+        assert!(state.now_unix_ms() > 0);
     }
 }

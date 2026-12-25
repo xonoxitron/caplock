@@ -424,10 +424,16 @@ pub fn describe_taint_i(mask: u16) -> Vec<String> {
         (TAINT_I_UNTRUSTED, "I_UNTRUSTED"),
         (TAINT_I_VIOLATION, "I_VIOLATION"),
     ];
+    let mut known_mask = 0_u16;
     for &(bit, name) in known {
+        known_mask |= bit;
         if (mask & bit) != 0 {
             labels.push(name.to_string());
         }
+    }
+    let unknown = mask & !known_mask;
+    if unknown != 0 {
+        labels.push(format!("UNKNOWN(0x{unknown:04x})"));
     }
     if labels.is_empty() {
         labels.push("NONE".to_string());
@@ -456,7 +462,7 @@ pub fn describe_cap_flags(cap_bits: u8) -> Vec<String> {
     labels
 }
 
-/// Writes sensitive key material to `path`, tightening permissions to `0600` on Unix.
+/// Writes sensitive key material to `path`, creating it atomically with mode `0600` on Unix.
 ///
 /// # Errors
 /// Returns an error if parent directories or the output file cannot be written.
@@ -467,13 +473,29 @@ pub fn write_secret_file(path: &Path, contents: &str) -> Result<()> {
                 .with_context(|| format!("failed creating directory `{}`", parent.display()))?;
         }
     }
-    fs::write(path, contents).with_context(|| format!("failed writing `{}`", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms)
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed creating secret file `{}`", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed setting 0600 permissions on `{}`", path.display()))?;
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("failed writing `{}`", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed syncing `{}`", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)
+            .with_context(|| format!("failed writing `{}`", path.display()))?;
     }
     Ok(())
 }
@@ -491,4 +513,96 @@ pub fn write_output_file(path: &Path, contents: &str) -> Result<()> {
     }
     fs::write(path, contents).with_context(|| format!("failed writing `{}`", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_decoders_strip_prefixes_and_reject_wrong_lengths() {
+        let h64 = "11".repeat(32);
+        assert_eq!(
+            decode_hex_32(&format!("ed25519:{h64}")).unwrap(),
+            [0x11; 32]
+        );
+        assert_eq!(
+            decode_hex_32(&format!("blake3:0x{h64}")).unwrap(),
+            [0x11; 32]
+        );
+        assert_eq!(decode_hex_32(&format!("sha256:{h64}")).unwrap(), [0x11; 32]);
+        assert!(decode_hex_32(&"11".repeat(31)).is_err());
+        assert!(decode_hex_32(&"11".repeat(33)).is_err());
+        assert!(decode_hex_32(&"zz".repeat(32)).is_err());
+
+        let h32 = "ab".repeat(16);
+        assert_eq!(decode_hex_16(&format!("0X{h32}")).unwrap(), [0xab; 16]);
+        assert!(decode_hex_16(&"ab".repeat(15)).is_err());
+        assert!(decode_hex_16(&"ab".repeat(17)).is_err());
+    }
+
+    #[test]
+    fn taint_and_flag_parsers_handle_edges_and_unknown_bits() {
+        assert_eq!(parse_taint_c("clean").unwrap(), TAINT_C_CLEAN);
+        assert_eq!(
+            parse_taint_c("PII,ORG_8,ORG_31").unwrap(),
+            TAINT_C_PII | (1 << 8) | (1 << 31)
+        );
+        assert!(parse_taint_c("ORG_7").is_err());
+        assert!(parse_taint_c("ORG_32").is_err());
+        assert!(parse_taint_c("BOGUS").is_err());
+
+        assert_eq!(
+            parse_taint_i("ROOT,UNTRUSTED").unwrap(),
+            TAINT_I_ROOT | TAINT_I_UNTRUSTED
+        );
+        assert!(parse_taint_i("NOPE").is_err());
+
+        assert_eq!(parse_cap_flags("0x0f").unwrap(), 0x0f);
+        assert_eq!(
+            parse_cap_flags("OOB_SEAL,CANARY_ON").unwrap(),
+            FLAG_OOB_SEAL | FLAG_CANARY_ON
+        );
+        assert!(parse_cap_flags("0x10").is_err());
+        assert!(parse_cap_flags("16").is_err());
+        assert!(parse_cap_flags("UNKNOWN_FLAG").is_err());
+
+        assert_eq!(
+            describe_taint_i(0x0010),
+            vec!["UNKNOWN(0x0010)".to_string()]
+        );
+        assert_eq!(
+            describe_taint_i(TAINT_I_ROOT | 0x0040),
+            vec!["I_ROOT".to_string(), "UNKNOWN(0x0040)".to_string()]
+        );
+        assert_eq!(describe_taint_i(0), vec!["NONE".to_string()]);
+    }
+
+    #[test]
+    fn context_class_parser_rejects_unknown_values() {
+        assert_eq!(
+            parse_context_class("PRIVILEGED").unwrap(),
+            ContextClass::PrivilegedPlannerCleanOnly
+        );
+        assert_eq!(
+            parse_context_class("untrusted_worker_zero_secret").unwrap(),
+            ContextClass::UntrustedWorkerZeroSecret
+        );
+        assert!(parse_context_class("admin").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_file_sets_0600_even_on_existing_world_readable_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("secret.json");
+        fs::write(&p, "old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_secret_file(&p, "top-secret").unwrap();
+        let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "top-secret");
+    }
 }

@@ -317,6 +317,12 @@ pub fn verify_ebdp_permit(
             "permit_id must not be empty".to_string(),
         ));
     }
+    if permit.agent_checksum.is_empty() {
+        return Err(TokenError::InvalidEbdp(
+            "agent_checksum must not be empty".to_string(),
+        ));
+    }
+    validate_branch_prefix(&permit.epoch_watermark.branch_prefix)?;
     if now_unix_sec > permit.exp {
         return Err(TokenError::EbdpExpired {
             now: now_unix_sec,
@@ -397,6 +403,19 @@ pub fn verify_ebdp_permit(
         epoch_watermark: permit.epoch_watermark.clone(),
         step_seq: permit.step_seq,
     })
+}
+
+fn validate_branch_prefix(branch_prefix: &str) -> Result<(), TokenError> {
+    if branch_prefix.len() != 16
+        || !branch_prefix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(TokenError::InvalidEbdp(format!(
+            "epoch_watermark.branch_prefix must be exact 16 lowercase hex chars, got `{branch_prefix}`"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_ebdp_nonce(nonce: &str) -> Result<(), TokenError> {

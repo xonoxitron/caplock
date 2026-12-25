@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::cli::AuditMcpArgs;
 use crate::crypto::load_verified_trust_bundle;
-use crate::theme::Theme;
+use crate::theme::{AlreadyReportedError, Theme};
 
 /// Audits a live MCP HTTP endpoint (`--url`) or local MCP config/manifest file (`--config`).
 ///
@@ -24,6 +24,9 @@ use crate::theme::Theme;
 /// # Errors
 /// Returns an error on I/O, network probe, bundle verification, or `--fail-on-findings` failure.
 pub async fn run(args: AuditMcpArgs, theme: Theme) -> Result<()> {
+    if args.bundle.is_none() && args.bundle_pubkey.is_some() {
+        bail!("fail-closed: --bundle-pubkey was supplied without --bundle <path>");
+    }
     let pin_registry: Option<McpManifestPinRegistry> = if let Some(ref bundle_path) = args.bundle {
         let pk_spec = args.bundle_pubkey.as_deref().ok_or_else(|| {
             anyhow!("--bundle requires --bundle-pubkey <64-hex|path> for strict DSSE verification")
@@ -44,9 +47,23 @@ pub async fn run(args: AuditMcpArgs, theme: Theme) -> Result<()> {
         bail!("provide either --url <url> or --config <path>");
     };
 
+    let gate_failed = args.fail_on_findings && !report.passed;
+    let gate_error = if gate_failed {
+        Some(format!(
+            "MCP security audit failed (risk_score={}/100, {} finding(s))",
+            report.risk_score,
+            report.findings.len()
+        ))
+    } else {
+        None
+    };
+
     if theme.json {
         #[derive(Serialize)]
         struct AuditOut<'a> {
+            ok: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
             critical_count: usize,
             high_count: usize,
             medium_count: usize,
@@ -58,6 +75,8 @@ pub async fn run(args: AuditMcpArgs, theme: Theme) -> Result<()> {
         let medium_count = count_severity(&report, AuditSeverity::Medium);
         let info_count = count_severity(&report, AuditSeverity::Info);
         theme.print_json(&AuditOut {
+            ok: !gate_failed,
+            error: gate_error.clone(),
             critical_count,
             high_count,
             medium_count,
@@ -68,11 +87,13 @@ pub async fn run(args: AuditMcpArgs, theme: Theme) -> Result<()> {
         render_report(&report, theme);
     }
 
-    if args.fail_on_findings && !report.passed {
+    if gate_failed {
+        if theme.json {
+            return Err(anyhow::Error::new(AlreadyReportedError));
+        }
         bail!(
-            "MCP security audit failed (risk_score={}/100, {} finding(s))",
-            report.risk_score,
-            report.findings.len()
+            "{}",
+            gate_error.unwrap_or_else(|| "MCP security audit failed".to_string())
         );
     }
     Ok(())
@@ -92,6 +113,12 @@ fn audit_config_file(
         .with_context(|| format!("failed reading MCP config `{}`", path.display()))?;
     let json: Value = serde_json::from_str(&raw)
         .with_context(|| format!("invalid JSON in MCP config `{}`", path.display()))?;
+    if !json.is_object() {
+        bail!(
+            "MCP config `{}` must be a JSON object (`mcpServers` or `tools/list` payload)",
+            path.display()
+        );
+    }
     let label = path.display().to_string();
 
     // Direct `tools/list` payload format (`{ "tools": [...] }` or `{ "result": { "tools": [...] } }`)
@@ -121,20 +148,23 @@ fn audit_config_file(
                     cfg.get("headers")
                         .and_then(Value::as_object)
                         .is_some_and(|h| {
-                            h.keys().any(|k| {
-                                k.eq_ignore_ascii_case("authorization")
+                            h.iter().any(|(k, v)| {
+                                (k.eq_ignore_ascii_case("authorization")
                                     || k.eq_ignore_ascii_case("x-api-key")
-                                    || k.eq_ignore_ascii_case("x-caplock-token")
+                                    || k.eq_ignore_ascii_case("x-caplock-token"))
+                                    && v.as_str().is_some_and(|s| !s.trim().is_empty())
                             })
                         });
                 let explicit_unauth = cfg
                     .get("auth")
                     .and_then(Value::as_str)
                     .is_some_and(|a| a.eq_ignore_ascii_case("none"));
+                let url_lower = url.trim().to_ascii_lowercase();
                 if explicit_unauth
                     || (!has_auth_header
-                        && (url.starts_with("http://") || url.starts_with("https://")))
+                        && (url_lower.starts_with("http://") || url_lower.starts_with("https://")))
                 {
+                    report.auth_enforced = false;
                     report.findings.push(McpAuditFinding {
                         kind: McpFindingKind::UnauthenticatedEndpoint,
                         severity: AuditSeverity::Critical,

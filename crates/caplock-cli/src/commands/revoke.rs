@@ -14,13 +14,17 @@ use uuid::Uuid;
 
 use crate::cli::RevokeArgs;
 use crate::crypto::{load_seed_32, now_unix_ms};
-use crate::theme::Theme;
+use crate::theme::{AlreadyReportedError, Theme};
 
 /// Signs and transmits a `KillSignal/v1` NDJSON frame to a live `caplock wrap` control socket.
 ///
 /// # Errors
 /// Returns an error if arguments, signing, UDS transmission, or remote ACK validation fail.
+#[allow(clippy::too_many_lines)]
 pub async fn run(args: RevokeArgs, theme: Theme) -> Result<()> {
+    if args.timeout_ms == 0 {
+        bail!("--timeout-ms must be >= 1");
+    }
     let _ = parse_epoch_prefix_hex(&args.epoch_prefix)
         .map_err(|e| anyhow!("invalid --epoch-prefix: {e}"))?;
     let _ = SpiffeId::parse(&args.spiffe_id).map_err(|e| anyhow!("invalid --spiffe-id: {e}"))?;
@@ -69,9 +73,22 @@ pub async fn run(args: RevokeArgs, theme: Theme) -> Result<()> {
     .map_err(|e| anyhow!("KillSignal/v1 UDS transmission failed: {e}"))?;
     let rtt_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
+    let ok = ack.status == "ok";
+    let err_msg = if ok {
+        None
+    } else {
+        Some(format!(
+            "remote CAPLOCK proxy rejected KillSignal/v1 (error_code={})",
+            ack.error_code.as_deref().unwrap_or("UNKNOWN")
+        ))
+    };
+
     if theme.json {
         #[derive(Serialize)]
         struct RevokeOut<'a> {
+            ok: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
             control_sock: String,
             rtt_ms: f64,
             ack_status: String,
@@ -81,6 +98,8 @@ pub async fn run(args: RevokeArgs, theme: Theme) -> Result<()> {
             signal: &'a KillSignalV1,
         }
         theme.print_json(&RevokeOut {
+            ok,
+            error: err_msg.clone(),
             control_sock: args.control_sock.display().to_string(),
             rtt_ms,
             ack_status: ack.status.clone(),
@@ -94,7 +113,7 @@ pub async fn run(args: RevokeArgs, theme: Theme) -> Result<()> {
             "KILLSIGNAL/V1 SUBTREE REVOCATION",
             "Signed Ed25519 NDJSON over AF_UNIX (<50 ms SLA)",
         );
-        if ack.status == "ok" {
+        if ok {
             theme.pass(&format!(
                 "Subtree `{}` REVOKED in {:.3} ms (proxy apply: {} µs)",
                 signal.epoch_prefix, rtt_ms, ack.latency_us
@@ -115,11 +134,8 @@ pub async fn run(args: RevokeArgs, theme: Theme) -> Result<()> {
         theme.kv("Trigger Reason", &format!("{:?}", signal.trigger_reason));
     }
 
-    if ack.status != "ok" {
-        bail!(
-            "remote CAPLOCK proxy rejected KillSignal/v1 (error_code={})",
-            ack.error_code.as_deref().unwrap_or("UNKNOWN")
-        );
+    if !ok {
+        return Err(anyhow::Error::new(AlreadyReportedError));
     }
     Ok(())
 }

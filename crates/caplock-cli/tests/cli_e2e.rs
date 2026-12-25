@@ -668,3 +668,590 @@ fn cli_fail_closed_wrap_and_token_mint_reject_insecure_configs() {
         String::from_utf8_lossy(&verified_seal.stdout)
     );
 }
+
+fn assert_json_failure(args: &[&str], label: &str) -> Value {
+    let out = run_caplock(args);
+    assert!(
+        !out.status.success(),
+        "{label}: expected non-zero exit, got success. stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{label}: --json error path MUST emit a single valid JSON document (err={e}). stdout=`{}` stderr=`{}`",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(
+        parsed["ok"],
+        Value::Bool(false),
+        "{label}: expected ok=false in JSON error output: {parsed}"
+    );
+    assert!(
+        parsed["error"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "{label}: expected non-empty error string in JSON output: {parsed}"
+    );
+    parsed
+}
+
+#[test]
+fn cli_json_error_validity_and_exit_codes_across_all_subcommands() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root_seed_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    let dummy_pk = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
+    let key_hex = "000102030405060708090a0b0c0d0e0f";
+    let checksum = "blake3:9ced235689a6ca753f0e85bf45103e244bdd2080ad6537e987bfa200713916fe";
+
+    // 1. audit-mcp --fail-on-findings --json MUST emit ONE valid JSON object (no double JSON!)
+    let audit_fail = assert_json_failure(
+        &[
+            "audit-mcp",
+            "--config",
+            "examples/vulnerable_mcp_config.json",
+            "--fail-on-findings",
+            "--json",
+        ],
+        "audit-mcp --fail-on-findings --json",
+    );
+    assert_eq!(audit_fail["report"]["risk_score"], 100);
+    assert_eq!(audit_fail["report"]["passed"], false);
+
+    // 2. audit-mcp non-object JSON config & orphan --bundle-pubkey fail closed with valid JSON
+    let non_obj_path = tmp.path().join("array.json");
+    std::fs::write(&non_obj_path, "[]").expect("write array.json");
+    assert_json_failure(
+        &[
+            "audit-mcp",
+            "--config",
+            non_obj_path.to_str().expect("utf8"),
+            "--json",
+        ],
+        "audit-mcp non-object JSON",
+    );
+    assert_json_failure(
+        &[
+            "audit-mcp",
+            "--config",
+            "examples/vulnerable_mcp_config.json",
+            "--bundle-pubkey",
+            dummy_pk,
+            "--json",
+        ],
+        "audit-mcp orphan --bundle-pubkey",
+    );
+
+    // 3. audit-mcp catches uppercase HTTP:// and empty Authorization header as UnauthenticatedEndpoint
+    let tricky_mcp = tmp.path().join("tricky_mcp.json");
+    std::fs::write(
+        &tricky_mcp,
+        r#"{
+            "mcpServers": {
+                "upper-empty-auth": {
+                    "url": "HTTP://internal-mcp.corp.example/mcp",
+                    "headers": { "Authorization": "   " }
+                }
+            }
+        }"#,
+    )
+    .expect("write tricky_mcp.json");
+    let tricky_out = run_caplock(&[
+        "audit-mcp",
+        "--config",
+        tricky_mcp.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(tricky_out.status.success());
+    let tricky_json: Value = serde_json::from_slice(&tricky_out.stdout).expect("tricky json");
+    assert_eq!(tricky_json["report"]["auth_enforced"], false);
+    assert_eq!(tricky_json["report"]["passed"], false);
+
+    // 4. seal init invalid quorum parameters & duplicate signers fail closed with valid JSON
+    assert_json_failure(
+        &[
+            "seal",
+            "init",
+            "--scheme",
+            "ed25519",
+            "--threshold",
+            "2",
+            "--participants",
+            "3",
+            "--json",
+        ],
+        "seal init ed25519 2-of-3",
+    );
+    assert_json_failure(
+        &[
+            "seal",
+            "init",
+            "--scheme",
+            "frost",
+            "--threshold",
+            "1",
+            "--participants",
+            "1",
+            "--json",
+        ],
+        "seal init frost 1-of-1",
+    );
+    assert_json_failure(
+        &[
+            "seal",
+            "init",
+            "--scheme",
+            "multisig",
+            "--signers",
+            "did:caplock:a,did:caplock:a,did:caplock:b",
+            "--json",
+        ],
+        "seal init duplicate signers",
+    );
+
+    // 5. seal sign rejects negative spend, ttl=0, duplicate/out-of-range participants
+    let ks_path = tmp.path().join("ks.json");
+    let init_ok = run_caplock(&[
+        "seal",
+        "init",
+        "--scheme",
+        "frost",
+        "--out",
+        ks_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(init_ok.status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&ks_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "secret keyset file must have 0600 permissions");
+    }
+    assert_json_failure(
+        &[
+            "seal",
+            "sign",
+            "--keyset",
+            ks_path.to_str().expect("utf8"),
+            "--max-spend-usd=-1.0",
+            "--json",
+        ],
+        "seal sign negative spend",
+    );
+    assert_json_failure(
+        &[
+            "seal",
+            "sign",
+            "--keyset",
+            ks_path.to_str().expect("utf8"),
+            "--ttl-sec",
+            "0",
+            "--json",
+        ],
+        "seal sign ttl 0",
+    );
+    assert_json_failure(
+        &[
+            "seal",
+            "sign",
+            "--keyset",
+            ks_path.to_str().expect("utf8"),
+            "--participants",
+            "1,1",
+            "--json",
+        ],
+        "seal sign duplicate participant",
+    );
+    assert_json_failure(
+        &[
+            "seal",
+            "sign",
+            "--keyset",
+            ks_path.to_str().expect("utf8"),
+            "--participants",
+            "1,9",
+            "--json",
+        ],
+        "seal sign out-of-range participant",
+    );
+
+    // 6. seal verify wrong pubkey & expired seal fail closed with valid JSON
+    assert_json_failure(
+        &[
+            "seal",
+            "verify",
+            "examples/sample_intent_seal.json",
+            "--pubkey",
+            dummy_pk,
+            "--skip-expiry",
+            "--json",
+        ],
+        "seal verify wrong pubkey",
+    );
+    assert_json_failure(
+        &[
+            "seal",
+            "verify",
+            "examples/sample_intent_seal.json",
+            "--pubkey",
+            "292a9edb3b62cbbefd5c99cfa5622e804ff1fb0fa57509b164b2024007535013",
+            "--now",
+            "2000000000",
+            "--json",
+        ],
+        "seal verify expired",
+    );
+
+    // 7. token mint fail-closed checks + token verify WITHOUT --tool MUST still enforce expiry, checksum & spend!
+    assert_json_failure(
+        &[
+            "token",
+            "mint",
+            "--root-key",
+            root_seed_hex,
+            "--agent-checksum",
+            checksum,
+            "--ttl-sec",
+            "0",
+            "--json",
+        ],
+        "token mint ttl 0",
+    );
+    assert_json_failure(
+        &[
+            "token",
+            "mint",
+            "--root-key",
+            root_seed_hex,
+            "--agent-checksum",
+            checksum,
+            "--seal-pubkey",
+            dummy_pk,
+            "--json",
+        ],
+        "token mint orphan --seal-pubkey",
+    );
+    assert_json_failure(
+        &[
+            "token",
+            "mint",
+            "--root-key",
+            root_seed_hex,
+            "--agent-checksum",
+            checksum,
+            "--bundle-pubkey",
+            dummy_pk,
+            "--json",
+        ],
+        "token mint orphan --bundle-pubkey",
+    );
+
+    let tok_path = tmp.path().join("cap.tok");
+    let root_pk_hex = hex::encode(ed25519_verifying_key_from_seed(&[0x11; 32]));
+    let mint_ok = run_caplock(&[
+        "token",
+        "mint",
+        "--root-key",
+        root_seed_hex,
+        "--agent-checksum",
+        checksum,
+        "--max-spend-usd",
+        "5.0",
+        "--ttl-sec",
+        "60",
+        "--out",
+        tok_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(mint_ok.status.success());
+
+    // Without --tool: expired timestamp MUST fail!
+    assert_json_failure(
+        &[
+            "token",
+            "verify",
+            "--token",
+            tok_path.to_str().expect("utf8"),
+            "--root-pubkey",
+            &root_pk_hex,
+            "--now",
+            "9999999999",
+            "--json",
+        ],
+        "token verify expired without --tool",
+    );
+    // Without --tool: wrong explicit --agent-checksum MUST fail!
+    assert_json_failure(
+        &[
+            "token",
+            "verify",
+            "--token",
+            tok_path.to_str().expect("utf8"),
+            "--root-pubkey",
+            &root_pk_hex,
+            "--agent-checksum",
+            "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+            "--json",
+        ],
+        "token verify checksum mismatch without --tool",
+    );
+    // Without --tool: spend exceeding cap MUST fail!
+    assert_json_failure(
+        &[
+            "token",
+            "verify",
+            "--token",
+            tok_path.to_str().expect("utf8"),
+            "--root-pubkey",
+            &root_pk_hex,
+            "--spend-usd",
+            "6.0",
+            "--json",
+        ],
+        "token verify spend cap exceeded without --tool",
+    );
+    // Overflow / negative --spend-usd MUST fail!
+    assert_json_failure(
+        &[
+            "token",
+            "verify",
+            "--token",
+            tok_path.to_str().expect("utf8"),
+            "--root-pubkey",
+            &root_pk_hex,
+            "--spend-usd",
+            "1e20",
+            "--json",
+        ],
+        "token verify huge spend overflow",
+    );
+
+    // 8. ebdp mint/verify fail-closed with valid JSON
+    assert_json_failure(
+        &[
+            "ebdp",
+            "mint",
+            "--pdp-key",
+            root_seed_hex,
+            "--token",
+            tok_path.to_str().expect("utf8"),
+            "--target-uri",
+            "mcp://test",
+            "--tool",
+            "t",
+            "--manifest-hash",
+            checksum,
+            "--ttl-sec",
+            "0",
+            "--json",
+        ],
+        "ebdp mint ttl 0",
+    );
+    assert_json_failure(
+        &[
+            "ebdp",
+            "mint",
+            "--pdp-key",
+            root_seed_hex,
+            "--token",
+            tok_path.to_str().expect("utf8"),
+            "--epoch-prefix",
+            "NOTHEX",
+            "--target-uri",
+            "mcp://test",
+            "--tool",
+            "t",
+            "--manifest-hash",
+            checksum,
+            "--json",
+        ],
+        "ebdp mint invalid --epoch-prefix with --token",
+    );
+
+    // 9. lineage case-insensitive header & env parsing + JSON error paths
+    let golden_hex = "0194b8f27c417e200000000b0009b74b";
+    let upper_hdr = run_caplock(&[
+        "lineage",
+        "inspect",
+        &format!("X-CAPLOCK-LINEAGE: {golden_hex}"),
+        "--key",
+        key_hex,
+        "--json",
+    ]);
+    assert!(
+        upper_hdr.status.success(),
+        "case-insensitive X-CAPLOCK-LINEAGE header must pass: {}",
+        String::from_utf8_lossy(&upper_hdr.stdout)
+    );
+    let uhj: Value = serde_json::from_slice(&upper_hdr.stdout).expect("upper hdr json");
+    assert_eq!(uhj["carrier"], "http_header");
+
+    let env_ok = run_caplock(&[
+        "lineage",
+        "inspect",
+        &format!("CAPLOCK_LINEAGE={golden_hex}"),
+        "--key",
+        key_hex,
+        "--json",
+    ]);
+    assert!(env_ok.status.success());
+    let env_j: Value = serde_json::from_slice(&env_ok.stdout).expect("env json");
+    assert_eq!(env_j["carrier"], "env_entry");
+
+    assert_json_failure(
+        &[
+            "lineage",
+            "encode",
+            "--key",
+            key_hex,
+            "--epoch-prefix",
+            "0194b8f27c417e20",
+            "--flags",
+            "0x10",
+            "--json",
+        ],
+        "lineage encode overflow flags",
+    );
+    assert_json_failure(
+        &[
+            "lineage",
+            "inspect",
+            "0194b8f27c417e200000000b0001b74b",
+            "--key",
+            key_hex,
+            "--json",
+        ],
+        "lineage inspect bad MAC --json",
+    );
+
+    // 10. wrap SSRF/invalid upstream schemes, userinfo, invalid SPIFFE ID, bad kill_prefix_bits
+    for (label, bad_upstream) in [
+        ("wrap file:// upstream", "file:///etc/passwd"),
+        ("wrap gopher:// upstream", "gopher://127.0.0.1:70"),
+        ("wrap userinfo upstream", "http://user:pass@127.0.0.1:9"),
+    ] {
+        assert_json_failure(
+            &[
+                "wrap",
+                "--observe",
+                "--listen",
+                "127.0.0.1:0",
+                "--upstream",
+                bad_upstream,
+                "--json",
+            ],
+            label,
+        );
+    }
+    assert_json_failure(
+        &[
+            "wrap",
+            "--observe",
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--proxy-spiffe-id",
+            "https://not-a-spiffe-id",
+            "--json",
+        ],
+        "wrap invalid --proxy-spiffe-id",
+    );
+    assert_json_failure(
+        &[
+            "wrap",
+            "--observe",
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--kill-prefix-bits",
+            "65",
+            "--json",
+        ],
+        "wrap --kill-prefix-bits 65",
+    );
+    assert_json_failure(
+        &[
+            "revoke",
+            "--control-sock",
+            "/tmp/nonexistent-caplock-revoke.sock",
+            "--epoch-prefix",
+            "0194b8f27c417e20",
+            "--spiffe-id",
+            "spiffe://acme.prod/ns/agents/sa/triage",
+            "--key",
+            root_seed_hex,
+            "--timeout-ms",
+            "0",
+            "--json",
+        ],
+        "revoke --timeout-ms 0",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_revoke_rejected_signature_emits_single_valid_json_error() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let control_sock = tmp.path().join("control_reject.sock");
+    let node_seed_hex = "5555555555555555555555555555555555555555555555555555555555555555";
+    let wrong_seed_hex = "9999999999999999999999999999999999999999999999999999999999999999";
+    let bulkhead_pk_hex = hex::encode(ed25519_verifying_key_from_seed(&[0x44; 32]));
+
+    let mut child = Command::new(caplock_bin())
+        .args([
+            "wrap",
+            "--enforce",
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--control-sock",
+            control_sock.to_str().expect("utf8"),
+            "--node-key",
+            node_seed_hex,
+            "--bulkhead-pubkey",
+            &bulkhead_pk_hex,
+            "--json",
+        ])
+        .current_dir(repo_root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn caplock wrap");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read readiness line");
+    let startup: Value = serde_json::from_str(&line).expect("startup json");
+    assert_eq!(startup["status"], "listening");
+
+    // Sign KillSignal/v1 with WRONG key -> proxy rejects -> CLI exits non-zero with ONE valid JSON doc!
+    let rejected = assert_json_failure(
+        &[
+            "revoke",
+            "--control-sock",
+            control_sock.to_str().expect("utf8"),
+            "--epoch-prefix",
+            "0194b8f27c417e20",
+            "--spiffe-id",
+            "spiffe://acme.prod/ns/agents/sa/issue-triage",
+            "--key",
+            wrong_seed_hex,
+            "--json",
+        ],
+        "revoke wrong signature --json",
+    );
+    assert_eq!(rejected["ack_status"], "error");
+    assert!(rejected["error_code"].is_string());
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

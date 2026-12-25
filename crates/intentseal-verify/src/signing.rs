@@ -1,6 +1,7 @@
 //! Signing helpers for `IntentSeal/v1` (`ED25519_SINGLE`, `ED25519_THRESHOLD_MULTISIG`,
 //! and RFC 9591 `FROST_ED25519_SHA512`) plus reusable detached Ed25519 JCS helpers.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -74,6 +75,11 @@ pub fn sign_ed25519_single(
             "sign_ed25519_single requires QuorumScheme::Ed25519Single".to_string(),
         ));
     }
+    if seal.quorum.threshold_m != 1 || seal.quorum.signers.len() != 1 {
+        return Err(IntentSealError::InvalidQuorum(
+            "sign_ed25519_single requires threshold_m == 1 and exactly 1 signer".to_string(),
+        ));
+    }
     let payload = signing_payload(seal)?;
     let sk = SigningKey::from_bytes(signing_seed);
     let sig = sk.sign(&payload);
@@ -97,17 +103,22 @@ pub fn sign_ed25519_multisig(
             "sign_ed25519_multisig requires QuorumScheme::Ed25519ThresholdMultisig".to_string(),
         ));
     }
-    if signer_seeds.len() != seal.quorum.signers.len() {
+    if signer_seeds.is_empty() || signer_seeds.len() != seal.quorum.signers.len() {
         return Err(IntentSealError::InvalidQuorum(format!(
-            "expected {} signer seeds matching quorum.signers, got {}",
+            "expected {} non-empty signer seeds matching quorum.signers, got {}",
             seal.quorum.signers.len(),
             signer_seeds.len()
         )));
     }
     let payload = signing_payload(seal)?;
+    let mut seen_pubkeys = BTreeSet::new();
     let mut entries = Vec::with_capacity(signer_seeds.len());
-    for seed in signer_seeds {
+    for (signer, seed) in seal.quorum.signers.iter().zip(signer_seeds.iter()) {
         let sk = SigningKey::from_bytes(seed);
+        let pk = sk.verifying_key().to_bytes();
+        if !seen_pubkeys.insert(pk) {
+            return Err(IntentSealError::DuplicateSigner(signer.clone()));
+        }
         let sig = sk.sign(&payload);
         entries.push(format!(
             "base64url:{}",
@@ -120,7 +131,7 @@ pub fn sign_ed25519_multisig(
 
 #[cfg(feature = "signing")]
 mod frost_support {
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::format;
     use alloc::string::ToString;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -204,12 +215,29 @@ mod frost_support {
                 "sign_frost_quorum requires QuorumScheme::FrostEd25519Sha512".to_string(),
             ));
         }
-        if participant_indices.len() < usize::from(seal.quorum.threshold_m) {
+        if seal.quorum.threshold_m < 2 || seal.quorum.threshold_m > seal.quorum.participants_n {
             return Err(IntentSealError::InvalidQuorum(format!(
-                "participant count ({}) is below threshold_m ({})",
-                participant_indices.len(),
-                seal.quorum.threshold_m
+                "FROST threshold_m ({}) must be in 2..={}",
+                seal.quorum.threshold_m, seal.quorum.participants_n
             )));
+        }
+        if participant_indices.len() < usize::from(seal.quorum.threshold_m)
+            || participant_indices.len() > usize::from(seal.quorum.participants_n)
+        {
+            return Err(IntentSealError::InvalidQuorum(format!(
+                "participant count ({}) must be in {}..={}",
+                participant_indices.len(),
+                seal.quorum.threshold_m,
+                seal.quorum.participants_n
+            )));
+        }
+        let mut unique_participants = BTreeSet::new();
+        for &idx in participant_indices {
+            if !unique_participants.insert(idx) {
+                return Err(IntentSealError::InvalidQuorum(format!(
+                    "duplicate FROST participant index {idx}"
+                )));
+            }
         }
 
         let payload = signing_payload(seal)?;
@@ -234,8 +262,12 @@ mod frost_support {
             let ident = frost::Identifier::try_from(idx).map_err(|e| {
                 IntentSealError::FrostError(format!("invalid participant {idx}: {e}"))
             })?;
-            let kp = &keyset.key_packages[&idx];
-            let nonces = &nonces_map[&ident];
+            let kp = keyset.key_packages.get(&idx).ok_or_else(|| {
+                IntentSealError::FrostError(format!("missing key package for participant {idx}"))
+            })?;
+            let nonces = nonces_map.get(&ident).ok_or_else(|| {
+                IntentSealError::FrostError(format!("missing round1 nonces for participant {idx}"))
+            })?;
             let share = frost::round2::sign(&signing_package, nonces, kp)
                 .map_err(|e| IntentSealError::FrostError(format!("round2 sign failed: {e}")))?;
             sig_shares.insert(ident, share);

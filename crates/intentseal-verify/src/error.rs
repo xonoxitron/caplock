@@ -15,6 +15,12 @@ pub enum JcsError {
     /// Encountered an unsupported JSON numeric representation.
     #[error("unsupported JSON number representation")]
     UnsupportedNumber,
+    /// JSON container nesting exceeded the hard stack-safety ceiling.
+    #[error("JSON nesting depth exceeded maximum allowed limit ({0})")]
+    MaxDepthExceeded(usize),
+    /// JSON object emitted a duplicate property name during canonical serialization.
+    #[error("duplicate JSON object key `{0}` is forbidden in canonical JCS")]
+    DuplicateKey(String),
 }
 
 /// Errors returned during `IntentSeal/v1` verification, signing, or governance guard checks.

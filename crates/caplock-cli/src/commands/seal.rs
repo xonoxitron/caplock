@@ -104,6 +104,17 @@ fn run_init(args: &SealInitArgs, theme: Theme) -> Result<()> {
     if threshold_m < 1 || threshold_m > participants_n {
         bail!("invalid quorum parameters: threshold M={threshold_m} must be in 1..=N={participants_n}");
     }
+    match scheme {
+        QuorumScheme::Ed25519Single if threshold_m != 1 || participants_n != 1 => {
+            bail!("ED25519_SINGLE requires 1-of-1 quorum (got {threshold_m}-of-{participants_n})");
+        }
+        QuorumScheme::FrostEd25519Sha512 if threshold_m < 2 || participants_n < 2 => {
+            bail!(
+                "FROST_ED25519_SHA512 requires threshold M>=2 and participants N>=2 (got {threshold_m}-of-{participants_n})"
+            );
+        }
+        _ => {}
+    }
 
     let custom_dids: Vec<String> = args
         .signers
@@ -129,6 +140,15 @@ fn run_init(args: &SealInitArgs, theme: Theme) -> Result<()> {
             format!("did:caplock:acme:approver-{idx}")
         }
     };
+    {
+        let mut seen_dids = std::collections::BTreeSet::new();
+        for idx in 1..=participants_n {
+            let did = did_for(idx);
+            if !seen_dids.insert(did.clone()) {
+                bail!("duplicate signer DID `{did}` in quorum participant list");
+            }
+        }
+    }
 
     let rng_seed = if let Some(hex_seed) = args.seed.as_deref() {
         decode_hex_32(hex_seed).context("invalid --seed")?
@@ -267,6 +287,15 @@ fn run_sign(args: &SealSignArgs, theme: Theme) -> Result<()> {
         parsed.sig.clear();
         parsed
     } else {
+        if !args.max_spend_usd.is_finite() || args.max_spend_usd < 0.0 {
+            bail!("--max-spend-usd must be finite and non-negative");
+        }
+        if args.ttl_sec == 0 {
+            bail!("--ttl-sec must be >= 1");
+        }
+        if args.seal_ttl_sec == 0 {
+            bail!("--seal-ttl-sec must be >= 1");
+        }
         let action_type = parse_action_type(&args.action_type)?;
         let action_tier = match args.action_tier.as_deref() {
             Some(t) => parse_action_tier(t)?,
@@ -700,6 +729,7 @@ fn build_resolver_from_keyset(ks: &SealKeysetFile) -> Result<StaticKeyResolver> 
 fn resolve_participant_indices(ks: &SealKeysetFile, spec: Option<&str>) -> Result<Vec<u16>> {
     if let Some(raw) = spec {
         let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         for part in raw.split(',') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
@@ -708,6 +738,15 @@ fn resolve_participant_indices(ks: &SealKeysetFile, spec: Option<&str>) -> Resul
             let idx: u16 = trimmed
                 .parse()
                 .with_context(|| format!("invalid participant index `{trimmed}`"))?;
+            if idx < 1 || idx > ks.participants_n {
+                bail!(
+                    "participant index {idx} out of range 1..={}",
+                    ks.participants_n
+                );
+            }
+            if !seen.insert(idx) {
+                bail!("duplicate participant index {idx} in --participants");
+            }
             out.push(idx);
         }
         if out.len() < usize::from(ks.threshold_m) {

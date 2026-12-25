@@ -81,7 +81,7 @@ pub fn spawn_kill_signal_listener(
     state: Arc<ProxyState>,
     sock_path: PathBuf,
 ) -> Result<UdsControlHandle, ProxyError> {
-    if sock_path.exists() {
+    if sock_path.symlink_metadata().is_ok() {
         std::fs::remove_file(&sock_path).map_err(|e| {
             ProxyError::Uds(format!(
                 "failed to remove stale socket `{}`: {e}",
@@ -97,25 +97,27 @@ pub fn spawn_kill_signal_listener(
     })?;
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |e| {
-                ProxyError::Uds(format!(
-                    "failed setting 0600 permissions on control socket `{}`: {e}",
-                    sock_path.display()
-                ))
-            },
-        )?;
+        if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&sock_path);
+            return Err(ProxyError::Uds(format!(
+                "failed setting 0600 permissions on control socket `{}`: {e}",
+                sock_path.display()
+            )));
+        }
     }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let peer_shutdown_base = shutdown_rx.clone();
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UDS_CONNECTIONS));
     let task = tokio::spawn(async move {
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
+                _ = shutdown_rx.wait_for(|&flag| flag) => {
+                    break;
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
@@ -126,7 +128,7 @@ pub fn spawn_kill_signal_listener(
                                 continue;
                             };
                             let st = Arc::clone(&state);
-                            let peer_shutdown = shutdown_rx.clone();
+                            let peer_shutdown = peer_shutdown_base.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 handle_control_connection(st, stream, peer_shutdown).await;
@@ -174,13 +176,13 @@ async fn handle_control_connection(
     let write_timeout = Duration::from_millis(state.config.uds_timeout_ms.max(100));
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         let started = Instant::now();
         let line_res = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
+            _ = shutdown_rx.wait_for(|&flag| flag) => {
+                break;
             }
             res = tokio::time::timeout(idle_timeout, read_bounded_ndjson_line(&mut reader)) => {
                 if let Ok(inner) = res {

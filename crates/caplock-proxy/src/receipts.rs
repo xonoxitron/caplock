@@ -6,6 +6,7 @@
 //! and decision latency in microseconds, plus HMAC-SHA256 `X-Caplock-Receipt-Ref` headers.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 use crate::error::ProxyError;
 
@@ -276,13 +278,24 @@ pub fn generate_trace_id() -> String {
 
 /// Thread-safe signed `ActionReceipt/v1` logger backed by a bounded in-memory ring buffer
 /// and an optional append-only NDJSON audit log file.
-#[derive(Debug)]
 pub struct ActionReceiptLogger {
-    signing_seed: [u8; 32],
-    session_key: [u8; 16],
+    signing_seed: Zeroizing<[u8; 32]>,
+    session_key: Zeroizing<[u8; 16]>,
     max_entries: usize,
     sink_path: Option<PathBuf>,
     ring: Mutex<VecDeque<SignedActionReceipt>>,
+}
+
+impl fmt::Debug for ActionReceiptLogger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionReceiptLogger")
+            .field("signing_seed", &"<redacted>")
+            .field("session_key", &"<redacted>")
+            .field("max_entries", &self.max_entries)
+            .field("sink_path", &self.sink_path)
+            .field("buffered_entries", &self.ring.lock().len())
+            .finish()
+    }
 }
 
 impl ActionReceiptLogger {
@@ -306,8 +319,8 @@ impl ActionReceiptLogger {
         max_entries: usize,
     ) -> Self {
         Self {
-            signing_seed,
-            session_key,
+            signing_seed: Zeroizing::new(signing_seed),
+            session_key: Zeroizing::new(session_key),
             max_entries: max_entries.max(1),
             sink_path,
             ring: Mutex::new(VecDeque::new()),
@@ -321,16 +334,18 @@ impl ActionReceiptLogger {
     /// Returns [`ProxyError::Canonicalization`] if JCS encoding fails.
     pub fn record(&self, receipt: ActionReceiptV1) -> Result<SignedActionReceipt, ProxyError> {
         let signed = sign_action_receipt(receipt, &self.signing_seed, &self.session_key)?;
-
-        if let Some(ref path) = self.sink_path {
-            if let Ok(line) = serde_json::to_string(&signed) {
-                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(file, "{line}");
-                }
-            }
-        }
+        let serialized_line = self
+            .sink_path
+            .as_ref()
+            .and_then(|_| serde_json::to_string(&signed).ok());
 
         let mut guard = self.ring.lock();
+        if let (Some(ref path), Some(mut line)) = (&self.sink_path, serialized_line) {
+            line.push('\n');
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
         if guard.len() >= self.max_entries {
             let _ = guard.pop_front();
         }
@@ -378,5 +393,179 @@ impl ActionReceiptLogger {
             out.push('\n');
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signature, VerifyingKey};
+    use intentseal_verify::ed25519_verifying_key_from_seed;
+    use std::sync::Arc;
+
+    fn sample_receipt(seq: u64, class_uid: u32) -> ActionReceiptV1 {
+        ActionReceiptV1 {
+            schema: ACTION_RECEIPT_SCHEMA_V1.to_string(),
+            receipt_id: format!("rcpt-{seq:08}"),
+            ocsf_version: OCSF_VERSION.to_string(),
+            class_uid,
+            trace_id: generate_trace_id(),
+            timestamp_ms: 1_798_234_810_000 + seq,
+            proxy_mode: "enforce".to_string(),
+            decision: ReceiptDecision::Allow,
+            reason_code: "ALLOW".to_string(),
+            proxy_spiffe_id: "spiffe://caplock.local/ns/sec/sa/caplock-proxy".to_string(),
+            actor_spiffe_id: Some("spiffe://acme.prod/ns/agents/sa/triage".to_string()),
+            epoch_prefix: "0194b8f27c417e20".to_string(),
+            agent_checksum: None,
+            route_kind: "api".to_string(),
+            method: "POST".to_string(),
+            target_uri: "/v2/test".to_string(),
+            tool_name: None,
+            taint_c: 0,
+            taint_i: 1,
+            decision_latency_us: 42,
+            http_status: 200,
+            spend_microusd: None,
+            lineage_hex: Some("0194b8f27c417e200000000b0009b74b".to_string()),
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn receipt_schema_ocsf_classes_dsse_signature_and_hmac_ref_integrity() {
+        let seed = [0xA5_u8; 32];
+        let pk_bytes = ed25519_verifying_key_from_seed(&seed);
+        let session_key = [0x3C_u8; 16];
+
+        // Both OCSF 3002 (Authentication) and 6003 (API Activity) verify cleanly
+        for class_uid in [OCSF_CLASS_AUTHENTICATION, OCSF_CLASS_API_ACTIVITY] {
+            let signed = sign_action_receipt(sample_receipt(1, class_uid), &seed, &session_key)
+                .expect("sign");
+            let sha = verify_action_receipt(&signed.receipt, &pk_bytes).expect("verify");
+            assert_eq!(sha, signed.ocsf_sha256);
+
+            // Strictly verify in-toto DSSE v1.0 signature bytes!
+            let payload_bytes = STANDARD
+                .decode(&signed.dsse.payload)
+                .expect("decode dsse payload");
+            let pae = dsse_pae(&signed.dsse.payload_type, &payload_bytes);
+            let sig_bytes = STANDARD
+                .decode(&signed.dsse.signatures[0].sig)
+                .expect("decode dsse sig");
+            let sig = Signature::from_slice(&sig_bytes).expect("ed25519 sig");
+            let vk = VerifyingKey::from_bytes(&pk_bytes).expect("vk");
+            vk.verify_strict(&pae, &sig).expect("DSSE verify_strict");
+        }
+
+        // Invalid schema and unsupported OCSF class_uid MUST fail closed
+        let mut bad_schema = sign_action_receipt(
+            sample_receipt(2, OCSF_CLASS_API_ACTIVITY),
+            &seed,
+            &session_key,
+        )
+        .expect("sign")
+        .receipt;
+        bad_schema.schema = "caplock.action_receipt/v99".to_string();
+        assert!(verify_action_receipt(&bad_schema, &pk_bytes).is_err());
+
+        let mut bad_class = sign_action_receipt(
+            sample_receipt(3, OCSF_CLASS_API_ACTIVITY),
+            &seed,
+            &session_key,
+        )
+        .expect("sign")
+        .receipt;
+        bad_class.class_uid = 9999;
+        assert!(verify_action_receipt(&bad_class, &pk_bytes).is_err());
+
+        // HMAC receipt_ref binds receipt_id, ocsf_sha256, and lineage_hex
+        let ref1 = compute_receipt_ref("r1", "sha256:aa", Some("00"), &session_key);
+        let ref2 = compute_receipt_ref("r1", "sha256:ab", Some("00"), &session_key);
+        let ref3 = compute_receipt_ref("r1", "sha256:aa", Some("01"), &session_key);
+        assert_ne!(ref1, ref2);
+        assert_ne!(ref1, ref3);
+    }
+
+    #[test]
+    fn receipt_logger_8192_ring_wraparound_zero_cap_clamp_and_debug_redaction() {
+        let seed = [0x77_u8; 32];
+        let session_key = [0x88_u8; 16];
+        let logger = ActionReceiptLogger::new(seed, session_key, None);
+        assert!(logger.is_empty());
+
+        // Debug representation MUST redact cryptographic keys!
+        let dbg = format!("{logger:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("119, 119"));
+        assert!(!dbg.contains("136, 136"));
+
+        // Exact DEFAULT_RECEIPT_RING_CAPACITY (8,192) wrap-around without panic or unbounded growth
+        let total = DEFAULT_RECEIPT_RING_CAPACITY + 16;
+        for i in 0..total {
+            let _ = logger
+                .record(sample_receipt(i as u64, OCSF_CLASS_API_ACTIVITY))
+                .expect("record");
+        }
+        assert_eq!(logger.len(), DEFAULT_RECEIPT_RING_CAPACITY);
+        let all = logger.all();
+        assert_eq!(all.len(), DEFAULT_RECEIPT_RING_CAPACITY);
+        assert_eq!(all[0].receipt.receipt_id, "rcpt-00000016");
+        assert_eq!(
+            all.last().map(|r| r.receipt.receipt_id.as_str()),
+            Some("rcpt-00008207")
+        );
+        let recent = logger.recent(5);
+        assert_eq!(recent.len(), 5);
+        assert_eq!(recent[0].receipt.receipt_id, "rcpt-00008203");
+
+        // Zero capacity clamps safely to 1 without panic
+        let tiny = ActionReceiptLogger::with_capacity(seed, session_key, None, 0);
+        let _ = tiny
+            .record(sample_receipt(1, OCSF_CLASS_API_ACTIVITY))
+            .expect("1");
+        let _ = tiny
+            .record(sample_receipt(2, OCSF_CLASS_API_ACTIVITY))
+            .expect("2");
+        assert_eq!(tiny.len(), 1);
+        assert_eq!(tiny.all()[0].receipt.receipt_id, "rcpt-00000002");
+    }
+
+    #[test]
+    fn receipt_logger_concurrent_ndjson_file_appends_have_zero_interleaving() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sink = tmp.path().join("concurrent.ndjson");
+        let seed = [0x91_u8; 32];
+        let pk = ed25519_verifying_key_from_seed(&seed);
+        let logger = Arc::new(ActionReceiptLogger::new(
+            seed,
+            [0x42; 16],
+            Some(sink.clone()),
+        ));
+
+        let mut threads = Vec::new();
+        for t in 0..8_u64 {
+            let l = Arc::clone(&logger);
+            threads.push(std::thread::spawn(move || {
+                for j in 0..25_u64 {
+                    let _ = l
+                        .record(sample_receipt(t * 100 + j, OCSF_CLASS_API_ACTIVITY))
+                        .expect("concurrent record");
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("thread join");
+        }
+
+        assert_eq!(logger.len(), 200);
+        let raw = std::fs::read_to_string(&sink).expect("read sink");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            let parsed: SignedActionReceipt =
+                serde_json::from_str(line).expect("valid non-interleaved JSON line");
+            assert!(verify_action_receipt(&parsed.receipt, &pk).is_ok());
+        }
     }
 }

@@ -119,6 +119,9 @@ pub enum LineageError {
     /// Required `caplock-lineage` member was absent from a W3C `baggage` header.
     #[error("W3C baggage header does not contain a `caplock-lineage` member")]
     MissingBaggageMember,
+    /// W3C `baggage` header contained multiple `caplock-lineage` members (fail-closed against smuggling).
+    #[error("W3C baggage header contains duplicate `caplock-lineage` members")]
+    DuplicateBaggageMember,
     /// Environment variable string did not begin with `CAPLOCK_LINEAGE=`.
     #[error("expected `CAPLOCK_LINEAGE=<32-hex>` environment entry")]
     InvalidEnvEntry,

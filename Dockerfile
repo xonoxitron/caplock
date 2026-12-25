@@ -20,7 +20,7 @@ COPY crates ./crates
 
 # Build stripped release binary (Cargo.toml release profile sets strip = "symbols")
 # and prepare non-root /run/caplock socket directory (UID/GID 65532 in distroless:nonroot)
-RUN cargo build --release -p caplock-cli --bin caplock \
+RUN cargo build --release --locked -p caplock-cli --bin caplock \
     && mkdir -p /run/caplock \
     && chown 65532:65532 /run/caplock \
     && chmod 0750 /run/caplock

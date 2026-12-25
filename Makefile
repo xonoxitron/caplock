@@ -17,8 +17,9 @@ fmt-fix: ## Format all Rust source files
 lint: ## Run Clippy with -D warnings across all targets
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
-test-nostd: ## Verify intentseal-verify compiles under #![no_std] + alloc
+test-nostd: ## Verify intentseal-verify compiles & passes tests under #![no_std] + alloc
 	$(CARGO) check -p intentseal-verify --no-default-features
+	$(CARGO) test -p intentseal-verify --no-default-features
 
 test: test-nostd ## Run full workspace test suite
 	$(CARGO) test --workspace

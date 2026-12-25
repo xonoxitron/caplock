@@ -9,6 +9,7 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use intentseal_verify::canonicalize_jcs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use subtle::ConstantTimeEq as _;
 
 use crate::error::TokenError;
 
@@ -221,7 +222,18 @@ impl VerifiedTrustBundle {
     /// Returns [`TokenError::InvalidTrustBundle`] if `model_id_digest` is not listed in
     /// `cognitive_slsa.allowed_model_digests`.
     pub fn agent_checksum_for_model(&self, model_id_digest: &str) -> Result<String, TokenError> {
+        if model_id_digest.is_empty() || model_id_digest.contains('\0') {
+            return Err(TokenError::InvalidTrustBundle(
+                "model_id_digest must be non-empty and contain no NUL bytes".to_string(),
+            ));
+        }
         let slsa = &self.statement.predicate.cognitive_slsa;
+        if slsa.tr39_prompt_digest.is_empty() || slsa.tr39_prompt_digest.contains('\0') {
+            return Err(TokenError::InvalidTrustBundle(
+                "cognitive_slsa.tr39_prompt_digest must be non-empty and contain no NUL bytes"
+                    .to_string(),
+            ));
+        }
         if !slsa
             .allowed_model_digests
             .iter()
@@ -303,7 +315,8 @@ impl McpManifestPinRegistry {
         let Some(expected) = self.pinned_manifests.get(server_uri) else {
             return Err(TokenError::UnpinnedMcpServer(server_uri.to_string()));
         };
-        if expected != observed_digest {
+        let matches: bool = expected.as_bytes().ct_eq(observed_digest.as_bytes()).into();
+        if !matches {
             return Err(TokenError::ManifestDrift {
                 server_uri: server_uri.to_string(),
                 expected: expected.clone(),
@@ -447,19 +460,60 @@ pub fn verify_build_trust_bundle(
             envelope.payload_type
         )));
     }
-    if envelope.signatures.is_empty() {
+    let raw_payload = STANDARD.decode(envelope.payload.as_bytes()).map_err(|_| {
+        TokenError::InvalidDsseEnvelope("payload is not valid standard Base64".to_string())
+    })?;
+    let pae = dsse_pae(&envelope.payload_type, &raw_payload);
+    let verified_keyid = verify_dsse_signatures(&envelope.signatures, &pae, trusted_keys)?;
+
+    let statement: BuildTrustBundleStatement =
+        serde_json::from_slice(&raw_payload).map_err(|e| {
+            TokenError::InvalidTrustBundle(format!("failed to parse BuildTrustBundle JSON: {e}"))
+        })?;
+    let primary_artifact_digest = validate_trust_bundle_statement(&statement)?;
+
+    let bundle_digest = format!(
+        "blake3:{}",
+        hex::encode(blake3::hash(&raw_payload).as_bytes())
+    );
+    let mcp_root = compute_mcp_root(&statement.predicate.caplock_handoff.pinned_mcp_manifests)?;
+
+    Ok(VerifiedTrustBundle {
+        statement,
+        bundle_digest,
+        verified_keyid,
+        mcp_root,
+        primary_artifact_digest,
+    })
+}
+
+fn verify_dsse_signatures(
+    signatures: &[DsseSignature],
+    pae: &[u8],
+    trusted_keys: &BTreeMap<String, [u8; 32]>,
+) -> Result<String, TokenError> {
+    if signatures.is_empty() {
         return Err(TokenError::InvalidDsseEnvelope(
             "DSSE envelope contains zero signatures".to_string(),
         ));
     }
 
-    let raw_payload = STANDARD.decode(envelope.payload.as_bytes()).map_err(|_| {
-        TokenError::InvalidDsseEnvelope("payload is not valid standard Base64".to_string())
-    })?;
-    let pae = dsse_pae(&envelope.payload_type, &raw_payload);
+    let mut seen_keyids = BTreeSet::new();
+    for entry in signatures {
+        if entry.keyid.is_empty() {
+            return Err(TokenError::InvalidDsseEnvelope(
+                "DSSE signature entry has empty keyid".to_string(),
+            ));
+        }
+        if !seen_keyids.insert(entry.keyid.as_str()) {
+            return Err(TokenError::InvalidDsseEnvelope(format!(
+                "duplicate signer keyid `{}` in DSSE envelope",
+                entry.keyid
+            )));
+        }
+    }
 
-    let mut verified_keyid = None;
-    for entry in &envelope.signatures {
+    for entry in signatures {
         let Some(pk_bytes) = trusted_keys.get(&entry.keyid) else {
             continue;
         };
@@ -476,23 +530,19 @@ pub fn verify_build_trust_bundle(
             continue;
         }
         let sig = Signature::from_bytes(&sig_arr);
-        if vk.verify_strict(&pae, &sig).is_ok() {
-            verified_keyid = Some(entry.keyid.clone());
-            break;
+        if vk.verify_strict(pae, &sig).is_ok() {
+            return Ok(entry.keyid.clone());
         }
     }
 
-    let Some(verified_keyid) = verified_keyid else {
-        return Err(TokenError::InvalidDsseEnvelope(
-            "no trusted signature verified under Ed25519 verify_strict".to_string(),
-        ));
-    };
+    Err(TokenError::InvalidDsseEnvelope(
+        "no trusted signature verified under Ed25519 verify_strict".to_string(),
+    ))
+}
 
-    let statement: BuildTrustBundleStatement =
-        serde_json::from_slice(&raw_payload).map_err(|e| {
-            TokenError::InvalidTrustBundle(format!("failed to parse BuildTrustBundle JSON: {e}"))
-        })?;
-
+fn validate_trust_bundle_statement(
+    statement: &BuildTrustBundleStatement,
+) -> Result<String, TokenError> {
     if statement.statement_type != IN_TOTO_STATEMENT_V1 {
         return Err(TokenError::InvalidTrustBundle(format!(
             "invalid _type `{}`; expected `{IN_TOTO_STATEMENT_V1}`",
@@ -515,23 +565,22 @@ pub fn verify_build_trust_bundle(
             "subject[0].digest must contain `sha256`".to_string(),
         ));
     };
-    let primary_artifact_digest = if sha256_hex.starts_with("sha256:") {
-        sha256_hex.clone()
-    } else {
-        format!("sha256:{sha256_hex}")
-    };
-
-    let bundle_digest = format!(
-        "blake3:{}",
-        hex::encode(blake3::hash(&raw_payload).as_bytes())
-    );
-    let mcp_root = compute_mcp_root(&statement.predicate.caplock_handoff.pinned_mcp_manifests)?;
-
-    Ok(VerifiedTrustBundle {
-        statement,
-        bundle_digest,
-        verified_keyid,
-        mcp_root,
-        primary_artifact_digest,
-    })
+    let raw_sha256_hex = sha256_hex.strip_prefix("sha256:").unwrap_or(sha256_hex);
+    if raw_sha256_hex.len() != 64
+        || !raw_sha256_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(TokenError::InvalidTrustBundle(format!(
+            "subject[0].digest.sha256 must be 64 lowercase hex chars, got `{sha256_hex}`"
+        )));
+    }
+    let tr39_prompt = &statement.predicate.cognitive_slsa.tr39_prompt_digest;
+    if tr39_prompt.is_empty() || tr39_prompt.contains('\0') {
+        return Err(TokenError::InvalidTrustBundle(
+            "cognitive_slsa.tr39_prompt_digest must be non-empty and contain no NUL bytes"
+                .to_string(),
+        ));
+    }
+    Ok(format!("sha256:{raw_sha256_hex}"))
 }

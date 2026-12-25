@@ -39,6 +39,12 @@ pub fn run(cmd: EbdpCommand, theme: Theme) -> Result<()> {
 
 #[allow(clippy::too_many_lines)]
 fn run_mint(args: EbdpMintArgs, theme: Theme) -> Result<()> {
+    if args.bundle.is_none() && args.bundle_pubkey.is_some() {
+        anyhow::bail!("fail-closed: --bundle-pubkey was supplied without --bundle <path>");
+    }
+    if args.ttl_sec == 0 {
+        anyhow::bail!("--ttl-sec must be >= 1");
+    }
     let pdp_seed = load_seed_32(&args.pdp_key).context("invalid --pdp-key")?;
     let pdp_pubkey = ed25519_verifying_key_from_seed(&pdp_seed);
     let canonical_args = load_json_arg(&args.args)?;
@@ -49,12 +55,17 @@ fn run_mint(args: EbdpMintArgs, theme: Theme) -> Result<()> {
             || tok.authority.agent_checksum.clone(),
             |b| b.agent_checksum.clone(),
         );
+        let ep = if let Some(ref explicit_ep) = args.epoch_prefix {
+            let _ = parse_epoch_prefix_hex(explicit_ep)
+                .map_err(|e| anyhow!("invalid --epoch-prefix: {e}"))?;
+            explicit_ep.clone()
+        } else {
+            format_epoch_prefix(tok.authority.epoch_prefix)
+        };
         (
             tok.ibct_digest(),
             args.agent_checksum.clone().unwrap_or(chk),
-            args.epoch_prefix
-                .clone()
-                .unwrap_or_else(|| format_epoch_prefix(tok.authority.epoch_prefix)),
+            ep,
         )
     } else {
         let ibct = args.ibct_digest.clone().ok_or_else(|| {
@@ -100,7 +111,7 @@ fn run_mint(args: EbdpMintArgs, theme: Theme) -> Result<()> {
     let mut nonce_raw = [0_u8; 32];
     OsRng.fill_bytes(&mut nonce_raw);
     let nonce = format!("base64url:{}", URL_SAFE_NO_PAD.encode(nonce_raw));
-    let exp = now_unix_sec().saturating_add(args.ttl_sec.max(1));
+    let exp = now_unix_sec().saturating_add(args.ttl_sec);
 
     let binding = EbdpCallBinding {
         target_uri: &args.target_uri,

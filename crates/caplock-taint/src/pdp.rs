@@ -285,8 +285,9 @@ impl TaintPdp {
         pdp
     }
 
-    /// Registers a new [`ProgentRule`]. If a rule with the exact same `tool_pattern` exists,
-    /// replaces it ONLY via monotonic narrowing checks (use [`Self::narrow_rule`] to tighten).
+    /// Registers a new [`ProgentRule`], replacing any existing rule with the exact same
+    /// `tool_pattern` during configuration. Use [`Self::narrow_rule`] for runtime monotonic
+    /// narrowing that rejects any permission widening.
     pub fn register_rule(&mut self, rule: ProgentRule) {
         if let Some(existing) = self
             .rules
@@ -324,6 +325,12 @@ impl TaintPdp {
             });
         };
 
+        if matches!(new_required_min_integrity, IntegrityLevel::Violation) {
+            return Err(TaintError::NonMonotonicPolicy {
+                tool_pattern: tool_pattern.to_string(),
+                reason: "cannot set required_min_integrity to Violation".to_string(),
+            });
+        }
         if (new_max_allowed_taint_c & !existing.max_allowed_taint_c) != 0 {
             return Err(TaintError::NonMonotonicPolicy {
                 tool_pattern: tool_pattern.to_string(),
@@ -382,6 +389,9 @@ impl TaintPdp {
     /// Evaluates a proposed tool invocation against Hard Context Split, `Progent` taint rules,
     /// declassifier bounds, and per-session call/payload caps.
     ///
+    /// Counter mutations are committed atomically ONLY after all security invariants pass, so
+    /// denied invocations never burn declassifier quotas or pollute the bounded session table.
+    ///
     /// # Errors
     /// Returns [`TaintError`] describing the exact deterministic security invariant that blocked the call.
     pub fn evaluate_invocation(
@@ -407,9 +417,11 @@ impl TaintPdp {
             });
         }
 
-        // 3. Match most-specific Progent rule (exact match before wildcard prefix).
-        let rule = self.match_rule(req.tool_name, req.sink_uri).cloned();
-        let Some(rule) = rule else {
+        // 3. Match most-specific Progent rule(s) independently for tool_name and sink_uri.
+        //    When both match distinct rules, enforce their strictest intersection so a permissive
+        //    sink_uri pattern can never shadow a strict tool_name policy (or vice versa).
+        let matched = self.match_rules(req.tool_name, req.sink_uri);
+        let Some(matched) = matched else {
             if self.fail_closed_unknown_sinks {
                 return Err(TaintError::UnknownSinkDenied {
                     tool: req.tool_name.to_string(),
@@ -425,16 +437,32 @@ impl TaintPdp {
             });
         };
 
-        // 4. Optional bounded declassifier transition (checked BEFORE sink gates).
+        // 4. Optional bounded declassifier transition (validated read-only BEFORE committing counters).
         let mut effective = combined;
+        let mut declassifier_commit_key: Option<(String, String)> = None;
         let mut used_declassifier = None;
         if let Some(decl_id) = req.declassifier_id {
-            effective = self.apply_declassifier(decl_id, req, combined)?;
+            let (next_label, key) = self.validate_declassifier(decl_id, req, combined)?;
+            effective = next_label;
+            declassifier_commit_key = Some(key);
             used_declassifier = Some(decl_id.to_string());
+
+            // Re-enforce Hard Context Split on the declassified output label.
+            if effective.is_violation() {
+                return Err(TaintError::FlowPoisoned {
+                    taint_i: effective.taint_i,
+                });
+            }
+            if effective.violates_context_split() {
+                return Err(TaintError::HardContextSplitViolation {
+                    taint_c: effective.taint_c,
+                    taint_i: effective.taint_i,
+                });
+            }
         }
 
         // 5. Confidentiality exfiltration check: every set bit in effective.taint_c must be allowed.
-        let leaked_compartments = effective.taint_c & !rule.max_allowed_taint_c;
+        let leaked_compartments = effective.taint_c & !matched.max_allowed_taint_c;
         if leaked_compartments != TAINT_C_CLEAN {
             return Err(TaintError::SecretExfiltrationBlocked {
                 tool: req.tool_name.to_string(),
@@ -445,7 +473,7 @@ impl TaintPdp {
 
         // 6. Integrity taint gate (blocks APEX/MCPTox pivots from untrusted inputs to privileged sinks).
         let eff_integrity = effective.effective_integrity();
-        if !eff_integrity.satisfies_min_integrity(rule.required_min_integrity) {
+        if !eff_integrity.satisfies_min_integrity(matched.required_min_integrity) {
             return Err(TaintError::UntrustedInvocationBlocked {
                 tool: req.tool_name.to_string(),
                 sink: req.sink_uri.to_string(),
@@ -453,52 +481,75 @@ impl TaintPdp {
             });
         }
 
-        // 7. Payload size & per-session call caps.
-        if let Some(max_bytes) = rule.max_payload_bytes {
+        // 7. Payload size & per-session call caps (read-only validation first, then atomic commit).
+        if let Some((scope, max_bytes)) = matched.max_payload_bytes {
             if req.payload_bytes > max_bytes {
                 return Err(TaintError::PayloadCapExceeded {
-                    scope: rule.tool_pattern.clone(),
+                    scope,
                     actual: req.payload_bytes,
                     limit: max_bytes,
                 });
             }
         }
-        if let Some(max_calls) = rule.max_calls_per_session {
-            let key = (req.session_id.to_string(), rule.tool_pattern.clone());
-            if !self.rule_call_counts.contains_key(&key)
-                && self.rule_call_counts.len() >= self.max_tracked_sessions
-            {
-                return Err(TaintError::SessionCallCapExceeded {
-                    scope: rule.tool_pattern.clone(),
-                    limit: max_calls,
-                });
-            }
+
+        let rule_commit_keys = self.validate_rule_call_caps(req.session_id, &matched.call_caps)?;
+
+        // 8. All invariants passed — commit declassifier and rule call counters atomically.
+        if let Some(key) = declassifier_commit_key {
+            let count = self.declassifier_call_counts.entry(key).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        for key in rule_commit_keys {
             let count = self.rule_call_counts.entry(key).or_insert(0);
-            if *count >= max_calls {
-                return Err(TaintError::SessionCallCapExceeded {
-                    scope: rule.tool_pattern.clone(),
-                    limit: max_calls,
-                });
-            }
-            *count += 1;
+            *count = count.saturating_add(1);
         }
 
         Ok(TaintDecision {
             effective_label: effective,
-            requires_ebdp: rule.requires_ebdp,
-            matched_rule: rule.tool_pattern,
-            sink_class: rule.sink_class,
+            requires_ebdp: matched.requires_ebdp,
+            matched_rule: matched.matched_rule,
+            sink_class: matched.sink_class,
             used_declassifier,
         })
     }
 
-    fn apply_declassifier(
-        &mut self,
+    fn validate_rule_call_caps(
+        &self,
+        session_id: &str,
+        call_caps: &[(String, u32)],
+    ) -> Result<Vec<(String, String)>, TaintError> {
+        let mut commit_keys = Vec::with_capacity(call_caps.len());
+        let mut new_entries: usize = 0;
+        for (pattern, max_calls) in call_caps {
+            let key = (session_id.to_string(), pattern.clone());
+            let existing = self.rule_call_counts.get(&key).copied();
+            if existing.unwrap_or(0) >= *max_calls {
+                return Err(TaintError::SessionCallCapExceeded {
+                    scope: pattern.clone(),
+                    limit: *max_calls,
+                });
+            }
+            if existing.is_none() {
+                new_entries += 1;
+                if self.rule_call_counts.len() + new_entries > self.max_tracked_sessions {
+                    return Err(TaintError::SessionCallCapExceeded {
+                        scope: pattern.clone(),
+                        limit: *max_calls,
+                    });
+                }
+            }
+            commit_keys.push(key);
+        }
+        Ok(commit_keys)
+    }
+
+    fn validate_declassifier(
+        &self,
         decl_id: &str,
         req: &ToolInvocationRequest<'_>,
         combined: TaintLabel,
-    ) -> Result<TaintLabel, TaintError> {
-        let Some(decl) = self.declassifiers.get(decl_id).cloned() else {
+    ) -> Result<(TaintLabel, (String, String)), TaintError> {
+        let Some(decl) = self.declassifiers.get(decl_id) else {
             return Err(TaintError::DeclassifierDenied {
                 declassifier_id: decl_id.to_string(),
                 reason: "unregistered declassifier".to_string(),
@@ -522,32 +573,31 @@ impl TaintPdp {
 
         if req.payload_bytes > decl.max_output_bytes {
             return Err(TaintError::PayloadCapExceeded {
-                scope: decl.id,
+                scope: decl.id.clone(),
                 actual: req.payload_bytes,
                 limit: decl.max_output_bytes,
             });
         }
 
         let key = (req.session_id.to_string(), decl.id.clone());
-        if !self.declassifier_call_counts.contains_key(&key)
-            && self.declassifier_call_counts.len() >= self.max_tracked_sessions
-        {
+        let existing = self.declassifier_call_counts.get(&key).copied();
+        let current = existing.unwrap_or(0);
+        if current >= decl.max_calls_per_session {
             return Err(TaintError::SessionCallCapExceeded {
-                scope: decl.id,
+                scope: decl.id.clone(),
                 limit: decl.max_calls_per_session,
             });
         }
-        let count = self.declassifier_call_counts.entry(key).or_insert(0);
-        if *count >= decl.max_calls_per_session {
+        if existing.is_none() && self.declassifier_call_counts.len() >= self.max_tracked_sessions {
             return Err(TaintError::SessionCallCapExceeded {
-                scope: decl.id,
+                scope: decl.id.clone(),
                 limit: decl.max_calls_per_session,
             });
         }
-        *count += 1;
 
         let new_i = if decl.endorses_untrusted_integrity {
             // Clear TAINT_I_UNTRUSTED after deterministic schema validation; promote to SIGNED (or ROOT if seal).
+            // Unknown/reserved high integrity bits (0x7FF0) are intentionally NOT cleared.
             let stripped = combined.taint_i & !TAINT_I_UNTRUSTED;
             let endorsed_bit = if req.has_valid_intent_seal {
                 TAINT_I_ROOT
@@ -559,26 +609,130 @@ impl TaintPdp {
             combined.taint_i
         };
 
-        Ok(TaintLabel::new(decl.output_c_mask, new_i))
+        Ok((TaintLabel::new(decl.output_c_mask, new_i), key))
     }
 
-    fn match_rule(&self, tool_name: &str, sink_uri: &str) -> Option<&ProgentRule> {
-        // Exact match takes priority over wildcard prefixes, longest wildcard prefix wins.
+    fn match_rules(&self, tool_name: &str, sink_uri: &str) -> Option<EffectiveMatchedRule> {
+        let tool_rule = self.match_single(tool_name);
+        let sink_rule = self.match_single(sink_uri);
+
+        match (tool_rule, sink_rule) {
+            (None, None) => None,
+            (Some(r), None) | (None, Some(r)) => Some(EffectiveMatchedRule::from_single(r)),
+            (Some(t), Some(s)) if t.tool_pattern == s.tool_pattern => {
+                Some(EffectiveMatchedRule::from_single(t))
+            }
+            (Some(t), Some(s)) => Some(EffectiveMatchedRule::intersect(t, s)),
+        }
+    }
+
+    fn match_single(&self, candidate: &str) -> Option<&ProgentRule> {
+        // Exact non-wildcard match takes priority over wildcard prefixes; longest wildcard prefix wins.
         if let Some(exact) = self
             .rules
             .iter()
-            .find(|r| r.tool_pattern == tool_name || r.tool_pattern == sink_uri)
+            .find(|r| !r.tool_pattern.ends_with('*') && r.tool_pattern == candidate)
         {
             return Some(exact);
         }
 
         self.rules
             .iter()
-            .filter(|r| {
-                pattern_matches(&r.tool_pattern, tool_name)
-                    || pattern_matches(&r.tool_pattern, sink_uri)
-            })
+            .filter(|r| pattern_matches(&r.tool_pattern, candidate))
             .max_by_key(|r| r.tool_pattern.len())
+    }
+}
+
+struct EffectiveMatchedRule {
+    matched_rule: String,
+    sink_class: SinkClass,
+    max_allowed_taint_c: u32,
+    required_min_integrity: IntegrityLevel,
+    requires_ebdp: bool,
+    max_payload_bytes: Option<(String, usize)>,
+    call_caps: Vec<(String, u32)>,
+}
+
+impl EffectiveMatchedRule {
+    fn from_single(rule: &ProgentRule) -> Self {
+        let call_caps = rule
+            .max_calls_per_session
+            .map(|limit| vec![(rule.tool_pattern.clone(), limit)])
+            .unwrap_or_default();
+        Self {
+            matched_rule: rule.tool_pattern.clone(),
+            sink_class: rule.sink_class,
+            max_allowed_taint_c: rule.max_allowed_taint_c,
+            required_min_integrity: rule.required_min_integrity,
+            requires_ebdp: rule.requires_ebdp,
+            max_payload_bytes: rule
+                .max_payload_bytes
+                .map(|limit| (rule.tool_pattern.clone(), limit)),
+            call_caps,
+        }
+    }
+
+    fn intersect(tool_rule: &ProgentRule, sink_rule: &ProgentRule) -> Self {
+        let sink_class = if sink_class_severity(sink_rule.sink_class)
+            > sink_class_severity(tool_rule.sink_class)
+        {
+            sink_rule.sink_class
+        } else {
+            tool_rule.sink_class
+        };
+        let required_min_integrity = if (sink_rule.required_min_integrity as u8)
+            < (tool_rule.required_min_integrity as u8)
+        {
+            sink_rule.required_min_integrity
+        } else {
+            tool_rule.required_min_integrity
+        };
+        let max_payload_bytes = match (tool_rule.max_payload_bytes, sink_rule.max_payload_bytes) {
+            (Some(a), Some(b)) => {
+                if b < a {
+                    Some((sink_rule.tool_pattern.clone(), b))
+                } else {
+                    Some((tool_rule.tool_pattern.clone(), a))
+                }
+            }
+            (Some(a), None) => Some((tool_rule.tool_pattern.clone(), a)),
+            (None, Some(b)) => Some((sink_rule.tool_pattern.clone(), b)),
+            (None, None) => None,
+        };
+        let mut call_caps = Vec::new();
+        if let Some(a) = tool_rule.max_calls_per_session {
+            call_caps.push((tool_rule.tool_pattern.clone(), a));
+        }
+        if let Some(b) = sink_rule.max_calls_per_session {
+            call_caps.push((sink_rule.tool_pattern.clone(), b));
+        }
+        let matched_rule = if sink_class_severity(sink_rule.sink_class)
+            > sink_class_severity(tool_rule.sink_class)
+        {
+            sink_rule.tool_pattern.clone()
+        } else {
+            tool_rule.tool_pattern.clone()
+        };
+
+        Self {
+            matched_rule,
+            sink_class,
+            max_allowed_taint_c: tool_rule.max_allowed_taint_c & sink_rule.max_allowed_taint_c,
+            required_min_integrity,
+            requires_ebdp: tool_rule.requires_ebdp || sink_rule.requires_ebdp,
+            max_payload_bytes,
+            call_caps,
+        }
+    }
+}
+
+const fn sink_class_severity(class: SinkClass) -> u8 {
+    match class {
+        SinkClass::ReadOnlyInternal => 0,
+        SinkClass::MutatingInternal => 1,
+        SinkClass::ExternalEgress => 2,
+        SinkClass::SecretStore => 3,
+        SinkClass::Tier0Critical => 4,
     }
 }
 

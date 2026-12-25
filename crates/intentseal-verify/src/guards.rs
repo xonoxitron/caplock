@@ -68,26 +68,29 @@ impl PromptRateGuard {
 
     /// Checks whether `approver_did` is within budget at `now_unix_sec`, recording the prompt on success.
     ///
-    /// Timestamps older than `now_unix_sec - window_secs` are pruned prior to evaluation.
+    /// Entries whose age `now_unix_sec - entry_ts` meets or exceeds `window_secs` are pruned prior
+    /// to evaluation. If the clock moves backwards (`now_unix_sec < entry_ts`), recorded entries are
+    /// conservatively retained inside the active window (fail-closed).
     ///
     /// # Errors
     /// Returns [`IntentSealError::PromptRateLimitExceeded`] if the approver has already reached
-    /// the rolling ceiling.
+    /// the rolling ceiling (or if `max_prompts_per_window == 0`).
     pub fn check_and_record(
         &mut self,
         approver_did: &str,
         now_unix_sec: u64,
     ) -> Result<PromptQuotaStatus, IntentSealError> {
-        let cutoff = now_unix_sec.saturating_sub(self.window_secs);
-        let queue = self.history.entry(approver_did.to_string()).or_default();
-
-        while let Some(&front) = queue.front() {
-            if front <= cutoff {
-                queue.pop_front();
-            } else {
-                break;
-            }
+        if self.max_prompts_per_window == 0 {
+            return Err(IntentSealError::PromptRateLimitExceeded {
+                approver: approver_did.to_string(),
+                used: 0,
+                limit: 0,
+            });
         }
+
+        let window_secs = self.window_secs;
+        let queue = self.history.entry(approver_did.to_string()).or_default();
+        queue.retain(|&ts| !prompt_entry_expired(ts, now_unix_sec, window_secs));
 
         if queue.len() >= self.max_prompts_per_window {
             return Err(IntentSealError::PromptRateLimitExceeded {
@@ -109,10 +112,12 @@ impl PromptRateGuard {
     /// Returns the number of active Tier-0 prompts recorded for `approver_did` within the window.
     #[must_use]
     pub fn count_in_window(&self, approver_did: &str, now_unix_sec: u64) -> usize {
-        let cutoff = now_unix_sec.saturating_sub(self.window_secs);
-        self.history
-            .get(approver_did)
-            .map_or(0, |queue| queue.iter().filter(|&&ts| ts > cutoff).count())
+        self.history.get(approver_did).map_or(0, |queue| {
+            queue
+                .iter()
+                .filter(|&&ts| !prompt_entry_expired(ts, now_unix_sec, self.window_secs))
+                .count()
+        })
     }
 
     /// Returns remaining prompt budget for `approver_did` at `now_unix_sec`.
@@ -120,6 +125,23 @@ impl PromptRateGuard {
     pub fn remaining(&self, approver_did: &str, now_unix_sec: u64) -> usize {
         self.max_prompts_per_window
             .saturating_sub(self.count_in_window(approver_did, now_unix_sec))
+    }
+}
+
+/// Returns `true` iff a recorded prompt timestamp `entry_ts` has aged out of the rolling window.
+///
+/// Clock-backwards safe (`now < entry_ts` is never expired) and epoch-0 safe (`now < window_secs`
+/// never saturates to `0` and evicts active entries). For a degenerate zero-second window,
+/// same-timestamp bursts remain active (`elapsed == 0`) and expire once `now > entry_ts`.
+const fn prompt_entry_expired(entry_ts: u64, now_unix_sec: u64, window_secs: u64) -> bool {
+    if now_unix_sec < entry_ts {
+        return false;
+    }
+    let elapsed = now_unix_sec - entry_ts;
+    if window_secs == 0 {
+        elapsed > 0
+    } else {
+        elapsed >= window_secs
     }
 }
 
@@ -188,6 +210,11 @@ pub fn parse_oob_attestation(raw: &str) -> Result<OobDeviceAttestation, IntentSe
         return Err(IntentSealError::InvalidOobDeviceAttestation(format!(
             "evidence must be even-length lowercase hex with at least {MIN_OOB_EVIDENCE_HEX_LEN} chars"
         )));
+    }
+    if evidence.bytes().all(|b| b == b'0') {
+        return Err(IntentSealError::InvalidOobDeviceAttestation(
+            "attestation evidence must not be all-zero".to_string(),
+        ));
     }
 
     Ok(OobDeviceAttestation {
@@ -311,10 +338,18 @@ impl BehavioralDeltaDetector {
     }
 
     /// Creates a new detector with a custom median spend-cap spike threshold.
+    ///
+    /// Non-finite or non-positive (`<= 0.0`) multipliers safely fall back to the default `2.0x`.
     #[must_use]
     pub fn with_spend_multiplier(spend_spike_multiplier: f64) -> Self {
+        let safe_multiplier = if spend_spike_multiplier.is_finite() && spend_spike_multiplier > 0.0
+        {
+            spend_spike_multiplier
+        } else {
+            2.0
+        };
         Self {
-            spend_spike_multiplier,
+            spend_spike_multiplier: safe_multiplier,
             seen_agent_checksums: BTreeSet::new(),
             seen_relying_parties: BTreeSet::new(),
             seen_tools: BTreeSet::new(),
@@ -335,7 +370,12 @@ impl BehavioralDeltaDetector {
             self.seen_tools.insert(tool.clone());
         }
         if obs.max_spend_usd.is_finite() && obs.max_spend_usd >= 0.0 {
-            self.historical_spend_caps_usd.push(obs.max_spend_usd);
+            let normalized = if obs.max_spend_usd == 0.0 {
+                0.0
+            } else {
+                obs.max_spend_usd
+            };
+            self.historical_spend_caps_usd.push(normalized);
         }
         self.historical_external_calls.push(obs.max_external_calls);
         self.max_seen_delegation_depth = Some(
@@ -359,13 +399,18 @@ impl BehavioralDeltaDetector {
             }
         }
 
-        if let Some(median) = self.median_spend_usd() {
-            if median > 0.0 && obs.max_spend_usd > median * self.spend_spike_multiplier {
-                deltas.push(BehavioralDelta::SpendCapSpike {
-                    requested_usd: obs.max_spend_usd,
-                    median_usd: median,
-                    ratio: obs.max_spend_usd / median,
-                });
+        if obs.max_spend_usd.is_finite() && obs.max_spend_usd >= 0.0 {
+            if let Some(median) = self.median_spend_usd() {
+                if median > 0.0 {
+                    let ratio = obs.max_spend_usd / median;
+                    if ratio > self.spend_spike_multiplier {
+                        deltas.push(BehavioralDelta::SpendCapSpike {
+                            requested_usd: obs.max_spend_usd,
+                            median_usd: median,
+                            ratio,
+                        });
+                    }
+                }
             }
         }
 
@@ -378,8 +423,9 @@ impl BehavioralDeltaDetector {
         }
 
         if !self.seen_tools.is_empty() {
+            let mut reported_tools = BTreeSet::new();
             for tool in obs.allowed_tools {
-                if !self.seen_tools.contains(tool) {
+                if !self.seen_tools.contains(tool) && reported_tools.insert(tool.as_str()) {
                     deltas.push(BehavioralDelta::UnseenToolScope { tool: tool.clone() });
                 }
             }

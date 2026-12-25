@@ -230,6 +230,9 @@ impl CapLeaseEnforcer {
     /// Records a timestamp and `tenant_epoch` from an already-verified frame after enforcing
     /// `max_future_skew_ms`.
     ///
+    /// Accepted timestamps within `max_future_skew_ms` ahead of `now_ms` are clamped to `now_ms`
+    /// so peer clock skew can never artificially extend local lease windows past `max_stale_ms`.
+    ///
     /// # Errors
     /// Returns [`EpochError::FutureHeartbeatTimestamp`] if `heartbeat_ts_ms > now_ms + max_future_skew_ms`.
     pub fn record_verified_frame_timestamp(
@@ -245,12 +248,13 @@ impl CapLeaseEnforcer {
                 now_ms,
             });
         }
+        let effective_hb = heartbeat_ts_ms.min(now_ms);
         let mut guard = self.state.write();
         let should_advance = guard
             .last_heartbeat_ms
-            .is_none_or(|prev| heartbeat_ts_ms >= prev);
+            .is_none_or(|prev| effective_hb >= prev);
         if should_advance {
-            guard.last_heartbeat_ms = Some(heartbeat_ts_ms);
+            guard.last_heartbeat_ms = Some(effective_hb);
             guard.heartbeats_accepted = guard.heartbeats_accepted.saturating_add(1);
         }
         if tenant_epoch > guard.last_tenant_epoch {
@@ -270,6 +274,9 @@ impl CapLeaseEnforcer {
     /// - `Tier1`: fails closed when heartbeat age `> tier1_max_stale_ms` (`10,000 ms`).
     /// - `Tier2`: fails closed when heartbeat age `> tier2_max_stale_ms` (`<= 60,000 ms`).
     /// - Any tier fails closed before the first verified heartbeat is recorded.
+    /// - Clock-backwards (`now_ms < last_heartbeat_ms`): fails closed immediately with
+    ///   `age_ms = u64::MAX` so NTP rollbacks or future-poisoned heartbeats can never underflow
+    ///   or unfairly extend a lease window.
     ///
     /// # Errors
     /// Returns [`EpochError::NoHeartbeatReceived`] or [`EpochError::LeaseExpired`].
@@ -279,8 +286,14 @@ impl CapLeaseEnforcer {
             .read()
             .last_heartbeat_ms
             .ok_or(EpochError::NoHeartbeatReceived { tier })?;
-        let age_ms = now_ms.saturating_sub(last_hb);
         let max_stale_ms = self.policy.max_stale_ms(tier);
+        let Some(age_ms) = now_ms.checked_sub(last_hb) else {
+            return Err(EpochError::LeaseExpired {
+                tier,
+                age_ms: u64::MAX,
+                max_stale_ms,
+            });
+        };
         if age_ms > max_stale_ms {
             return Err(EpochError::LeaseExpired {
                 tier,
@@ -305,12 +318,14 @@ impl CapLeaseEnforcer {
     }
 
     /// Computes current heartbeat age in milliseconds against `now_ms`, if a heartbeat exists.
+    ///
+    /// Returns `Some(u64::MAX)` if `now_ms < last_heartbeat_ms` (clock moved backwards).
     #[must_use]
     pub fn heartbeat_age_ms(&self, now_ms: u64) -> Option<u64> {
         self.state
             .read()
             .last_heartbeat_ms
-            .map(|hb| now_ms.saturating_sub(hb))
+            .map(|hb| now_ms.checked_sub(hb).unwrap_or(u64::MAX))
     }
 
     /// Returns a point-in-time [`LeaseSnapshot`] of the enforcer state.

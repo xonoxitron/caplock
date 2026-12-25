@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::error::IntentSealError;
 use crate::guards::validate_oob_attestation;
-use crate::jcs::{canonicalize_jcs, canonicalize_jcs_value};
+use crate::jcs::{canonicalize_jcs, canonicalize_jcs_value, to_jcs_value};
 use crate::types::{
     ActionTier, Constraints, IntentSealV1, QuorumScheme, VerifiedSeal, INTENTSEAL_DOMAIN_SEP,
     INTENTSEAL_SCHEMA_V1,
@@ -121,7 +121,7 @@ pub fn compute_constraint_digest(constraints: &Constraints) -> Result<String, In
 /// # Errors
 /// Returns [`IntentSealError::Jcs`] or [`IntentSealError::MalformedEnvelopeObject`] on failure.
 pub fn signing_jcs(seal: &IntentSealV1) -> Result<String, IntentSealError> {
-    let mut val = serde_json::to_value(seal).map_err(|_| crate::error::JcsError::Serialize)?;
+    let mut val = to_jcs_value(seal)?;
     let Value::Object(ref mut map) = val else {
         return Err(IntentSealError::MalformedEnvelopeObject);
     };
@@ -319,7 +319,12 @@ fn verify_quorum_signature(
 ) -> Result<(), IntentSealError> {
     match seal.quorum.scheme {
         QuorumScheme::Ed25519Single => {
-            if seal.quorum.threshold_m != 1 || seal.quorum.signers.len() != 1 {
+            let [signer] = seal.quorum.signers.as_slice() else {
+                return Err(IntentSealError::InvalidQuorum(
+                    "ED25519_SINGLE requires threshold_m == 1 and exactly 1 signer".to_string(),
+                ));
+            };
+            if seal.quorum.threshold_m != 1 {
                 return Err(IntentSealError::InvalidQuorum(
                     "ED25519_SINGLE requires threshold_m == 1 and exactly 1 signer".to_string(),
                 ));
@@ -330,13 +335,17 @@ fn verify_quorum_signature(
                 )
             })?;
             let sig = decode_ed25519_b64url(b64)?;
-            let signer = &seal.quorum.signers[0];
             let pk_bytes = resolver
                 .resolve_signer_key(signer)
                 .ok_or_else(|| IntentSealError::KeyNotFound(signer.clone()))?;
             verify_strict_ed25519(&pk_bytes, payload, &sig, signer)
         }
         QuorumScheme::FrostEd25519Sha512 => {
+            if seal.quorum.threshold_m < 2 {
+                return Err(IntentSealError::InvalidQuorum(
+                    "FROST_ED25519_SHA512 requires threshold_m >= 2".to_string(),
+                ));
+            }
             let b64 = seal
                 .sig
                 .strip_prefix("frost-ed25519:base64url:")
@@ -367,6 +376,7 @@ fn verify_quorum_signature(
                     parts.len()
                 )));
             }
+            let mut seen_pubkeys: BTreeSet<[u8; 32]> = BTreeSet::new();
             for (signer, entry) in seal.quorum.signers.iter().zip(parts.iter()) {
                 let b64 = entry.strip_prefix("base64url:").ok_or_else(|| {
                     IntentSealError::MalformedSignature(
@@ -377,6 +387,9 @@ fn verify_quorum_signature(
                 let pk_bytes = resolver
                     .resolve_signer_key(signer)
                     .ok_or_else(|| IntentSealError::KeyNotFound(signer.clone()))?;
+                if !seen_pubkeys.insert(pk_bytes) {
+                    return Err(IntentSealError::DuplicateSigner(signer.clone()));
+                }
                 verify_strict_ed25519(&pk_bytes, payload, &sig, signer)?;
             }
             Ok(())

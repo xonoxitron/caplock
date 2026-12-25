@@ -181,7 +181,13 @@ fn validate_path(uri: &str, path: &str) -> Result<(), TokenError> {
             reason: "SPIFFE path must not have a trailing `/`".to_string(),
         });
     }
-    for segment in path[1..].split('/') {
+    let Some(trimmed) = path.strip_prefix('/') else {
+        return Err(TokenError::InvalidSpiffeId {
+            uri: uri.to_string(),
+            reason: "SPIFFE path must begin with `/`".to_string(),
+        });
+    };
+    for segment in trimmed.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(TokenError::InvalidSpiffeId {
                 uri: uri.to_string(),

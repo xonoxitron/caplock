@@ -125,18 +125,25 @@ fn run_inspect(args: &LineageInspectArgs, theme: Theme) -> Result<()> {
     let key = load_key_16(&args.key).context("invalid --key (expected 32 hex chars / 16 bytes)")?;
     let raw = args.value.trim();
 
-    let (carrier, lineage, flags_u16) = if let Some(rest) = raw
-        .strip_prefix(&format!("{LINEAGE_HEADER_NAME}:"))
-        .or_else(|| raw.strip_prefix("x-caplock-lineage:"))
-    {
-        let (l, f) = parse_http_header(rest.trim(), &key)
-            .map_err(|e| anyhow!("X-Caplock-Lineage verification FAILED: {e}"))?;
-        ("http_header", l, f)
+    let (carrier, lineage, flags_u16) = if let Some((hdr_name, rest)) = raw.split_once(':') {
+        if hdr_name.trim().eq_ignore_ascii_case(LINEAGE_HEADER_NAME) {
+            let (l, f) = parse_http_header(rest.trim(), &key)
+                .map_err(|e| anyhow!("X-Caplock-Lineage verification FAILED: {e}"))?;
+            ("http_header", l, f)
+        } else if raw.contains(LINEAGE_BAGGAGE_KEY) {
+            let (l, f) = parse_w3c_baggage(raw, &key)
+                .map_err(|e| anyhow!("W3C baggage verification FAILED: {e}"))?;
+            ("w3c_baggage", l, f)
+        } else {
+            let (l, f) = parse_http_header(raw, &key)
+                .map_err(|e| anyhow!("LineageTaint/v1 MAC verification FAILED: {e}"))?;
+            ("raw_hex", l, f)
+        }
     } else if raw.starts_with(&format!("{LINEAGE_ENV_VAR}=")) {
         let (l, f) = parse_env_entry(raw, &key)
             .map_err(|e| anyhow!("CAPLOCK_LINEAGE env verification FAILED: {e}"))?;
         ("env_entry", l, f)
-    } else if raw.contains(&format!("{LINEAGE_BAGGAGE_KEY}=")) {
+    } else if raw.contains(LINEAGE_BAGGAGE_KEY) {
         let (l, f) = parse_w3c_baggage(raw, &key)
             .map_err(|e| anyhow!("W3C baggage verification FAILED: {e}"))?;
         ("w3c_baggage", l, f)

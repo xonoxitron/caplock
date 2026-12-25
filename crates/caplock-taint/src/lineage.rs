@@ -211,27 +211,115 @@ pub fn parse_http_header(
 
 /// Parses and verifies the `caplock-lineage=<32-hex>` member from a W3C `baggage` header value.
 ///
-/// Supports multiple comma-separated members and optional W3C baggage properties (`;prop=val`).
+/// Supports multiple comma-separated members, RFC 7230 HTTP optional whitespace (`SP` / `HTAB`)
+/// around delimiters, and optional W3C baggage properties (`;prop=val`).
+///
+/// Fail-closed invariants:
+/// - Rejects duplicate `caplock-lineage` members (including case-variant smuggling such as
+///   `caplock-lineage=... , CAPLOCK-LINEAGE=...`) with [`LineageError::DuplicateBaggageMember`].
+/// - Never strips `\r` / `\n` (CRLF injection rejected as [`LineageError::InvalidHexFormat`]).
+/// - Rejects quoted values (`"..."`), percent-encoded hex values (`%XX`), bare `caplock-lineage`
+///   keys without `=`, and unclosed quotes.
+/// - Ignores commas inside quoted sibling values so a sibling cannot smuggle a fake member.
 ///
 /// # Errors
-/// Returns [`LineageError::MissingBaggageMember`], [`LineageError::InvalidHexFormat`],
-/// or [`LineageError::InvalidMac`].
+/// Returns [`LineageError::MissingBaggageMember`], [`LineageError::DuplicateBaggageMember`],
+/// [`LineageError::InvalidHexFormat`], or [`LineageError::InvalidMac`].
 pub fn parse_w3c_baggage(
     baggage_header: &str,
     session_key: &[u8; 16],
 ) -> Result<(LineageTaint, u16), LineageError> {
-    for member in baggage_header.split(',') {
-        let trimmed = member.trim();
-        let Some((key, rest)) = trimmed.split_once('=') else {
+    let members = split_baggage_members(baggage_header)?;
+    let mut candidate: Option<&str> = None;
+    let mut exact_count: usize = 0;
+    let mut case_variant_seen = false;
+    let mut malformed_lineage_member = false;
+
+    for raw_member in members {
+        let trimmed = trim_http_ows(raw_member);
+        if trimmed.is_empty() {
             continue;
-        };
-        if key.trim() == LINEAGE_BAGGAGE_KEY {
-            // Strip optional W3C baggage properties (`;key=val`) while keeping strict hex validation.
-            let raw_value = rest.split(';').next().unwrap_or(rest);
-            return LineageTaint::decode_and_verify_hex(raw_value, session_key);
+        }
+        // Split off optional W3C baggage properties (`;key=val`) BEFORE splitting `key=value`,
+        // so a malformed bare member like `caplock-lineage;hop=1` cannot split on the property's `=`.
+        let (kv_part, _props) = trimmed.split_once(';').unwrap_or((trimmed, ""));
+        if let Some((raw_key, raw_value)) = kv_part.split_once('=') {
+            let key = trim_http_ows(raw_key);
+            if key == LINEAGE_BAGGAGE_KEY {
+                exact_count += 1;
+                if exact_count > 1 {
+                    return Err(LineageError::DuplicateBaggageMember);
+                }
+                if trimmed.contains('\r') || trimmed.contains('\n') {
+                    malformed_lineage_member = true;
+                    continue;
+                }
+                candidate = Some(trim_http_ows(raw_value));
+            } else if key.eq_ignore_ascii_case(LINEAGE_BAGGAGE_KEY) {
+                case_variant_seen = true;
+            }
+        } else {
+            let bare_key = trim_http_ows(kv_part);
+            if bare_key == LINEAGE_BAGGAGE_KEY {
+                exact_count += 1;
+                if exact_count > 1 {
+                    return Err(LineageError::DuplicateBaggageMember);
+                }
+                malformed_lineage_member = true;
+            } else if bare_key.eq_ignore_ascii_case(LINEAGE_BAGGAGE_KEY) {
+                case_variant_seen = true;
+            }
         }
     }
-    Err(LineageError::MissingBaggageMember)
+
+    if exact_count > 1 || (exact_count == 1 && case_variant_seen) {
+        return Err(LineageError::DuplicateBaggageMember);
+    }
+    if malformed_lineage_member {
+        return Err(LineageError::InvalidHexFormat);
+    }
+    match candidate {
+        Some(raw_value) => LineageTaint::decode_and_verify_hex(raw_value, session_key),
+        None => Err(LineageError::MissingBaggageMember),
+    }
+}
+
+/// Trims RFC 7230 HTTP optional whitespace (`SP` `0x20` and `HTAB` `0x09`) only.
+fn trim_http_ows(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t'))
+}
+
+/// Splits a W3C `baggage` header on top-level commas outside double-quoted strings.
+/// Fails closed if a double-quoted string is unclosed.
+fn split_baggage_members(header: &str) -> Result<Vec<&str>, LineageError> {
+    let mut members = Vec::new();
+    let bytes = header.as_bytes();
+    let mut start = 0_usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b',' {
+            members.push(&header[start..idx]);
+            start = idx + 1;
+        }
+    }
+
+    if in_quotes {
+        return Err(LineageError::InvalidHexFormat);
+    }
+    members.push(&header[start..]);
+    Ok(members)
 }
 
 /// Parses and verifies a `"CAPLOCK_LINEAGE=<32-hex>"` environment entry string.
@@ -243,9 +331,9 @@ pub fn parse_env_entry(
     env_entry: &str,
     session_key: &[u8; 16],
 ) -> Result<(LineageTaint, u16), LineageError> {
-    let prefix = format!("{LINEAGE_ENV_VAR}=");
     let hex_val = env_entry
-        .strip_prefix(&prefix)
+        .strip_prefix(LINEAGE_ENV_VAR)
+        .and_then(|rest| rest.strip_prefix('='))
         .ok_or(LineageError::InvalidEnvEntry)?;
     LineageTaint::decode_and_verify_hex(hex_val, session_key)
 }

@@ -3,13 +3,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use caplock_epoch::CanaryKind;
 use caplock_proxy::{CaplockProxy, ProxyConfig, ProxyMode, ProxyState, SpendLimit};
+use caplock_token::SpiffeId;
 use intentseal_verify::ed25519_verifying_key_from_seed;
 use rand::rngs::OsRng;
 use rand::RngCore as _;
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use crate::cli::WrapArgs;
@@ -73,6 +75,14 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
     if args.upstream.is_none() && args.llm_upstream.is_none() {
         bail!("at least one of --upstream <url> or --llm-upstream <url> must be provided");
     }
+    if let Some(ref upstream) = args.upstream {
+        validate_upstream_url("--upstream", upstream)?;
+    }
+    if let Some(ref llm_url) = args.llm_upstream {
+        validate_upstream_url("--llm-upstream", llm_url)?;
+    }
+    let _ = SpiffeId::parse(&args.proxy_spiffe_id)
+        .map_err(|e| anyhow!("invalid --proxy-spiffe-id `{}`: {e}", args.proxy_spiffe_id))?;
     if !(1..=64).contains(&args.kill_prefix_bits) {
         bail!(
             "--kill-prefix-bits must be in 1..=64, got {}",
@@ -268,7 +278,7 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         }))
     };
 
-    let lineage_fp = hex::encode(&blake3::hash(&lineage_key).as_bytes()[..8]);
+    let lineage_fp = hex::encode(&Sha256::digest(lineage_key)[..8]);
     let startup = WrapStartupInfo {
         status: "listening",
         mode: mode.as_str().to_string(),
@@ -359,6 +369,26 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
 
     if !theme.json {
         theme.pass("CAPLOCK proxy shut down cleanly.");
+    }
+    Ok(())
+}
+
+fn validate_upstream_url(flag: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        bail!("{flag} must be a non-empty http(s) URL without control characters");
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).with_context(|| format!("invalid {flag} URL `{trimmed}`"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        bail!("{flag} scheme `{scheme}` rejected; only `http` and `https` are permitted");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("{flag} must not embed URL userinfo credentials (`user:pass@`)");
+    }
+    if parsed.host_str().is_none() {
+        bail!("{flag} URL `{trimmed}` is missing a valid host");
     }
     Ok(())
 }

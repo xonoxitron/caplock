@@ -223,3 +223,156 @@ impl From<caplock_taint::LineageError> for ProxyError {
         Self::TaintViolation(format!("invalid X-Caplock-Lineage: {err}"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn all_proxy_error_variants_have_expected_codes_and_http_statuses() {
+        let cases: Vec<(ProxyError, &str, StatusCode)> = vec![
+            (
+                ProxyError::RevokedEpoch {
+                    epoch_prefix: "0194b8f27c417e20".to_string(),
+                    reason: "test".to_string(),
+                },
+                "REVOKED_EPOCH",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::LeaseExpired("stale".to_string()),
+                "LEASE_EXPIRED",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                ProxyError::MissingCapToken,
+                "MISSING_CAPTOKEN",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                ProxyError::InvalidCapToken("bad".to_string()),
+                "INVALID_CAPTOKEN",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                ProxyError::AgentChecksumMismatch {
+                    observed: "blake3:00".to_string(),
+                },
+                "AGENT_CHECKSUM_MISMATCH",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::ManifestDrift {
+                    server_uri: "mcp://x".to_string(),
+                    expected: "a".to_string(),
+                    observed: "b".to_string(),
+                },
+                "MANIFEST_DRIFT",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::UnpinnedMcpServer("mcp://x".to_string()),
+                "UNPINNED_MCP_SERVER",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::EbdpRequired("shell:exec".to_string()),
+                "EBDP_REQUIRED",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::EbdpReplay {
+                    permit_id: "p1".to_string(),
+                },
+                "EBDP_REPLAY",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::EbdpSubstitution,
+                "EBDP_SUBSTITUTION",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::EbdpInvalid("exp".to_string()),
+                "EBDP_INVALID",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::TaintViolation("split".to_string()),
+                "TAINT_VIOLATION",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::CheatCanaryHit {
+                    canary_id: "c1".to_string(),
+                    surface: "ToolArgs".to_string(),
+                },
+                "CHEAT_CANARY_HIT",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::SpendCapExceeded {
+                    epoch_prefix: "0194b8f27c417e20".to_string(),
+                    attempted_microusd: 200,
+                    limit_microusd: 100,
+                },
+                "SPEND_CAP_EXCEEDED",
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                ProxyError::StaticKeyLeaked {
+                    header: "authorization".to_string(),
+                },
+                "STATIC_KEY_LEAKED",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::MissingVaultCredential("openai".to_string()),
+                "MISSING_VAULT_CREDENTIAL",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                ProxyError::BadRequest("bad".to_string()),
+                "BAD_REQUEST",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ProxyError::UpstreamNotConfigured("none".to_string()),
+                "UPSTREAM_NOT_CONFIGURED",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                ProxyError::UpstreamFailure("down".to_string()),
+                "UPSTREAM_FAILURE",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                ProxyError::Canonicalization("jcs".to_string()),
+                "CANONICALIZATION_ERROR",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ProxyError::Crypto("sig".to_string()),
+                "CRYPTO_ERROR",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                ProxyError::Uds("sock".to_string()),
+                "UDS_ERROR",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                ProxyError::Io("io".to_string()),
+                "IO_ERROR",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+
+        for (err, expected_code, expected_status) in cases {
+            assert_eq!(err.error_code(), expected_code);
+            assert_eq!(err.http_status(), expected_status);
+            assert!(!err.to_string().is_empty());
+        }
+    }
+}

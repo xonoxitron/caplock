@@ -72,8 +72,13 @@ impl Caveat {
                 "max_spend_usd must be finite and non-negative".to_string(),
             ));
         }
+        if usd == 0.0 {
+            return Ok(Self::MaxSpendMicroUsd(0));
+        }
         let scaled = (usd * 1_000_000.0).round();
-        if scaled > (u64::MAX as f64) {
+        // `u64::MAX as f64` rounds up to 2^64 (18446744073709551616.0), so any value >= it
+        // overflows u64 and must be rejected rather than saturating silently.
+        if !scaled.is_finite() || scaled >= (u64::MAX as f64) {
             return Err(TokenError::NonMonotonicAttenuation(
                 "max_spend_usd overflows u64 micro-USD".to_string(),
             ));
@@ -276,6 +281,11 @@ impl CapToken {
         next_key: [u8; 32],
         root_signing_seed: &[u8; 32],
     ) -> Result<Self, TokenError> {
+        if verified.seal_id != seal.seal_id {
+            return Err(TokenError::InvalidCapTokenChain(
+                "VerifiedSeal does not match the provided IntentSealV1".to_string(),
+            ));
+        }
         let mut caveats = Vec::new();
         if !seal.constraints.allowed_tools.is_empty() {
             caveats.push(Caveat::AllowedTools(
@@ -343,10 +353,15 @@ impl CapToken {
         }
 
         // Compute current effective caveats and enforce strict monotonicity BEFORE signing.
-        let mut effective = self.fold_effective_caveats()?;
-        let next_hop_index = u32::try_from(self.blocks.len() + 1).map_err(|_| {
-            TokenError::NonMonotonicAttenuation("delegation chain overflow".to_string())
-        })?;
+        let (mut effective, mut pinned_checksum) = self.fold_effective_caveats_with_pin()?;
+        let next_hop_index = self
+            .blocks
+            .len()
+            .checked_add(1)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                TokenError::NonMonotonicAttenuation("delegation chain overflow".to_string())
+            })?;
         if let Some(max_d) = effective.max_delegation_depth {
             if next_hop_index > max_d {
                 return Err(TokenError::NonMonotonicAttenuation(format!(
@@ -355,7 +370,7 @@ impl CapToken {
             }
         }
         for caveat in &additional_caveats {
-            apply_caveat_monotonically(&mut effective, caveat, true)?;
+            apply_caveat_monotonically(&mut effective, &mut pinned_checksum, caveat, true)?;
         }
 
         let prev_block_digest = self.tip_block_digest();
@@ -461,9 +476,12 @@ impl CapToken {
         let mut expected_signer_key = self.authority.next_key;
 
         for (idx, blk) in self.blocks.iter().enumerate() {
-            let expected_hop = u32::try_from(idx + 1).map_err(|_| {
-                TokenError::InvalidCapTokenChain("delegation chain overflow".to_string())
-            })?;
+            let expected_hop = idx
+                .checked_add(1)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    TokenError::InvalidCapTokenChain("delegation chain overflow".to_string())
+                })?;
             if blk.hop_index != expected_hop {
                 return Err(TokenError::InvalidCapTokenChain(format!(
                     "expected hop_index {expected_hop}, got {}",
@@ -520,29 +538,36 @@ impl CapToken {
             });
 
         let mut prev_allowed: Option<&BTreeSet<String>> = None;
+        let mut extra_authority_allowed: Option<Vec<&BTreeSet<String>>> = None;
         let mut max_spend_microusd: Option<u64> = None;
         let mut max_delegation_depth: Option<u32> = None;
         let mut effective_exp: u64 = self.authority.exp;
         let mut target_prefix: Option<&str> = None;
         let mut required_context_class: Option<ContextClass> = None;
+        let mut pinned_agent_checksum: Option<&str> = None;
 
         evaluate_block_caveats_borrowed(
             &self.authority.caveats,
             false,
             query,
             &mut prev_allowed,
+            &mut extra_authority_allowed,
             &mut max_spend_microusd,
             &mut max_delegation_depth,
             &mut effective_exp,
             &mut target_prefix,
             &mut required_context_class,
+            &mut pinned_agent_checksum,
             &mut active_agent_checksum,
         )?;
 
         for (idx, blk) in self.blocks.iter().enumerate() {
-            let hop = u32::try_from(idx + 1).map_err(|_| {
-                TokenError::NonMonotonicAttenuation("delegation depth overflow".to_string())
-            })?;
+            let hop = idx
+                .checked_add(1)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    TokenError::NonMonotonicAttenuation("delegation depth overflow".to_string())
+                })?;
             if let Some(max_d) = max_delegation_depth {
                 if hop > max_d {
                     return Err(TokenError::NonMonotonicAttenuation(format!(
@@ -555,11 +580,13 @@ impl CapToken {
                 true,
                 query,
                 &mut prev_allowed,
+                &mut extra_authority_allowed,
                 &mut max_spend_microusd,
                 &mut max_delegation_depth,
                 &mut effective_exp,
                 &mut target_prefix,
                 &mut required_context_class,
+                &mut pinned_agent_checksum,
                 &mut active_agent_checksum,
             )?;
         }
@@ -614,6 +641,12 @@ impl CapToken {
     }
 
     fn fold_effective_caveats(&self) -> Result<EffectiveCaveats, TokenError> {
+        self.fold_effective_caveats_with_pin().map(|(eff, _)| eff)
+    }
+
+    fn fold_effective_caveats_with_pin(
+        &self,
+    ) -> Result<(EffectiveCaveats, Option<String>), TokenError> {
         let active_agent_checksum = self.blocks.last().map_or_else(
             || self.authority.agent_checksum.clone(),
             |b| b.agent_checksum.clone(),
@@ -638,15 +671,19 @@ impl CapToken {
             active_spiffe_id,
             current_depth,
         };
+        let mut pinned_checksum: Option<String> = None;
 
         for caveat in &self.authority.caveats {
-            apply_caveat_monotonically(&mut eff, caveat, false)?;
+            apply_caveat_monotonically(&mut eff, &mut pinned_checksum, caveat, false)?;
         }
 
         for (idx, blk) in self.blocks.iter().enumerate() {
-            let hop = u32::try_from(idx + 1).map_err(|_| {
-                TokenError::NonMonotonicAttenuation("delegation depth overflow".to_string())
-            })?;
+            let hop = idx
+                .checked_add(1)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    TokenError::NonMonotonicAttenuation("delegation depth overflow".to_string())
+                })?;
             if let Some(max_d) = eff.max_delegation_depth {
                 if hop > max_d {
                     return Err(TokenError::NonMonotonicAttenuation(format!(
@@ -655,11 +692,11 @@ impl CapToken {
                 }
             }
             for caveat in &blk.caveats {
-                apply_caveat_monotonically(&mut eff, caveat, true)?;
+                apply_caveat_monotonically(&mut eff, &mut pinned_checksum, caveat, true)?;
             }
         }
 
-        Ok(eff)
+        Ok((eff, pinned_checksum))
     }
 }
 
@@ -669,31 +706,25 @@ fn evaluate_block_caveats_borrowed<'a>(
     enforce_child_narrowing: bool,
     query: &AuthorizationQuery<'_>,
     prev_allowed: &mut Option<&'a BTreeSet<String>>,
+    extra_authority_allowed: &mut Option<Vec<&'a BTreeSet<String>>>,
     max_spend_microusd: &mut Option<u64>,
     max_delegation_depth: &mut Option<u32>,
     effective_exp: &mut u64,
     target_prefix: &mut Option<&'a str>,
     required_context_class: &mut Option<ContextClass>,
+    pinned_agent_checksum: &mut Option<&'a str>,
     active_agent_checksum: &mut &'a str,
 ) -> Result<(), TokenError> {
     for caveat in caveats {
         match caveat {
             Caveat::AllowedTools(tools) => {
-                if let Some(parent) = *prev_allowed {
-                    if enforce_child_narrowing && !tools.is_subset(parent) {
-                        return Err(TokenError::NonMonotonicAttenuation(
-                            "child AllowedTools must be a subset of parent AllowedTools"
-                                .to_string(),
-                        ));
-                    }
-                }
-                if !tools.contains(query.tool_name) {
-                    return Err(TokenError::CaveatDenied(format!(
-                        "tool `{}` is not in effective allowed_tools set",
-                        query.tool_name
-                    )));
-                }
-                *prev_allowed = Some(tools);
+                eval_allowed_tools_borrowed(
+                    tools,
+                    enforce_child_narrowing,
+                    query.tool_name,
+                    prev_allowed,
+                    extra_authority_allowed,
+                )?;
             }
             Caveat::ForbiddenSinks(sinks) => {
                 for forbidden in sinks {
@@ -708,16 +739,12 @@ fn evaluate_block_caveats_borrowed<'a>(
                 }
             }
             Caveat::MaxSpendMicroUsd(cap) => {
-                if let Some(current) = *max_spend_microusd {
-                    if enforce_child_narrowing && *cap > current {
-                        return Err(TokenError::NonMonotonicAttenuation(format!(
-                            "child MaxSpendMicroUsd ({cap}) exceeds parent cap ({current})"
-                        )));
-                    }
-                    *max_spend_microusd = Some(current.min(*cap));
-                } else {
-                    *max_spend_microusd = Some(*cap);
-                }
+                narrow_u64_cap(
+                    max_spend_microusd,
+                    *cap,
+                    enforce_child_narrowing,
+                    "MaxSpendMicroUsd",
+                )?;
             }
             Caveat::MaxDelegationDepth(depth) => {
                 if let Some(current) = *max_delegation_depth {
@@ -763,6 +790,14 @@ fn evaluate_block_caveats_borrowed<'a>(
                 *required_context_class = Some(*class);
             }
             Caveat::RequireAgentChecksum(checksum) => {
+                if let Some(existing) = *pinned_agent_checksum {
+                    if existing != checksum.as_str() {
+                        return Err(TokenError::NonMonotonicAttenuation(format!(
+                            "cannot override RequireAgentChecksum `{existing}` with `{checksum}`"
+                        )));
+                    }
+                }
+                *pinned_agent_checksum = Some(checksum.as_str());
                 *active_agent_checksum = checksum.as_str();
             }
         }
@@ -770,8 +805,64 @@ fn evaluate_block_caveats_borrowed<'a>(
     Ok(())
 }
 
+fn eval_allowed_tools_borrowed<'a>(
+    tools: &'a BTreeSet<String>,
+    enforce_child_narrowing: bool,
+    tool_name: &str,
+    prev_allowed: &mut Option<&'a BTreeSet<String>>,
+    extra_authority_allowed: &mut Option<Vec<&'a BTreeSet<String>>>,
+) -> Result<(), TokenError> {
+    if enforce_child_narrowing {
+        if let Some(parent) = *prev_allowed {
+            let subset_of_parent = tools.is_subset(parent)
+                && extra_authority_allowed
+                    .as_ref()
+                    .is_none_or(|extras| extras.iter().all(|s| tools.is_subset(s)));
+            if !subset_of_parent {
+                return Err(TokenError::NonMonotonicAttenuation(
+                    "child AllowedTools must be a subset of parent AllowedTools".to_string(),
+                ));
+            }
+            *extra_authority_allowed = None;
+        }
+        *prev_allowed = Some(tools);
+    } else if prev_allowed.is_none() {
+        *prev_allowed = Some(tools);
+    } else {
+        extra_authority_allowed
+            .get_or_insert_with(Vec::new)
+            .push(tools);
+    }
+    if !tools.contains(tool_name) {
+        return Err(TokenError::CaveatDenied(format!(
+            "tool `{tool_name}` is not in effective allowed_tools set"
+        )));
+    }
+    Ok(())
+}
+
+fn narrow_u64_cap(
+    slot: &mut Option<u64>,
+    cap: u64,
+    enforce_child_narrowing: bool,
+    label: &str,
+) -> Result<(), TokenError> {
+    if let Some(current) = *slot {
+        if enforce_child_narrowing && cap > current {
+            return Err(TokenError::NonMonotonicAttenuation(format!(
+                "child {label} ({cap}) exceeds parent cap ({current})"
+            )));
+        }
+        *slot = Some(current.min(cap));
+    } else {
+        *slot = Some(cap);
+    }
+    Ok(())
+}
+
 fn apply_caveat_monotonically(
     eff: &mut EffectiveCaveats,
+    pinned_agent_checksum: &mut Option<String>,
     caveat: &Caveat,
     enforce_child_narrowing: bool,
 ) -> Result<(), TokenError> {
@@ -848,6 +939,14 @@ fn apply_caveat_monotonically(
             eff.required_context_class = Some(*class);
         }
         Caveat::RequireAgentChecksum(checksum) => {
+            if let Some(ref existing) = *pinned_agent_checksum {
+                if existing != checksum {
+                    return Err(TokenError::NonMonotonicAttenuation(format!(
+                        "cannot override RequireAgentChecksum `{existing}` with `{checksum}`"
+                    )));
+                }
+            }
+            *pinned_agent_checksum = Some(checksum.clone());
             eff.active_agent_checksum.clone_from(checksum);
         }
     }

@@ -75,14 +75,20 @@ fn ten_thousand_node_thousand_to_one_multi_mandate_benchmark() {
     let elapsed_ms = elapsed.as_secs_f64() * 1_000.0;
     let avg_ns = elapsed.as_secs_f64() * 1_000_000_000.0 / 10_000.0;
 
+    let max_total_ms = if cfg!(debug_assertions) { 50.0 } else { 5.0 };
+    let max_per_check_ns = if cfg!(debug_assertions) {
+        5_000.0
+    } else {
+        1_000.0
+    };
     assert_eq!(rejected, 10_000);
     assert!(
-        elapsed_ms < 5.0,
-        "10,000-node tenant subtree revocation took {elapsed_ms:.3} ms (limit <5 ms)"
+        elapsed_ms < max_total_ms,
+        "10,000-node tenant subtree revocation took {elapsed_ms:.3} ms (limit <{max_total_ms} ms)"
     );
     assert!(
-        avg_ns < 1_000.0,
-        "per-check lookup averaged {avg_ns:.1} ns (limit <1000 ns)"
+        avg_ns < max_per_check_ns,
+        "per-check lookup averaged {avg_ns:.1} ns (limit <{max_per_check_ns} ns)"
     );
     println!(
         "[bench] 10,000-node 1,000:1 subtree kill + 10k lookups: {elapsed_ms:.3} ms ({avg_ns:.1} ns/check)"

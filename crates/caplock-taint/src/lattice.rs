@@ -34,6 +34,9 @@ pub const TAINT_I_INTERNAL_DB: u16 = 0x0004;
 pub const TAINT_I_UNTRUSTED: u16 = 0x0008;
 /// Explicit taint-violation / quarantined flow bit (`0x8000`).
 pub const TAINT_I_VIOLATION: u16 = 0x8000;
+/// Reserved/unknown integrity bits strictly above `TAINT_I_UNTRUSTED` and below `TAINT_I_VIOLATION`.
+/// Treated fail-closed as untrusted so undefined high bits can never elevate to `IntegrityLevel::Root`.
+const TAINT_I_UNKNOWN_HIGH_BITS: u16 = 0x7FF0;
 
 /// Returns the confidentiality compartment bitmask for an org-defined compartment index (`8..=31`).
 #[must_use]
@@ -211,10 +214,11 @@ impl TaintLabel {
         self.taint_c != TAINT_C_CLEAN
     }
 
-    /// Returns `true` if the `TAINT_I_UNTRUSTED` (`0x0008`) integrity degradation bit is set.
+    /// Returns `true` if `TAINT_I_UNTRUSTED` (`0x0008`) or any unknown/reserved higher
+    /// degradation bit (`0x7FF0`) is set.
     #[must_use]
     pub const fn is_untrusted(self) -> bool {
-        (self.taint_i & TAINT_I_UNTRUSTED) != 0
+        (self.taint_i & (TAINT_I_UNTRUSTED | TAINT_I_UNKNOWN_HIGH_BITS)) != 0
     }
 
     /// Returns `true` if the `TAINT_I_VIOLATION` (`0x8000`) poison bit is set.
@@ -239,11 +243,14 @@ impl TaintLabel {
     }
 
     /// Computes the effective (most-degraded) discrete [`IntegrityLevel`] from `taint_i`.
+    ///
+    /// Unknown/reserved high integrity bits (`0x7FF0`) fail closed as [`IntegrityLevel::Untrusted`]
+    /// to preserve monotonicity and prevent privilege elevation to [`IntegrityLevel::Root`].
     #[must_use]
     pub const fn effective_integrity(self) -> IntegrityLevel {
         if (self.taint_i & TAINT_I_VIOLATION) != 0 {
             IntegrityLevel::Violation
-        } else if (self.taint_i & TAINT_I_UNTRUSTED) != 0 {
+        } else if (self.taint_i & (TAINT_I_UNTRUSTED | TAINT_I_UNKNOWN_HIGH_BITS)) != 0 {
             IntegrityLevel::Untrusted
         } else if (self.taint_i & TAINT_I_INTERNAL_DB) != 0 {
             IntegrityLevel::InternalDb

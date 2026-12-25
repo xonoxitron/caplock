@@ -34,6 +34,9 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if err.is::<theme::AlreadyReportedError>() {
+                return ExitCode::FAILURE;
+            }
             if theme.json {
                 let err_json = json!({
                     "ok": false,

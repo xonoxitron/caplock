@@ -87,12 +87,12 @@ CAPLOCK runs **100% standalone** on Linux, macOS, Windows, Docker, Kubernetes, a
 
 | Crate | Path | `no_std` | Tests | Responsibility |
 |---|---|:---:|---:|---|
-| **`intentseal-verify`** | [`crates/intentseal-verify`](crates/intentseal-verify) | Yes (`alloc`) | 11 | Minimal `#![forbid(unsafe_code)]` RFC 8785 JCS + `IntentSeal/v1` Ed25519/FROST verifier, `PromptRateGuard`, OOB device attestation, and `BehavioralDeltaDetector` |
-| **`caplock-token`** | [`crates/caplock-token`](crates/caplock-token) | No | 7 | `BuildTrustBundle/v1` DSSE PAE verifier, deterministic `agent_checksum`, offline monotonic Biscuit `CapToken`, and single-use `EBDP/v1` permits + replay guard |
-| **`caplock-taint`** | [`crates/caplock-taint`](crates/caplock-taint) | No | 8 | `FIDES` `(C,I)` dynamic IFC lattice, Hard Context Split (`!(C=SECRET && I=UNTRUSTED)`), bounded `Progent` sink rules, and 16-byte `X-Caplock-Lineage` SipHash-2-4 codec |
-| **`caplock-epoch`** | [`crates/caplock-epoch`](crates/caplock-epoch) | No | 28 | Sparse Epoch-Tree recursive revocation, 92-byte `EpochRevocationFrame/v1` gossip, Tiered CAP Lease, `KillSignal/v1` & `ContainmentTrigger/v1`, and passive `CHeaT` tripwire |
-| **`caplock-proxy`** | [`crates/caplock-proxy`](crates/caplock-proxy) | No | 20 | Live async L7 MCP/API/LLM enforcement proxy, Keyless Inference Broker (`SpendLedger` + `KeylessVault`), bounded UDS control plane, MCP auditor, and signed OCSF receipts |
-| **`caplock-cli`** | [`crates/caplock-cli`](crates/caplock-cli) | No | 7 | Enterprise `caplock` binary (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault UI & global `--json` mode |
+| **`intentseal-verify`** | [`crates/intentseal-verify`](crates/intentseal-verify) | Yes (`alloc`) | 26 | Minimal `#![forbid(unsafe_code)]` RFC 8785 JCS + `IntentSeal/v1` Ed25519/FROST verifier, `PromptRateGuard`, OOB device attestation, and `BehavioralDeltaDetector` |
+| **`caplock-token`** | [`crates/caplock-token`](crates/caplock-token) | No | 25 | `BuildTrustBundle/v1` DSSE PAE verifier, deterministic `agent_checksum`, offline monotonic Biscuit `CapToken`, and single-use `EBDP/v1` permits + replay guard |
+| **`caplock-taint`** | [`crates/caplock-taint`](crates/caplock-taint) | No | 22 | `FIDES` `(C,I)` dynamic IFC lattice, Hard Context Split (`!(C=SECRET && I=UNTRUSTED)`), bounded `Progent` sink rules, and 16-byte `X-Caplock-Lineage` SipHash-2-4 codec |
+| **`caplock-epoch`** | [`crates/caplock-epoch`](crates/caplock-epoch) | No | 44 | Sparse Epoch-Tree recursive revocation, 92-byte `EpochRevocationFrame/v1` gossip, Tiered CAP Lease, `KillSignal/v1` & `ContainmentTrigger/v1`, and passive `CHeaT` tripwire |
+| **`caplock-proxy`** | [`crates/caplock-proxy`](crates/caplock-proxy) | No | 45 | Live async L7 MCP/API/LLM enforcement proxy, Keyless Inference Broker (`SpendLedger` + `KeylessVault`), bounded UDS control plane, MCP auditor, and signed OCSF receipts |
+| **`caplock-cli`** | [`crates/caplock-cli`](crates/caplock-cli) | No | 13 | Enterprise `caplock` binary (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault UI & global `--json` mode |
 
 ---
 
@@ -137,8 +137,8 @@ cargo build --release -p caplock-cli --bin caplock
 
 All results below were measured live on Linux (`rustc 1.96.0`, `--release`, zero warnings under `clippy::pedantic`, `missing_docs`, `RUSTDOCFLAGS="-D warnings"`, and `#![forbid(unsafe_code)]`):
 
-- **Workspace Test Suite (`cargo test --workspace`):** **81 / 81 passed, 0 failed** across all 6 crates (`intentseal-verify`: 11, `caplock-token`: 7, `caplock-taint`: 8, `caplock-epoch`: 28, `caplock-proxy`: 20, `caplock-cli`: 7).
-- **`#![no_std]` Verification (`cargo check -p intentseal-verify --no-default-features`):** **PASS** (pure `no_std` + `alloc`, `#![forbid(unsafe_code)]`).
+- **Workspace Test Suite (`cargo test --workspace`):** **175 / 175 passed, 0 failed** across all 6 crates (`intentseal-verify`: 26, `caplock-token`: 25, `caplock-taint`: 22, `caplock-epoch`: 44, `caplock-proxy`: 45, `caplock-cli`: 13).
+- **`#![no_std]` Verification (`cargo check` & `cargo test -p intentseal-verify --no-default-features`):** **PASS (24 / 24)** (pure `no_std` + `alloc`, `#![forbid(unsafe_code)]`).
 - **Zero-Panic Static Audit (`crates/*/src/**/*.rs` non-test):** **0** `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or `unsafe`.
 
 ### Live Output: `./target/release/caplock demo --no-color`

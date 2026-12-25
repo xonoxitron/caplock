@@ -31,7 +31,7 @@ pub use guards::{
     PromptRateGuard, DEFAULT_PROMPT_WINDOW_SECS, MAX_WEEKLY_PROMPTS_PER_USER,
     MIN_OOB_EVIDENCE_HEX_LEN,
 };
-pub use jcs::{canonicalize_jcs, canonicalize_jcs_value};
+pub use jcs::{canonicalize_jcs, canonicalize_jcs_value, MAX_JCS_DEPTH};
 pub use signing::{
     ed25519_verifying_key_from_seed, encode_ed25519_sig, sign_detached_ed25519_str,
     sign_ed25519_multisig, sign_ed25519_single, verify_detached_ed25519_str,
@@ -53,6 +53,9 @@ pub use verify::{
 pub fn schema_id() -> String {
     String::from(INTENTSEAL_SCHEMA_V1)
 }
+
+#[cfg(test)]
+mod corner_case_tests;
 
 #[cfg(test)]
 mod tests {

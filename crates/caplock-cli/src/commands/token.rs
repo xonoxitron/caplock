@@ -53,6 +53,13 @@ fn run_mint(args: TokenMintArgs, theme: Theme) -> Result<()> {
         [0_u8; 32]
     };
 
+    if args.bundle.is_none() && args.bundle_pubkey.is_some() {
+        bail!("fail-closed: --bundle-pubkey was supplied without --bundle <path>");
+    }
+    if args.seal.is_none() && (args.seal_pubkey.is_some() || args.seal_keyset.is_some()) {
+        bail!("fail-closed: --seal-pubkey / --seal-keyset was supplied without --seal <path>");
+    }
+
     // Derive agent_checksum from BuildTrustBundle/v1 if provided, else require --agent-checksum.
     let agent_checksum = if let Some(ref bundle_path) = args.bundle {
         let pubkey_spec = args.bundle_pubkey.as_deref().ok_or_else(|| {
@@ -63,9 +70,13 @@ fn run_mint(args: TokenMintArgs, theme: Theme) -> Result<()> {
             .default_agent_checksum()
             .map_err(|e| anyhow!("failed deriving agent_checksum from bundle: {e}"))?
     } else {
-        args.agent_checksum.clone().ok_or_else(|| {
+        let chk = args.agent_checksum.clone().ok_or_else(|| {
             anyhow!("provide either --agent-checksum <blake3:...> or --bundle <path> --bundle-pubkey <hex>")
-        })?
+        })?;
+        if chk.trim().is_empty() {
+            bail!("--agent-checksum must not be empty");
+        }
+        chk
     };
 
     let token_id = format!("tok-{}", Uuid::now_v7());
@@ -133,8 +144,11 @@ fn run_mint(args: TokenMintArgs, theme: Theme) -> Result<()> {
         )
         .map_err(|e| anyhow!("CapToken::mint_from_intent_seal failed: {e}"))?
     } else {
+        if args.ttl_sec == 0 {
+            bail!("--ttl-sec must be >= 1");
+        }
         let now = now_unix_sec();
-        let exp = now.saturating_add(args.ttl_sec.max(1));
+        let exp = now.saturating_add(args.ttl_sec);
         let root_seal_id = args
             .root_seal_id
             .clone()
@@ -384,12 +398,13 @@ fn run_verify(args: &TokenVerifyArgs, theme: Theme) -> Result<()> {
     if !args.spend_usd.is_finite() || args.spend_usd < 0.0 {
         bail!("--spend-usd must be finite and non-negative");
     }
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let spend_microusd = (args.spend_usd * 1_000_000.0).round() as u64;
+    let scaled_microusd = (args.spend_usd * 1_000_000.0).round();
+    #[allow(clippy::cast_precision_loss)]
+    if !scaled_microusd.is_finite() || scaled_microusd >= (u64::MAX as f64) {
+        bail!("--spend-usd exceeds maximum representable micro-USD range");
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let spend_microusd = scaled_microusd as u64;
 
     // 1. Cold full chain cryptographic verify_strict + caveat folding.
     let cold_start = Instant::now();
@@ -397,6 +412,36 @@ fn run_verify(args: &TokenVerifyArgs, theme: Theme) -> Result<()> {
         .verify_chain(&root_pubkey)
         .map_err(|e| anyhow!("CapToken chain verification FAILED: {e}"))?;
     let cold_verify_us = cold_start.elapsed().as_secs_f64() * 1_000_000.0;
+
+    // 2. Enforce expiry, explicit checksum, context class, and spend ceiling even when `--tool` is omitted.
+    if now_sec >= effective.effective_exp {
+        bail!(
+            "CapToken expired (now={now_sec} >= effective_exp={})",
+            effective.effective_exp
+        );
+    }
+    if let Some(ref explicit_chk) = args.agent_checksum {
+        if explicit_chk != &effective.active_agent_checksum {
+            bail!(
+                "CapToken agent_checksum mismatch: expected `{}`, got `{explicit_chk}`",
+                effective.active_agent_checksum
+            );
+        }
+    }
+    if let Some(required_ctx) = effective.required_context_class {
+        if required_ctx != context_class {
+            bail!(
+                "CapToken context_class mismatch: required `{required_ctx:?}`, got `{context_class:?}`"
+            );
+        }
+    }
+    if let Some(max_spend) = effective.max_spend_microusd {
+        if spend_microusd > max_spend {
+            bail!(
+                "CapToken spend cap exceeded: requested {spend_microusd} micro-USD > cap {max_spend} micro-USD"
+            );
+        }
+    }
 
     // 2. Optional live authorization query + hot verifier benchmark.
     let active_checksum = args

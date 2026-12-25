@@ -51,14 +51,18 @@ impl Default for ModelPricing {
 impl ModelPricing {
     /// Computes deterministic integer micro-USD cost (rounding up to avoid free fractional leakage).
     #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
     pub const fn compute_microusd(self, input_tokens: u64, output_tokens: u64) -> u64 {
-        let in_cost = input_tokens
-            .saturating_mul(self.input_microusd_per_1k)
-            .div_ceil(1_000);
-        let out_cost = output_tokens
-            .saturating_mul(self.output_microusd_per_1k)
-            .div_ceil(1_000);
-        in_cost.saturating_add(out_cost)
+        let in_cost =
+            ((input_tokens as u128) * (self.input_microusd_per_1k as u128)).div_ceil(1_000);
+        let out_cost =
+            ((output_tokens as u128) * (self.output_microusd_per_1k as u128)).div_ceil(1_000);
+        let total = in_cost.saturating_add(out_cost);
+        if total > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            total as u64
+        }
     }
 }
 
@@ -100,7 +104,8 @@ impl SpendLimit {
             ));
         }
         let scaled = (max_spend_usd * 1_000_000.0).round();
-        if scaled > (u64::MAX as f64) {
+        // `u64::MAX as f64` rounds up to 2^64 (`18446744073709551616.0`), so `>=` rejects exact 2^64 overflow.
+        if !scaled.is_finite() || scaled >= (u64::MAX as f64) {
             return Err(ProxyError::BadRequest(
                 "max_spend_usd overflows u64 micro-USD".to_string(),
             ));
@@ -306,11 +311,32 @@ impl SpendLedger {
         cap_token_max_microusd: Option<u64>,
     ) -> Result<SpendReservation, ProxyError> {
         let mandate_root = epoch_prefix & MANDATE_ROOT_MASK;
-        let mandate_bucket = self.get_or_insert_bucket(&self.mandate_accounts, mandate_root)?;
+
+        // Pre-validate brand-new mandate roots against default_limit BEFORE inserting so rejected
+        // over-budget probes cannot exhaust `mandate_accounts` capacity.
+        let mandate_bucket =
+            if let Some(existing) = self.get_bucket(&self.mandate_accounts, mandate_root) {
+                existing
+            } else {
+                let preview_limit = cap_token_max_microusd
+                    .map_or(self.default_limit.max_spend_microusd, |c| {
+                        c.min(self.default_limit.max_spend_microusd)
+                    });
+                check_account_bounds(
+                    &LineageAccount::new(),
+                    self.default_limit,
+                    preview_limit,
+                    epoch_prefix,
+                    estimated_microusd,
+                    estimated_tokens,
+                )?;
+                self.get_or_insert_bucket(&self.mandate_accounts, mandate_root)?
+            };
 
         // Check 48-bit mandate root FIRST before allocating a child account entry so rejected
         // branch probes cannot poison `accounts` capacity.
-        // Deterministic lock order (mandate_bucket -> child_bucket) eliminates deadlock risk.
+        // Strict lock order (mandate_guard -> capacity_gate / child_guard -> DashMap shard leaf)
+        // eliminates all deadlock cycles.
         let mut mandate_guard = mandate_bucket.lock();
         let mandate_limit = mandate_guard.custom_limit.unwrap_or(self.default_limit);
         let mandate_effective_limit = cap_token_max_microusd
@@ -378,28 +404,41 @@ impl SpendLedger {
         actual_tokens: u64,
     ) -> SpendReconciliation {
         let mandate_root = reservation.epoch_prefix & MANDATE_ROOT_MASK;
-        let mandate_breached = self.mandate_accounts.get(&mandate_root).is_some_and(|b| {
-            let mut g = b.lock();
-            g.spent_microusd = g
+        // Clone both Arcs and drop DashMap shard guards BEFORE acquiring mutexes in strict
+        // canonical order (`mandate_guard -> child_guard`) for atomicity and deadlock freedom.
+        let mandate_bucket = self.get_bucket(&self.mandate_accounts, mandate_root);
+        let child_bucket = self.get_bucket(&self.accounts, reservation.epoch_prefix);
+
+        let mut mandate_guard = mandate_bucket.as_ref().map(|b| b.lock());
+        let mut child_guard = child_bucket.as_ref().map(|b| b.lock());
+
+        let mandate_breached = mandate_guard.as_deref_mut().is_some_and(|g| {
+            let base = g
                 .spent_microusd
-                .saturating_sub(reservation.reserved_microusd)
-                .saturating_add(actual_microusd);
+                .saturating_sub(reservation.reserved_microusd);
+            let (next_spend, overflowed) = match base.checked_add(actual_microusd) {
+                Some(v) => (v, false),
+                None => (u64::MAX, true),
+            };
+            g.spent_microusd = next_spend;
             g.tokens_used = g
                 .tokens_used
                 .saturating_sub(reservation.reserved_tokens)
                 .saturating_add(actual_tokens);
-            g.spent_microusd > reservation.effective_limit_microusd
+            overflowed || g.spent_microusd > reservation.effective_limit_microusd
         });
 
-        let (cumulative_microusd, cumulative_tokens, child_breached) = self
-            .accounts
-            .get(&reservation.epoch_prefix)
-            .map_or((actual_microusd, actual_tokens, false), |b| {
-                let mut g = b.lock();
-                g.spent_microusd = g
+        let (cumulative_microusd, cumulative_tokens, child_breached) = child_guard
+            .as_deref_mut()
+            .map_or((actual_microusd, actual_tokens, false), |g| {
+                let base = g
                     .spent_microusd
-                    .saturating_sub(reservation.reserved_microusd)
-                    .saturating_add(actual_microusd);
+                    .saturating_sub(reservation.reserved_microusd);
+                let (next_spend, overflowed) = match base.checked_add(actual_microusd) {
+                    Some(v) => (v, false),
+                    None => (u64::MAX, true),
+                };
+                g.spent_microusd = next_spend;
                 g.tokens_used = g
                     .tokens_used
                     .saturating_sub(reservation.reserved_tokens)
@@ -407,7 +446,7 @@ impl SpendLedger {
                 (
                     g.spent_microusd,
                     g.tokens_used,
-                    g.spent_microusd > reservation.effective_limit_microusd,
+                    overflowed || g.spent_microusd > reservation.effective_limit_microusd,
                 )
             });
 
@@ -423,8 +462,13 @@ impl SpendLedger {
     /// Releases a [`SpendReservation`] if the upstream call failed before incurring any billing.
     pub fn release_reservation(&self, reservation: SpendReservation) {
         let mandate_root = reservation.epoch_prefix & MANDATE_ROOT_MASK;
-        if let Some(bucket) = self.mandate_accounts.get(&mandate_root) {
-            let mut guard = bucket.lock();
+        let mandate_bucket = self.get_bucket(&self.mandate_accounts, mandate_root);
+        let child_bucket = self.get_bucket(&self.accounts, reservation.epoch_prefix);
+
+        let mut mandate_guard = mandate_bucket.as_ref().map(|b| b.lock());
+        let mut child_guard = child_bucket.as_ref().map(|b| b.lock());
+
+        if let Some(guard) = mandate_guard.as_deref_mut() {
             guard.spent_microusd = guard
                 .spent_microusd
                 .saturating_sub(reservation.reserved_microusd);
@@ -433,8 +477,7 @@ impl SpendLedger {
                 .saturating_sub(reservation.reserved_tokens);
             guard.requests_count = guard.requests_count.saturating_sub(1);
         }
-        if let Some(bucket) = self.accounts.get(&reservation.epoch_prefix) {
-            let mut guard = bucket.lock();
+        if let Some(guard) = child_guard.as_deref_mut() {
             guard.spent_microusd = guard
                 .spent_microusd
                 .saturating_sub(reservation.reserved_microusd);
@@ -450,7 +493,7 @@ impl SpendLedger {
     #[must_use]
     pub fn mandate_snapshot(&self, epoch_prefix: u64) -> Option<LineageSpendSnapshot> {
         let root = epoch_prefix & MANDATE_ROOT_MASK;
-        let bucket = self.mandate_accounts.get(&root)?;
+        let bucket = self.get_bucket(&self.mandate_accounts, root)?;
         let guard = bucket.lock();
         Some(LineageSpendSnapshot {
             epoch_prefix: format_epoch_prefix(root),
@@ -464,7 +507,7 @@ impl SpendLedger {
     /// Returns a point-in-time [`LineageSpendSnapshot`] for `epoch_prefix`, if tracked.
     #[must_use]
     pub fn snapshot(&self, epoch_prefix: u64) -> Option<LineageSpendSnapshot> {
-        let bucket = self.accounts.get(&epoch_prefix)?;
+        let bucket = self.get_bucket(&self.accounts, epoch_prefix)?;
         let guard = bucket.lock();
         Some(LineageSpendSnapshot {
             epoch_prefix: format_epoch_prefix(epoch_prefix),
@@ -478,12 +521,15 @@ impl SpendLedger {
     /// Returns snapshots for all tracked lineages sorted by `epoch_prefix`.
     #[must_use]
     pub fn all_snapshots(&self) -> Vec<LineageSpendSnapshot> {
-        let mut out: Vec<LineageSpendSnapshot> = self
+        let entries: Vec<(u64, Arc<Mutex<LineageAccount>>)> = self
             .accounts
             .iter()
-            .map(|entry| {
-                let prefix = *entry.key();
-                let guard = entry.value().lock();
+            .map(|entry| (*entry.key(), Arc::clone(entry.value())))
+            .collect();
+        let mut out: Vec<LineageSpendSnapshot> = entries
+            .into_iter()
+            .map(|(prefix, bucket)| {
+                let guard = bucket.lock();
                 LineageSpendSnapshot {
                     epoch_prefix: format_epoch_prefix(prefix),
                     spent_microusd: guard.spent_microusd,
@@ -500,9 +546,23 @@ impl SpendLedger {
     /// Returns the total spend in micro-USD across all tracked lineages.
     #[must_use]
     pub fn total_spend_microusd(&self) -> u64 {
-        self.accounts.iter().fold(0_u64, |acc, e| {
-            acc.saturating_add(e.value().lock().spent_microusd)
+        let buckets: Vec<Arc<Mutex<LineageAccount>>> = self
+            .accounts
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect();
+        buckets.into_iter().fold(0_u64, |acc, bucket| {
+            acc.saturating_add(bucket.lock().spent_microusd)
         })
+    }
+
+    #[allow(clippy::unused_self)]
+    fn get_bucket(
+        &self,
+        map: &DashMap<u64, Arc<Mutex<LineageAccount>>>,
+        key: u64,
+    ) -> Option<Arc<Mutex<LineageAccount>>> {
+        map.get(&key).map(|existing| Arc::clone(existing.value()))
     }
 
     fn get_or_insert_bucket(
@@ -538,7 +598,13 @@ fn check_account_bounds(
     estimated_microusd: u64,
     estimated_tokens: u64,
 ) -> Result<(), ProxyError> {
-    let next_spend = guard.spent_microusd.saturating_add(estimated_microusd);
+    let Some(next_spend) = guard.spent_microusd.checked_add(estimated_microusd) else {
+        return Err(ProxyError::SpendCapExceeded {
+            epoch_prefix: format_epoch_prefix(epoch_prefix),
+            attempted_microusd: u64::MAX,
+            limit_microusd: effective_limit,
+        });
+    };
     if next_spend > effective_limit {
         return Err(ProxyError::SpendCapExceeded {
             epoch_prefix: format_epoch_prefix(epoch_prefix),
@@ -547,7 +613,13 @@ fn check_account_bounds(
         });
     }
     if let Some(max_tokens) = limit.max_tokens {
-        let next_tokens = guard.tokens_used.saturating_add(estimated_tokens);
+        let Some(next_tokens) = guard.tokens_used.checked_add(estimated_tokens) else {
+            return Err(ProxyError::SpendCapExceeded {
+                epoch_prefix: format_epoch_prefix(epoch_prefix),
+                attempted_microusd: next_spend,
+                limit_microusd: effective_limit,
+            });
+        };
         if next_tokens > max_tokens {
             return Err(ProxyError::SpendCapExceeded {
                 epoch_prefix: format_epoch_prefix(epoch_prefix),
@@ -557,7 +629,13 @@ fn check_account_bounds(
         }
     }
     if let Some(max_requests) = limit.max_requests {
-        let next_requests = guard.requests_count.saturating_add(1);
+        let Some(next_requests) = guard.requests_count.checked_add(1) else {
+            return Err(ProxyError::SpendCapExceeded {
+                epoch_prefix: format_epoch_prefix(epoch_prefix),
+                attempted_microusd: next_spend,
+                limit_microusd: effective_limit,
+            });
+        };
         if next_requests > max_requests {
             return Err(ProxyError::SpendCapExceeded {
                 epoch_prefix: format_epoch_prefix(epoch_prefix),
@@ -580,6 +658,7 @@ pub fn estimate_llm_tokens(request_json: &serde_json::Value, raw_body_len: usize
         .get("max_completion_tokens")
         .or_else(|| request_json.get("max_tokens"))
         .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n > 0)
         .unwrap_or(256);
     (input_tokens, output_tokens)
 }
@@ -607,4 +686,235 @@ pub fn extract_llm_usage(response_json: &serde_json::Value) -> Option<(u64, u64,
         return None;
     }
     Some((input, output, explicit_cost))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn concurrent_64_multi_branch_calls_against_ten_cent_cap_never_overspend() {
+        let cap_microusd = 100_000_u64; // $0.10
+        let ledger = Arc::new(SpendLedger::new(
+            SpendLimit::from_usd(0.10).expect("ten cent limit"),
+        ));
+        let mandate_root = 0x0194_b8f2_7c41_0000_u64;
+
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..64_u64 {
+            let l = Arc::clone(&ledger);
+            let ep = mandate_root | ((i % 8) + 1);
+            set.spawn(async move {
+                let res = l.check_and_reserve(ep, 20_000, 100, Some(cap_microusd))?;
+                tokio::task::yield_now().await;
+                let rec = l.reconcile(res, 20_000, 100);
+                assert!(!rec.breached_limit);
+                Ok::<(), ProxyError>(())
+            });
+        }
+
+        let mut ok = 0_usize;
+        let mut rejected = 0_usize;
+        while let Some(joined) = set.join_next().await {
+            match joined.expect("task join") {
+                Ok(()) => ok += 1,
+                Err(err) => {
+                    assert_eq!(err.error_code(), "SPEND_CAP_EXCEEDED");
+                    rejected += 1;
+                }
+            }
+        }
+
+        assert_eq!(ok, 5, "exactly 5 x $0.02 = $0.10 may commit");
+        assert_eq!(rejected, 59, "remaining 59 calls must fail closed");
+        let mandate = ledger.mandate_snapshot(mandate_root).expect("mandate snap");
+        assert_eq!(mandate.spent_microusd, cap_microusd);
+        assert_eq!(ledger.total_spend_microusd(), cap_microusd);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reserve_reconcile_refund_release_and_snapshots_no_deadlock_or_overspend() {
+        let cap_microusd = 100_000_u64;
+        let ledger = Arc::new(SpendLedger::new(SpendLimit::from_usd(0.10).expect("limit")));
+
+        let mut set = tokio::task::JoinSet::new();
+        for worker in 0..32_u64 {
+            let l = Arc::clone(&ledger);
+            set.spawn(async move {
+                let root = 0x0194_b8f2_0000_0000_u64 | ((worker % 4) << 16);
+                let ep = root | ((worker % 7) + 1);
+                for step in 0..20_u64 {
+                    match l.check_and_reserve(ep, 15_000, 50, Some(cap_microusd)) {
+                        Ok(res) => {
+                            tokio::task::yield_now().await;
+                            if (worker + step) % 3 == 0 {
+                                l.release_reservation(res);
+                            } else if (worker + step) % 2 == 0 {
+                                // Refund unused portion (actual < reserved)
+                                let _ = l.reconcile(res, 5_000, 25);
+                            } else {
+                                let _ = l.reconcile(res, 15_000, 50);
+                            }
+                        }
+                        Err(e) => assert_eq!(e.error_code(), "SPEND_CAP_EXCEEDED"),
+                    }
+                    let _ = l.snapshot(ep);
+                    let _ = l.mandate_snapshot(ep);
+                    if step % 5 == 0 {
+                        let _ = l.all_snapshots();
+                        let _ = l.total_spend_microusd();
+                    }
+                }
+            });
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(res) = set.join_next().await {
+                res.expect("worker task");
+            }
+        })
+        .await
+        .expect("concurrent ledger hammer must not deadlock");
+
+        for bucket in 0..4_u64 {
+            let root = 0x0194_b8f2_0000_0000_u64 | (bucket << 16);
+            if let Some(m) = ledger.mandate_snapshot(root) {
+                assert!(
+                    m.spent_microusd <= cap_microusd,
+                    "mandate {bucket} overspent: {} > {cap_microusd}",
+                    m.spent_microusd
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spend_ledger_65536_exact_session_cap_boundary_and_rejected_probes_do_not_consume_slots() {
+        let limit = SpendLimit {
+            max_spend_microusd: 1_000,
+            max_tokens: None,
+            max_requests: Some(10),
+        };
+        let ledger = SpendLedger::new(limit);
+
+        // Over-budget probes on fresh mandate roots MUST NOT pollute the 65,536 session cap!
+        for probe in 0..100_u64 {
+            let ep = (0xABCD_0000_u64 + probe) << 16 | 1;
+            let err = ledger
+                .check_and_reserve(ep, 5_000, 10, None)
+                .expect_err("over-budget probe must fail");
+            assert_eq!(err.error_code(), "SPEND_CAP_EXCEEDED");
+        }
+        assert!(ledger.all_snapshots().is_empty());
+
+        // Fill exact 65,536 distinct mandate roots -> all 65,536 succeed!
+        for i in 0..DEFAULT_MAX_TRACKED_LINEAGES {
+            let ep = ((i as u64) << 16) | 1;
+            let res = ledger
+                .check_and_reserve(ep, 10, 1, None)
+                .expect("within 65,536 tracked lineage cap");
+            let _ = ledger.reconcile(res, 10, 1);
+        }
+        assert_eq!(ledger.all_snapshots().len(), DEFAULT_MAX_TRACKED_LINEAGES);
+
+        // 65,537th distinct mandate root MUST fail closed!
+        let overflow_ep = ((DEFAULT_MAX_TRACKED_LINEAGES as u64) << 16) | 1;
+        let err = ledger
+            .check_and_reserve(overflow_ep, 10, 1, None)
+            .expect_err("65,537th lineage must fail closed");
+        assert_eq!(err.error_code(), "SPEND_CAP_EXCEEDED");
+    }
+
+    #[test]
+    fn spend_ledger_u64_max_overflow_fails_closed_and_pricing_uses_u128() {
+        let max_limit = SpendLimit {
+            max_spend_microusd: u64::MAX,
+            max_tokens: Some(u64::MAX),
+            max_requests: Some(u64::MAX),
+        };
+        let ledger = SpendLedger::new(max_limit);
+        let ep = 0x0194_0001_0001_0001_u64;
+
+        let r1 = ledger
+            .check_and_reserve(ep, u64::MAX - 5, 100, None)
+            .expect("reserve near u64::MAX");
+        let err = ledger
+            .check_and_reserve(ep, 10, 1, None)
+            .expect_err("u64::MAX spend addition overflow must fail closed");
+        assert_eq!(err.error_code(), "SPEND_CAP_EXCEEDED");
+
+        // Reconcile pushing past u64::MAX must saturate AND mark breached_limit = true!
+        let r2 = ledger
+            .check_and_reserve(ep, 5, u64::MAX - 105, None)
+            .expect("exact u64::MAX spend fits");
+        let tok_err = ledger
+            .check_and_reserve(ep, 0, 10, None)
+            .expect_err("u64::MAX token addition overflow must fail closed");
+        assert_eq!(tok_err.error_code(), "SPEND_CAP_EXCEEDED");
+
+        let rec = ledger.reconcile(r2, 100, 10);
+        assert_eq!(rec.cumulative_microusd, u64::MAX);
+        assert!(rec.breached_limit);
+        let _ = ledger.reconcile(r1, u64::MAX - 5, 100);
+
+        // ModelPricing::compute_microusd uses u128 so large token * rate does not truncate 1000x
+        let pricing = ModelPricing {
+            input_microusd_per_1k: 5_000,
+            output_microusd_per_1k: 15_000,
+        };
+        assert_eq!(pricing.compute_microusd(u64::MAX, 0), u64::MAX);
+        assert_eq!(
+            pricing.compute_microusd(1_000_000_000_000_000_000, 0),
+            5_000_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn spend_limit_zero_cap_and_from_usd_validation() {
+        let zero = SpendLimit::from_usd(0.0).expect("0.0 USD cap");
+        assert_eq!(zero.max_spend_microusd, 0);
+        let ledger = SpendLedger::new(zero);
+        let ep = 0x0194_0002_0001_0001_u64;
+        assert!(ledger.check_and_reserve(ep, 1, 1, None).is_err());
+        let ok = ledger
+            .check_and_reserve(ep, 0, 1, None)
+            .expect("zero cost allowed");
+        let _ = ledger.reconcile(ok, 0, 1);
+
+        assert!(SpendLimit::from_usd(-0.000_001).is_err());
+        assert!(SpendLimit::from_usd(f64::NAN).is_err());
+        assert!(SpendLimit::from_usd(f64::INFINITY).is_err());
+        assert!(SpendLimit::from_usd(f64::NEG_INFINITY).is_err());
+        // Exact 2^64 micro-USD boundary in f64 must be rejected rather than silently saturating
+        assert!(SpendLimit::from_usd(2.0_f64.powi(64) / 1_000_000.0).is_err());
+    }
+
+    #[test]
+    fn estimate_tokens_and_extract_usage_handle_malformed_inputs() {
+        let (in_tok, out_tok) = estimate_llm_tokens(&json!({ "max_tokens": 0 }), 12);
+        assert_eq!(in_tok, 3);
+        assert_eq!(out_tok, 256, "max_tokens=0 must not undercut estimate to 0");
+
+        let (_, out_neg) = estimate_llm_tokens(&json!({ "max_tokens": -100 }), 8);
+        assert_eq!(out_neg, 256);
+
+        let (_, out_str) = estimate_llm_tokens(&json!({ "max_completion_tokens": "999" }), 8);
+        assert_eq!(out_str, 256);
+
+        assert_eq!(
+            extract_llm_usage(
+                &json!({ "usage": { "prompt_tokens": -5, "completion_tokens": "bad" } })
+            ),
+            None
+        );
+        assert_eq!(
+            extract_llm_usage(&json!({ "usage": { "input_tokens": 10, "output_tokens": 20 } })),
+            Some((10, 20, None))
+        );
+        assert_eq!(
+            extract_llm_usage(&json!({ "usage": { "cost_microusd": 12345 } })),
+            Some((0, 0, Some(12345)))
+        );
+    }
 }
