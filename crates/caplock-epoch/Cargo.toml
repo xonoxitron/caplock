@@ -1,6 +1,6 @@
 [package]
 name = "caplock-epoch"
-description = "Sparse Epoch-Tree <50ms recursive revocation, 92-byte EpochRevocationFrame/v1 codec, Tiered CAP Lease, and KillSignal/v1."
+description = "Sparse Epoch-Tree <50ms recursive revocation, 92-byte EpochRevocationFrame/v1 codec, Tiered CAP Lease, KillSignal/v1, ContainmentTrigger/v1, and passive CHeaT canary tripwire."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,17 @@ repository.workspace = true
 
 [dependencies]
 intentseal-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+roaring.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

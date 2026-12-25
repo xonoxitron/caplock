@@ -1,0 +1,225 @@
+//! Unified error types and deterministic HTTP/machine error codes for `caplock-proxy`.
+
+use axum::http::StatusCode;
+use thiserror::Error;
+
+/// Unified error type returned across `caplock-proxy` L7 routes, UDS bridges, budget accounting,
+/// signed receipts, and MCP security auditing.
+#[derive(Debug, Error)]
+pub enum ProxyError {
+    /// Agent lineage `epoch_prefix` was revoked inside `EpochTree`.
+    #[error("revoked lineage epoch `{epoch_prefix}`: {reason}")]
+    RevokedEpoch {
+        /// 16-character lowercase hex `epoch_prefix`.
+        epoch_prefix: String,
+        /// Revocation reason description.
+        reason: String,
+    },
+
+    /// Tiered CAP Lease failed closed because Epoch-Tree heartbeat was missing or stale.
+    #[error("CAP lease fail-closed: {0}")]
+    LeaseExpired(String),
+
+    /// Required `CapToken` credential was missing from the request.
+    #[error("missing CapToken authorization credential")]
+    MissingCapToken,
+
+    /// `CapToken` cryptographic chain, caveat, or SPIFFE binding failed verification.
+    #[error("CapToken verification failed: {0}")]
+    InvalidCapToken(String),
+
+    /// Workload `agent_checksum` did not match the verified `BuildTrustBundle/v1` allowlist.
+    #[error("unpinned or mismatched agent_checksum `{observed}`")]
+    AgentChecksumMismatch {
+        /// Observed workload `agent_checksum`.
+        observed: String,
+    },
+
+    /// Live MCP `tools/list` BLAKE3 digest differed from the pinned `BuildTrustBundle/v1` manifest.
+    #[error("MCP manifest drift on `{server_uri}`: expected `{expected}`, observed `{observed}`")]
+    ManifestDrift {
+        /// MCP server URI.
+        server_uri: String,
+        /// Pinned BLAKE3 digest.
+        expected: String,
+        /// Observed live BLAKE3 digest.
+        observed: String,
+    },
+
+    /// Invoked MCP server was not present in the pinned `McpManifestPinRegistry`.
+    #[error("unpinned MCP server `{0}` denied (fail-closed)")]
+    UnpinnedMcpServer(String),
+
+    /// Single-use `EBDP/v1` execution-bound permit was required for this sink but omitted.
+    #[error("single-use EBDP/v1 permit required for tool `{0}`")]
+    EbdpRequired(String),
+
+    /// Single-use `EBDP/v1` permit ID or nonce was replayed.
+    #[error("EBDP/v1 single-use replay detected for permit `{permit_id}`")]
+    EbdpReplay {
+        /// Replayed permit identifier.
+        permit_id: String,
+    },
+
+    /// Single-use `EBDP/v1` canonical JCS call-hash did not match live call parameters.
+    #[error("EBDP/v1 parameter substitution detected (call_digest mismatch)")]
+    EbdpSubstitution,
+
+    /// `EBDP/v1` permit was expired, malformed, or failed Ed25519 `verify_strict`.
+    #[error("invalid EBDP/v1 permit: {0}")]
+    EbdpInvalid(String),
+
+    /// `FIDES` `(C,I)` taint lattice, Hard Context Split, or `Progent` PDP blocked the call.
+    #[error("taint policy violation: {0}")]
+    TaintViolation(String),
+
+    /// Passive `CHeaT` honeytoken canary was touched in headers, tool args, prompt, or response.
+    #[error("passive CHeaT canary `{canary_id}` tripped on surface `{surface}`")]
+    CheatCanaryHit {
+        /// Safe keyed BLAKE3 canary identifier (never raw secret).
+        canary_id: String,
+        /// Detection surface description.
+        surface: String,
+    },
+
+    /// Per-lineage USD, token, or request-loop spend circuit breaker tripped.
+    #[error(
+        "spend cap exceeded for lineage `{epoch_prefix}`: attempted {attempted_microusd} micro-USD > limit {limit_microusd} micro-USD"
+    )]
+    SpendCapExceeded {
+        /// 16-character lowercase hex `epoch_prefix`.
+        epoch_prefix: String,
+        /// Cumulative attempted spend in micro-USD.
+        attempted_microusd: u64,
+        /// Active hard ceiling in micro-USD.
+        limit_microusd: u64,
+    },
+
+    /// Caller leaked a static upstream LLM API key on the keyless inference route.
+    #[error("static upstream LLM API key rejected in Enforce mode ({header})")]
+    StaticKeyLeaked {
+        /// Header name containing the leaked static key.
+        header: String,
+    },
+
+    /// Required vaulted upstream provider credential was not configured in `KeylessVault`.
+    #[error("no vaulted upstream credential configured for provider `{0}`")]
+    MissingVaultCredential(String),
+
+    /// Incoming request payload, header, or URI was syntactically malformed.
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
+    /// Upstream target configuration was missing or disallowed.
+    #[error("upstream route misconfigured: {0}")]
+    UpstreamNotConfigured(String),
+
+    /// Upstream HTTP forwarding failed.
+    #[error("upstream request failed: {0}")]
+    UpstreamFailure(String),
+
+    /// RFC 8785 JCS canonicalization or JSON serialization error.
+    #[error("canonicalization error: {0}")]
+    Canonicalization(String),
+
+    /// Cryptographic signing, DSSE envelope, or receipt verification error.
+    #[error("cryptographic error: {0}")]
+    Crypto(String),
+
+    /// Unix Domain Socket bind, connect, framing, or acknowledgement error.
+    #[error("UDS control-plane error: {0}")]
+    Uds(String),
+
+    /// Local filesystem or network bind I/O error.
+    #[error("I/O error: {0}")]
+    Io(String),
+}
+
+impl ProxyError {
+    /// Returns the deterministic machine-readable error code emitted in HTTP JSON responses
+    /// and OCSF `ActionReceipt/v1` records.
+    #[must_use]
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::RevokedEpoch { .. } => "REVOKED_EPOCH",
+            Self::LeaseExpired(_) => "LEASE_EXPIRED",
+            Self::MissingCapToken => "MISSING_CAPTOKEN",
+            Self::InvalidCapToken(_) => "INVALID_CAPTOKEN",
+            Self::AgentChecksumMismatch { .. } => "AGENT_CHECKSUM_MISMATCH",
+            Self::ManifestDrift { .. } => "MANIFEST_DRIFT",
+            Self::UnpinnedMcpServer(_) => "UNPINNED_MCP_SERVER",
+            Self::EbdpRequired(_) => "EBDP_REQUIRED",
+            Self::EbdpReplay { .. } => "EBDP_REPLAY",
+            Self::EbdpSubstitution => "EBDP_SUBSTITUTION",
+            Self::EbdpInvalid(_) => "EBDP_INVALID",
+            Self::TaintViolation(_) => "TAINT_VIOLATION",
+            Self::CheatCanaryHit { .. } => "CHEAT_CANARY_HIT",
+            Self::SpendCapExceeded { .. } => "SPEND_CAP_EXCEEDED",
+            Self::StaticKeyLeaked { .. } => "STATIC_KEY_LEAKED",
+            Self::MissingVaultCredential(_) => "MISSING_VAULT_CREDENTIAL",
+            Self::BadRequest(_) => "BAD_REQUEST",
+            Self::UpstreamNotConfigured(_) => "UPSTREAM_NOT_CONFIGURED",
+            Self::UpstreamFailure(_) => "UPSTREAM_FAILURE",
+            Self::Canonicalization(_) => "CANONICALIZATION_ERROR",
+            Self::Crypto(_) => "CRYPTO_ERROR",
+            Self::Uds(_) => "UDS_ERROR",
+            Self::Io(_) => "IO_ERROR",
+        }
+    }
+
+    /// Returns the canonical HTTP status code for this proxy decision error.
+    #[must_use]
+    pub const fn http_status(&self) -> StatusCode {
+        match self {
+            Self::MissingCapToken | Self::InvalidCapToken(_) => StatusCode::UNAUTHORIZED,
+            Self::RevokedEpoch { .. }
+            | Self::AgentChecksumMismatch { .. }
+            | Self::ManifestDrift { .. }
+            | Self::UnpinnedMcpServer(_)
+            | Self::EbdpRequired(_)
+            | Self::EbdpReplay { .. }
+            | Self::EbdpSubstitution
+            | Self::EbdpInvalid(_)
+            | Self::TaintViolation(_)
+            | Self::CheatCanaryHit { .. }
+            | Self::StaticKeyLeaked { .. } => StatusCode::FORBIDDEN,
+            Self::SpendCapExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::LeaseExpired(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::BadRequest(_) | Self::Canonicalization(_) => StatusCode::BAD_REQUEST,
+            Self::UpstreamNotConfigured(_)
+            | Self::UpstreamFailure(_)
+            | Self::MissingVaultCredential(_) => StatusCode::BAD_GATEWAY,
+            Self::Crypto(_) | Self::Uds(_) | Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl From<intentseal_verify::JcsError> for ProxyError {
+    fn from(err: intentseal_verify::JcsError) -> Self {
+        Self::Canonicalization(err.to_string())
+    }
+}
+
+impl From<caplock_epoch::EpochError> for ProxyError {
+    fn from(err: caplock_epoch::EpochError) -> Self {
+        match err {
+            caplock_epoch::EpochError::LeaseExpired { .. }
+            | caplock_epoch::EpochError::NoHeartbeatReceived { .. } => {
+                Self::LeaseExpired(err.to_string())
+            }
+            other => Self::Uds(other.to_string()),
+        }
+    }
+}
+
+impl From<caplock_taint::TaintError> for ProxyError {
+    fn from(err: caplock_taint::TaintError) -> Self {
+        Self::TaintViolation(err.to_string())
+    }
+}
+
+impl From<caplock_taint::LineageError> for ProxyError {
+    fn from(err: caplock_taint::LineageError) -> Self {
+        Self::TaintViolation(format!("invalid X-Caplock-Lineage: {err}"))
+    }
+}

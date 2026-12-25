@@ -8,7 +8,7 @@ Every pull request MUST preserve CAPLOCK's four core Trusted Computing Base (TCB
 
 1. **Zero Runtime LLMs in the Enforcement Path:** No probabilistic model inference, prompt classifier, or neural judge may ever sit inside the authorization, revocation, taint, or proxy enforcement loop.
 2. **Zero Kernel Drivers / Pure Cross-OS User-Space Rust:** CAPLOCK must build and pass tests natively on Linux, macOS, and Windows without Ring-0 drivers or OS-specific kernel modules. (Linux eBPF enforcement is bridged out-of-process via the open 16-byte `X-Caplock-Lineage` and `KillSignal/v1` protocols.)
-3. **Memory Safety & Minimal TCB (`#![forbid(unsafe_code)]`):** `intentseal-verify`, `caplock-token`, `caplock-taint`, and `caplock-epoch` enforce `#![forbid(unsafe_code)]`. Any dependency introduced must pass `cargo deny check` and use pure-Rust cryptography (`rustls`, `ed25519-dalek`, `blake3`, `sha2`) with zero OpenSSL linking.
+3. **Memory Safety & Minimal TCB (`#![forbid(unsafe_code)]`):** All 6 workspace crates (`intentseal-verify`, `caplock-token`, `caplock-taint`, `caplock-epoch`, `caplock-proxy`, and `caplock-cli`) enforce `#![forbid(unsafe_code)]`. Any dependency introduced must pass `cargo deny check` and use pure-Rust cryptography (`rustls`, `ed25519-dalek`, `blake3`, `sha2`) with zero OpenSSL linking.
 4. **`#![no_std]` Compatibility for `intentseal-verify`:** Because `intentseal-verify` is shared across `CAPLOCK`, `IRONFORGE`, WASI sandboxes, and embedded verifiers, it must always compile cleanly with `--no-default-features` (`core` + `alloc` only).
 
 ## Development Workflow

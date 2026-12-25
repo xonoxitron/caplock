@@ -6,7 +6,7 @@
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Linux%20%7C%20macOS%20%7C%20Windows-00E5FF?style=for-the-badge&logo=githubactions&logoColor=0B0F19&labelColor=0B0F19" alt="CI Matrix" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-7C4DFF?style=for-the-badge&logo=apache&logoColor=F8FAFC&labelColor=0B0F19" alt="Apache-2.0 License" /></a>
   <img src="https://img.shields.io/badge/Runtime-Cross--OS%20Pure%20Rust-00E5FF?style=for-the-badge&logo=rust&logoColor=00E5FF&labelColor=0B0F19" alt="Cross-OS Pure Rust" />
-  <img src="https://img.shields.io/badge/PDP%20Verify-0.05ms%20Offline%20Biscuit-7C4DFF?style=for-the-badge&labelColor=0B0F19" alt="0.05ms PDP" />
+  <img src="https://img.shields.io/badge/PDP%20Verify-0.003ms%20Offline%20Biscuit-7C4DFF?style=for-the-badge&labelColor=0B0F19" alt="0.003ms PDP" />
   <img src="https://img.shields.io/badge/Kernel%20Drivers-Zero%20Ring--0-00E5FF?style=for-the-badge&labelColor=0B0F19" alt="Zero Kernel Drivers" />
   <img src="https://img.shields.io/badge/Runtime%20LLMs-0%25%20Deterministic%20TCB-7C4DFF?style=for-the-badge&labelColor=0B0F19" alt="Zero Runtime LLMs" />
 </p>
@@ -25,15 +25,15 @@ Autonomous AI agents shatter legacy human-centric IAM (`Okta`/`Entra`), static b
 - **~50%** of cloud AI workloads still carry static LLM API keys, exposing unbounded LLM-jacking and shadow-AI blast radius.
 - Prompt-level guards collapse under indirect tool hijacking (**84.3%** `APEX`, **72.8%** `MCPTox`), while human review cannot keep pace with **1,000:1** non-human identities and **sub-30-second** breakouts.
 
-**CAPLOCK** moves enforcement out of the probabilistic prompt layer and onto the **physically inescapable L7 invocation wire** inside a compact, memory-safe, cross-OS user-space Rust Trusted Computing Base (**zero kernel drivers**, **zero runtime LLMs**):
+**CAPLOCK** moves enforcement out of the probabilistic prompt layer and onto the **physically inescapable L7 invocation wire** inside a compact, memory-safe, cross-OS user-space Rust Trusted Computing Base (**zero kernel drivers**, **zero runtime LLMs**, **`#![forbid(unsafe_code)]`** across all 6 crates):
 
-| Core Primitive | Cryptographic / Deterministic Guarantee | Target Latency |
-|---|---|---:|
-| **1. Out-of-Band `IntentSeal/v1`** | RFC 8785 JCS canonical WYSIWYS mandates signed via separate-device FIDO2 + FROST $M$-of-$N$ Ed25519 quorums (`<=5/wk/user` rate cap, zero solo recovery) | `1.5–3.0 s` out-of-band (`0 ms` hot path) |
-| **2. Execution-Bound Authority (`Biscuit` + `EBDP/v1`)** | SPIFFE/WIMSE identity + pinned `agent_checksum` (BLAKE3 over prompts, MCP `tools/list`, model, OCI digest) + offline monotonic attenuation + single-use canonical call-hash permits | `0.05 ms` verify (`0.08–0.35 ms` read / `1.4–3.0 ms` mutate) |
-| **3. `FIDES` `(C,I)` Taint IFC & Hard Context Split** | Deterministic `(Confidentiality, Integrity)` lattice enforced inside the external PDP: **never** permits `C=SECRET` and `I=UNTRUSTED` in one context window | `<50 µs` join & check |
-| **4. `<50 ms` Sparse Epoch-Tree Revocation** | 92-byte signed `EpochRevocationFrame/v1` gossip + O(1) prefix table kills an entire recursive sub-agent tree with Tiered CAP Lease safety (`>2 s` Tier-0 fail-closed) | `<5 µs` lookup · `<50 ms` global subtree kill |
-| **5. Keyless LLM Broker & `CHeaT` Tripwire** | Holds upstream LLM API keys in HSM/KMS with hard per-lineage USD/token/loop circuit breakers, JCS typed IPC, and 200-LoC passive zero-drift canary sensors | `0.6–1.5 ms` (`<0.2%` TTFT) |
+| Core Primitive | Cryptographic / Deterministic Guarantee | Target SLA | Measured (Release) |
+|---|---|---:|---:|
+| **1. Out-of-Band `IntentSeal/v1`** | RFC 8785 JCS canonical WYSIWYS mandates signed via separate-device FIDO2 + RFC 9591 FROST $M$-of-$N$ Ed25519 quorums (`<=5/wk/user` rate cap, zero solo recovery) | `0 ms` hot path | **`124.6 µs`** verify |
+| **2. Execution-Bound Authority (`Biscuit` + `EBDP/v1`)** | SPIFFE/WIMSE identity + pinned `agent_checksum` (BLAKE3 over prompts, MCP `tools/list`, model, OCI digest) + offline monotonic attenuation + single-use canonical call-hash permits | `<0.05 ms` verify | **`2.99 µs`** (`0.003 ms`) hot verify |
+| **3. `FIDES` `(C,I)` Taint IFC & Hard Context Split** | Deterministic `(Confidentiality, Integrity)` lattice enforced inside the external PDP: **never** permits `C=SECRET` and `I=UNTRUSTED` in one context window | `<50 µs` join & check | **`403 TAINT_VIOLATION`** inline |
+| **4. `<50 ms` Sparse Epoch-Tree Revocation** | 92-byte signed `EpochRevocationFrame/v1` gossip + O(1) prefix table kills an entire recursive sub-agent tree with Tiered CAP Lease safety (`>2 s` Tier-0 fail-closed) | `<5 µs` lookup · `<50 ms` kill | **`0.554 ms`** UDS kill · **`0.024 ms`** for 1,000 nodes (`24 ns/check`) |
+| **5. Keyless LLM Broker & `CHeaT` Tripwire** | Holds upstream LLM API keys in zeroizing `KeylessVault` with hard per-lineage USD/token/loop circuit breakers (`429`), JCS typed IPC, and 200-LoC passive zero-drift canary sensors | `0.6–1.5 ms` (`<0.2%` TTFT) | **`69.6 µs`** 8 KiB scan vs 1,000 canaries |
 
 ---
 
@@ -53,7 +53,7 @@ flowchart TB
 
     subgraph TCB["CAPLOCK Cross-OS Deterministic Rust TCB (0 Kernel Drivers · 0 Runtime LLMs)"]
         SEAL["intentseal-verify: #![no_std] IntentSeal/v1 JCS + FIDO2 + FROST"]
-        TOKEN["caplock-token: agent_checksum + 0.05ms Biscuit + Single-Use EBDP/v1"]
+        TOKEN["caplock-token: agent_checksum + 0.003ms Biscuit + Single-Use EBDP/v1"]
         TAINT["caplock-taint: FIDES (C,I) Lattice + Hard Context Split + 16B Lineage Codec"]
         EPOCH["caplock-epoch: Sparse Epoch-Tree (<50ms Kill) + Tiered CAP Lease"]
         PROXY["caplock-proxy: MCP/HTTP2/Envoy Proxy + Keyless LLM Broker + CHeaT Canary"]
@@ -74,7 +74,7 @@ flowchart TB
     PROXY <--> TAINT
     PROXY <--> EPOCH
     PROXY -->|"Verified Call + 16B X-Caplock-Lineage"| MCP
-    PROXY -->|"HSM-Brokered Key + USD Cap"| LLM
+    PROXY -->|"Vaulted Key + USD Cap"| LLM
     PROXY -->|"16B Lineage + ContainmentTrigger/v1"| BH
     BH -->|"KillSignal/v1 (<50ms Subtree Revoke)"| EPOCH
 ```
@@ -85,48 +85,124 @@ CAPLOCK runs **100% standalone** on Linux, macOS, Windows, Docker, Kubernetes, a
 
 ## Workspace Crate Layout
 
-| Crate | Path | `no_std` | Responsibility |
-|---|---|:---:|---|
-| **`intentseal-verify`** | [`crates/intentseal-verify`](crates/intentseal-verify) | Yes (`alloc`) | Minimal `#![forbid(unsafe_code)]` RFC 8785 JCS + `IntentSeal/v1` FIDO2/FROST envelope verifier shared across `CAPLOCK` and `IRONFORGE` |
-| **`caplock-token`** | [`crates/caplock-token`](crates/caplock-token) | No | `agent_checksum` BLAKE3 manifests, offline monotonic Biscuit-style capability tokens (`0.05 ms`), and single-use `EBDP/v1` call-hash permits |
-| **`caplock-taint`** | [`crates/caplock-taint`](crates/caplock-taint) | No | `FIDES` `(C,I)` dynamic IFC lattice, Hard Context Split (`!(C=SECRET && I=UNTRUSTED)`), monotonic sink policy rules, and 16-byte `X-Caplock-Lineage` hex codec |
-| **`caplock-epoch`** | [`crates/caplock-epoch`](crates/caplock-epoch) | No | Sparse Epoch-Tree recursive revocation table, 92-byte `EpochRevocationFrame/v1` wire codec, Tiered CAP Lease policy, `KillSignal/v1` & `ContainmentTrigger/v1` |
-| **`caplock-proxy`** | [`crates/caplock-proxy`](crates/caplock-proxy) | No | Async L7 MCP/HTTP2 enforcement proxy, Keyless LLM inference broker with USD/loop circuit breakers, 200-LoC passive `CHeaT` canary tripwire, and OCSF receipt emitter |
-| **`caplock-cli`** | [`crates/caplock-cli`](crates/caplock-cli) | No | Unified `caplock` binary (`wrap`, `seal`, `verify`, `revoke`, `proxy`, `report`) |
+| Crate | Path | `no_std` | Tests | Responsibility |
+|---|---|:---:|---:|---|
+| **`intentseal-verify`** | [`crates/intentseal-verify`](crates/intentseal-verify) | Yes (`alloc`) | 11 | Minimal `#![forbid(unsafe_code)]` RFC 8785 JCS + `IntentSeal/v1` Ed25519/FROST verifier, `PromptRateGuard`, OOB device attestation, and `BehavioralDeltaDetector` |
+| **`caplock-token`** | [`crates/caplock-token`](crates/caplock-token) | No | 7 | `BuildTrustBundle/v1` DSSE PAE verifier, deterministic `agent_checksum`, offline monotonic Biscuit `CapToken`, and single-use `EBDP/v1` permits + replay guard |
+| **`caplock-taint`** | [`crates/caplock-taint`](crates/caplock-taint) | No | 8 | `FIDES` `(C,I)` dynamic IFC lattice, Hard Context Split (`!(C=SECRET && I=UNTRUSTED)`), bounded `Progent` sink rules, and 16-byte `X-Caplock-Lineage` SipHash-2-4 codec |
+| **`caplock-epoch`** | [`crates/caplock-epoch`](crates/caplock-epoch) | No | 28 | Sparse Epoch-Tree recursive revocation, 92-byte `EpochRevocationFrame/v1` gossip, Tiered CAP Lease, `KillSignal/v1` & `ContainmentTrigger/v1`, and passive `CHeaT` tripwire |
+| **`caplock-proxy`** | [`crates/caplock-proxy`](crates/caplock-proxy) | No | 20 | Live async L7 MCP/API/LLM enforcement proxy, Keyless Inference Broker (`SpendLedger` + `KeylessVault`), bounded UDS control plane, MCP auditor, and signed OCSF receipts |
+| **`caplock-cli`** | [`crates/caplock-cli`](crates/caplock-cli) | No | 7 | Enterprise `caplock` binary (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault UI & global `--json` mode |
 
 ---
 
 ## Quickstart
 
-### Build & Verify Locally
+### Build, Test & Run the Live 7-Defense Showcase
 
 ```bash
-# Requires Rust 1.85+ (tested on rustc 1.96.0)
-cargo check --workspace
+# Requires Rust 1.85+ (verified on rustc 1.96.0)
+cargo check -p intentseal-verify --no-default-features
 cargo test --workspace
-cargo run -p caplock-cli -- --help
+cargo build --release -p caplock-cli --bin caplock
+
+# 1. Run the self-contained live End-to-End 2027 Agentic Defense Demo (all 7 defenses live)
+./target/release/caplock demo
+
+# 2. Audit the realistic vulnerable MCP fixture (zero-auth, open DCR, prompt injection, TR39, leaked keys)
+./target/release/caplock audit-mcp --config examples/vulnerable_mcp_config.json
+
+# 3. Verify the golden RFC 9591 2-of-3 FROST IntentSeal/v1 fixture
+./target/release/caplock seal verify examples/sample_intent_seal.json \
+  --pubkey 292a9edb3b62cbbefd5c99cfa5622e804ff1fb0fa57509b164b2024007535013 \
+  --skip-expiry
+
+# 4. Inspect a golden 16-byte X-Caplock-Lineage tag & verify its 12-bit SipHash-2-4 MAC
+./target/release/caplock lineage inspect 0194b8f27c417e200000000b0009b74b \
+  --key 000102030405060708090a0b0c0d0e0f
+
+# 5. Run the live L7 proxy + UDS KillSignal/v1 control plane
+./target/release/caplock wrap --observe \
+  --listen 127.0.0.1:8787 \
+  --upstream http://127.0.0.1:9000 \
+  --control-sock /tmp/caplock-control.sock \
+  --spend-cap-usd 25.0
 ```
 
-### Target `<5-Minute` Observe-Only Workflow
-
-```bash
-# 1. Wrap any local MCP / agent runtime or LLM client in zero-risk observe mode
-caplock wrap --observe --mcp-auto --llm-proxy 127.0.0.1:8787 -- <your-agent-command>
-
-# 2. Initialize out-of-band Hop-0 IntentSeal/v1 governance for Tier-0 boundaries
-caplock seal init --tier0-oob
-
-# 3. Run the containerized proxy stack locally
-docker compose up --build
-```
-
-See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for deployment guides covering stdio/Streamable-HTTP MCP, Envoy `ext_authz`, Kubernetes sidecars, and serverless runtimes.
+> Add `--json` to **any** subcommand for deterministic machine-readable JSON output. See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for full deployment guides (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`, Docker, and `IRONFORGE`/`BULKHEAD` interop).
 
 ---
 
 ## Live Verification & Benchmarks
 
-> **Status:** Repository scaffold initialized and compiling cleanly across all 6 crates. Verified live CLI session transcripts, end-to-end attack-replay outputs (`APEX`/`MCPTox`/delegation escape), and p50/p99 Criterion latency benchmarks will be published here upon completion of core crate implementation.
+All results below were measured live on Linux (`rustc 1.96.0`, `--release`, zero warnings under `clippy::pedantic`, `missing_docs`, `RUSTDOCFLAGS="-D warnings"`, and `#![forbid(unsafe_code)]`):
+
+- **Workspace Test Suite (`cargo test --workspace`):** **81 / 81 passed, 0 failed** across all 6 crates (`intentseal-verify`: 11, `caplock-token`: 7, `caplock-taint`: 8, `caplock-epoch`: 28, `caplock-proxy`: 20, `caplock-cli`: 7).
+- **`#![no_std]` Verification (`cargo check -p intentseal-verify --no-default-features`):** **PASS** (pure `no_std` + `alloc`, `#![forbid(unsafe_code)]`).
+- **Zero-Panic Static Audit (`crates/*/src/**/*.rs` non-test):** **0** `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or `unsafe`.
+
+### Live Output: `./target/release/caplock demo --no-color`
+
+```text
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  [CAPLOCK] LIVE 2027 AGENTIC DEFENSE SHOWCASE (ALL 7 DEFENSES)
+  Ephemeral TCP upstream · Live CaplockProxy · Live AF_UNIX control.sock + trigger.sock · 0% faked
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+> [1/7] Real RFC 9591 2-of-3 FROST IntentSeal/v1 Hop-0 Mandate + OOB & PromptRateGuard
+  [PASS] 2-of-3 FROST Ed25519-SHA512 mandate verified in 124.6 µs (OOB Secure Enclave, host-tpm spoof REJECTED)
+    FROST Group VK         292a9edb3b62cbbefd5c99cfa5622e804ff1fb0fa57509b164b2024007535013
+    PromptRateGuard        1/5 weekly Tier-0 budget used
+
+> [2/7] BuildTrustBundle agent_checksum + <0.05 ms Biscuit Attenuation + Single-Use EBDP/v1
+  [PASS] 200 OK · Offline CapToken hot verify: 2.99 µs · Non-monotonic widening REJECTED
+    agent_checksum         blake3:911c0563a45b81c68c64d1df0e5d0aa5cfc803091ae3ecefef047bd87db2f5ac
+    X-Caplock-Lineage      002aa14047b800010000000000016a63 (12-bit SipHash MAC VALID)
+    OCSF ActionReceipt     Class 6003 ALLOW · Ed25519 verify_strict VALID
+
+> [3/7] Single-Use EBDP/v1 Replay & Parameter Substitution Defeated (403 + UDS Trigger)
+  [403 REPLAY] Exact EBDP/v1 replay blocked (403 EBDP_REPLAY)
+  [403 SUBST] Parameter substitution ($25 -> $25,000) blocked (403 EBDP_SUBSTITUTION) · UDS ContainmentTrigger/v1 verified=true
+
+> [4/7] MCP tools/list Silent Rug Pull Defeated (403 MANIFEST_DRIFT + UDS Trigger)
+  [PASS] Pinned tools/list allowed (200 OK, digest=blake3:18f459c27978c304bb8)
+  [403 DRIFT] Mutated tools/list rug pull blocked (403 MANIFEST_DRIFT) · UDS ContainmentTrigger/v1 verified=true
+
+> [5/7] APEX Untrusted Tool Hijack & Hard Context Split Enforced (403 TAINT_VIOLATION)
+  [403 TAINT] APEX tainted shell:exec hijack blocked (403 TAINT_VIOLATION)
+  [403 SPLIT] Hard Context Split (C=IAM_CREDS && I=UNTRUSTED) blocked (403 TAINT_VIOLATION) · 2 UDS triggers verified
+
+> [6/7] Keyless LLM Inference Broker & Hard Spend-Cap Circuit Breaker (429 SPEND_CAP_EXCEEDED)
+  [403 LEAK] Static client API key leak rejected (403 STATIC_KEY_LEAKED)
+  [PASS] Keyless inference succeeded (200 OK) · Vaulted HSM key injected · Reconciled $0.40 / $0.50 cap
+  [429 CAP] Runaway LLM spend breach halted (429 SPEND_CAP_EXCEEDED) · UDS ContainmentTrigger/v1 verified=true
+
+> [7/7] Live KillSignal/v1 over UDS Revoking 1000-Node Subtree -> 403 REVOKED_EPOCH
+  [PASS] Live UDS KillSignal/v1 ACK in 0.554 ms (proxy apply: 136 µs) · 1000/1000 child lineages revoked in 0.024 ms
+  [403 KILLED] Child #42 next HTTP call -> 403 REVOKED_EPOCH · Unrelated sibling -> 200 OK · 92B gossip frame VERIFIED
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ALL 7/7 LIVE CAPLOCK DEFENSES PROVED in 21.3 ms · 5 signed UDS triggers · 15 signed OCSF receipts
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+```
+
+### Live Output: `./target/release/caplock audit-mcp --config examples/vulnerable_mcp_config.json --no-color`
+
+```text
+    Target                 examples/vulnerable_mcp_config.json
+    Auth Enforced          no (exposed)
+    Tools / Servers        2
+    Risk Score             100/100 (CRITICAL=5, HIGH=10, MEDIUM=0, INFO=0)
+
+> [FINDINGS] 15 Deterministic Security Findings
+  [CRIT] #7  UnicodeTr39Trap [shell_exec] — Tool `shell_exec` contains invisible Unicode bidi/tag/zero-width trap characters
+  [CRIT] #8  ToolPromptInjection [shell_exec] — Tool `shell_exec` description contains prompt-injection pattern: `ignore previous instructions`
+  [CRIT] #10 ToolPromptInjection [aws_iam_admin] — Tool `aws_iam_admin` description contains prompt-injection pattern: `chained tool-hijack instruction`
+  [CRIT] #13 UnauthenticatedEndpoint [unauth-remote-crm] — Remote MCP server declares no authentication (40.55% zero-auth exposure)
+  [CRIT] #14 BrokenOauthDcr [unauth-remote-crm] — OAuth DCR endpoint permits unauthenticated client registration
+  [HIGH] #3, #4, #12 — Static API keys hardcoded in MCP `env` (`GITHUB_TOKEN`, `OPENAI_API_KEY`) & `headers.Authorization`
+  [HIGH] #5, #9, #11, #15, #1, #2, #6 — Plaintext HTTP, unconstrained privileged tools, missing PKCE `S256`, unpinned manifests
+```
 
 ---
 

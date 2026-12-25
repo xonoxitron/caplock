@@ -4,7 +4,7 @@
 
 **CAPLOCK** is the deterministic L7 authority, out-of-band human intent, dynamic information-flow control (IFC), and keyless inference wire mesh for autonomous AI agent fleets. Its architecture follows four strict laws:
 
-1. **Compact, Memory-Safe Deterministic TCB (~20.5K LoC Rust):** Assume every LLM, prompt context, external document, and untrusted agent worker is 100% adversarial. All security decisions execute inside audited pure Rust (`#![forbid(unsafe_code)]` across core verification, token, taint, and epoch crates).
+1. **Compact, Memory-Safe Deterministic TCB (~20.5K LoC Rust):** Assume every LLM, prompt context, external document, and untrusted agent worker is 100% adversarial. All security decisions execute inside audited pure Rust (`#![forbid(unsafe_code)]` enforced across all 6 workspace crates).
 2. **Zero Runtime LLMs in Any Blocking Path:** No probabilistic judge or prompt classifier sits inline. Authorization, taint joins, and revocation execute in **0.05 ms – 3.0 ms** with **0%** runtime inference tax.
 3. **Zero Kernel Drivers (Cross-OS User-Space Portability):** Runs identically on Linux, macOS, Windows, Docker, Kubernetes, AWS Lambda/Fargate, and SaaS boundaries without Ring-0 kernel modules or kernel-version matrices.
 4. **Open Wire Interoperability:** Runs 100% standalone on Day 1 while interoperating natively with build-plane verification (`IRONFORGE`) and Linux host/kernel containment (`BULKHEAD`) via four Apache-2.0 wire contracts.
@@ -39,8 +39,8 @@ flowchart TB
 | **`caplock-token`** | `agent_checksum` BLAKE3 binding (`tr39_prompt_digest`, pinned MCP `tools/list` Merkle root, model digest, container/binary digest), offline monotonic Biscuit-style Datalog attenuation (`0.049 ms`), SPIFFE/WIMSE PoP validation, and single-use `EBDP/v1` canonical call-hash permits with replay ring. | `#![forbid(unsafe_code)]` |
 | **`caplock-taint`** | `FIDES` `(C,I)` lattice (`taint_C` 32-bit confidentiality bitmask, `taint_I` 16-bit integrity tier), Hard Context Split invariant (`!(C=SECRET && I=UNTRUSTED)`), `Progent`-style monotonic sink rules & session entropy caps, and 16-byte `X-Caplock-Lineage` hex codec with 12-bit SipHash-2-4 MAC. | `#![forbid(unsafe_code)]` |
 | **`caplock-epoch`** | Sparse Epoch Merkle Tree & O(1) prefix revocation lookup (`<5 µs`), 92-byte signed `EpochRevocationFrame/v1` wire codec (`<50 ms` fleet fan-out), Tiered CAP Lease state machine (`>2.0 s` Tier-0 fail-closed, Tier-1 graceful Biscuit TTL fallback), and `KillSignal/v1` + `ContainmentTrigger/v1` envelopes. | `#![forbid(unsafe_code)]` |
-| **`caplock-proxy`** | Async HTTP/2, Streamable-HTTP & stdio MCP proxy, Envoy `ext_authz` adapter, Keyless LLM Inference Broker (HSM/KMS key injection + atomic per-lineage USD/token/loop circuit breakers + strict JCS typed IPC), passive 200-LoC `CHeaT` dormant-parameter/honeytoken tripwire, and signed OCSF `ActionReceipt/v1` emission. | `#![deny(unsafe_code)]` |
-| **`caplock-cli`** | Single static `caplock` binary (`wrap`, `seal`, `verify`, `revoke`, `proxy`, `report`) providing the `<5-minute` zero-config `--observe` onboarding wedge and administrative tooling. | `#![forbid(unsafe_code)]` |
+| **`caplock-proxy`** | Async HTTP/2, Streamable-HTTP & stdio MCP proxy, Envoy `ext_authz` adapter, Keyless LLM Inference Broker (HSM/KMS key injection + atomic per-lineage USD/token/loop circuit breakers + strict JCS typed IPC), passive 200-LoC `CHeaT` dormant-parameter/honeytoken tripwire, and signed OCSF `ActionReceipt/v1` emission. | `#![forbid(unsafe_code)]` |
+| **`caplock-cli`** | Single static `caplock` binary (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault output and `--json` mode on every subcommand. | `#![forbid(unsafe_code)]` |
 
 ---
 
@@ -64,8 +64,9 @@ Every intercepted MCP tool invocation, API call, or LLM egress request passes th
 
 Naive fail-open revocation invites 27-second lateral breakouts; naive global fail-closed revocation turns a control-plane blip into a self-inflicted DoS. CAPLOCK resolves CAP tension via tiered leases:
 
-- **Tier-0 Mutating / Destructive / Egress Operations** (`aws:iam:*`, Helpdesk MFA reset, KMS/Backup ops, payment/release sinks): **Fail-Closed** if the local proxy's signed regional Epoch Lease heartbeat is stale by **`> 2.0 s`**.
-- **Tier-1 Read-Only Operations** (read-only MCP queries, code search, status lookups): **Graceful Degradation** bounded strictly by short offline Biscuit TTLs (5–15 minutes), preventing control-plane jitter from causing fleet outages.
+- **Tier-0 Mutating / Destructive / Egress Operations** (`aws:iam:*`, Helpdesk MFA reset, KMS/Backup ops, payment/release sinks): **Fail-Closed** if the local proxy's signed regional Epoch Lease heartbeat is stale by **`> 2.0 s`** (`TIER0_MAX_LEASE_STALE_MS = 2_000`).
+- **Tier-1 Standard Authenticated Operations** (standard API mutations, Keyless LLM inference routes): **Fail-Closed** if the signed heartbeat is stale by **`> 10.0 s`** (`TIER1_MAX_LEASE_STALE_MS = 10_000`).
+- **Tier-2 Read-Only Operations** (`GET` lookups, read-only status/code queries): **Graceful Degradation** up to **`60.0 s`** (`TIER2_MAX_LEASE_STALE_MS = 60_000`) bounded strictly by offline Biscuit TTLs, preventing control-plane jitter from causing fleet outages.
 
 ---
 

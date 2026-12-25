@@ -1,0 +1,54 @@
+{
+  "schema": "intentseal/v1",
+  "seal_id": "0194b8f2-7c41-7e20-9a11-4d3e8f2a901b",
+  "action_tier": "TIER_0_QUORUM",
+  "action_type": "IRONFORGE_BOUNDARY_WAIVER",
+  "requester": {
+    "sub": "did:caplock:acme:eng-alice",
+    "device_attestation": "oob-ios-secure-enclave:9f3a88c1e0b24d77"
+  },
+  "target": {
+    "relying_party_origin": "https://caplock-pdp.acme.internal",
+    "resource_uri": "spiffe://acme.prod/ns/ci-agents/sa/pr-reviewer",
+    "repo_uri": "git+https://github.com/acme/payments-api",
+    "base_anchor_sha": "7c11e9a40f82b31d55e0123456789abcdef01234",
+    "target_commit_sha": "a94f82c1e099ab1234567890fedcba9876543210",
+    "build_trust_bundle_digest": "blake3:8d41c9e0b1a20000000000000000000000000000000000000000000000000001",
+    "constraint_digest": "blake3:952a1369979f1561185ec4bc0ebc8e98a0f1735b34f646231b169405154de685"
+  },
+  "constraints": {
+    "delta_summary_wysiwys": "NEW TIER0_IAM edge /v2/refund -> arn:aws:iam::123456789012:role/LedgerWrite",
+    "allowed_tools": [
+      "github:pull_request:comment",
+      "mcp://code-search/query"
+    ],
+    "forbidden_sinks": [
+      "github:release:publish",
+      "aws:iam:*",
+      "shell:exec"
+    ],
+    "max_delegation_depth": 3,
+    "max_spend_usd": 25.0,
+    "max_external_calls": 150,
+    "ttl_sec": 3600
+  },
+  "behavioral_deltas": [
+    "NEW_AGENT_CHECKSUM_FIRST_SEEN",
+    "SPEND_CAP_2.5X_TEAM_MEDIAN"
+  ],
+  "quorum": {
+    "scheme": "FROST_ED25519_SHA512",
+    "threshold_m": 2,
+    "participants_n": 3,
+    "signers": [
+      "did:caplock:acme:eng-alice",
+      "did:caplock:acme:sec-bob"
+    ],
+    "oob_verified": true
+  },
+  "nonce": "base64url:paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU",
+  "iat": 1798234800,
+  "exp": 1798234860,
+  "sig": "frost-ed25519:base64url:ZMOx1vUdlHnP0ERnPxMF7v6fgl0LNMqHhxTc_pPMjr81iBuAGmtIY0krErlgfJCt-XUUF2pwm0x_HBRuA08KDQ",
+  "rekor_log_index": 491827341
+}

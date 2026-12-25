@@ -1,52 +1,48 @@
-//! Unified cross-OS CLI entrypoint (`caplock`) for the CAPLOCK L7 authority & IFC mesh.
-//!
-//! Provides local `<5-minute` observe-only wrapping, out-of-band `IntentSeal/v1` initialization,
-//! offline capability/permit verification, `<50 ms` subtree revocation, and proxy execution.
+//! Unified cross-OS enterprise CLI binary (`caplock`) for the CAPLOCK cryptographic agentic
+//! authority, FIDES `(C,I)` taint IFC, `<50 ms` epoch revocation, and keyless LLM broker mesh.
 
 #![forbid(unsafe_code)]
 
-use std::env;
+mod cli;
+mod commands;
+mod crypto;
+mod theme;
+
 use std::process::ExitCode;
 
-fn print_usage() {
-    let summary = caplock_proxy::protocol_summary();
-    println!(
-        "caplock {} — Cryptographic Agentic Authority & IFC Mesh\n\
-         Zero kernel drivers · Zero runtime LLMs · Cross-OS pure Rust\n\n\
-         Wire Contracts:\n  \
-           IntentSeal : {}\n  \
-           EBDP       : {}\n  \
-           Lineage    : {} ({} bytes / {} hex chars)\n  \
-           Revocation : {} bytes/frame (Tier-0 lease <= {} ms)\n  \
-           Proxy Bind : {} (control: {})\n\n\
-         Usage:\n  \
-           caplock [--help | --version]",
-        env!("CARGO_PKG_VERSION"),
-        summary.intent_seal_schema,
-        summary.ebdp_schema,
-        summary.lineage_header,
-        caplock_taint::LINEAGE_BYTE_LEN,
-        caplock_taint::LINEAGE_HEX_LEN,
-        summary.revocation_frame_bytes,
-        caplock_epoch::TIER0_MAX_LEASE_STALE_MS,
-        caplock_proxy::DEFAULT_PROXY_ADDR,
-        caplock_proxy::DEFAULT_CONTROL_ADDR,
-    );
-}
+use clap::Parser as _;
+use cli::{Cli, Command};
+use serde_json::json;
+use theme::Theme;
 
-fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("--version" | "-V") => {
-            println!("caplock {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
-        Some("--help" | "-h") | None => {
-            print_usage();
-            ExitCode::SUCCESS
-        }
-        Some(other) => {
-            eprintln!("error: unknown argument `{other}` (try `caplock --help`)");
+#[tokio::main]
+async fn main() -> ExitCode {
+    let parsed = Cli::parse();
+    let theme = Theme::new(parsed.json, parsed.no_color);
+
+    let result = match parsed.command {
+        Command::Wrap(args) => commands::wrap::run(args, theme).await,
+        Command::Seal { action } => commands::seal::run(action, theme),
+        Command::Token { action } => commands::token::run(action, theme),
+        Command::Ebdp { action } => commands::ebdp::run(action, theme),
+        Command::Lineage { action } => commands::lineage::run(action, theme),
+        Command::Revoke(args) => commands::revoke::run(args, theme).await,
+        Command::AuditMcp(args) => commands::audit_mcp::run(args, theme).await,
+        Command::Demo(args) => commands::demo::run(args, theme).await,
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if theme.json {
+                let err_json = json!({
+                    "ok": false,
+                    "error": format!("{err:#}")
+                });
+                println!("{err_json}");
+            } else {
+                theme.block("ERROR", &format!("{err:#}"));
+            }
             ExitCode::FAILURE
         }
     }

@@ -37,14 +37,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Verify #![forbid(unsafe_code)] across core TCB crates
+      - name: Verify #![forbid(unsafe_code)] across all 6 workspace crates
         run: |
-          for crate in intentseal-verify caplock-token caplock-taint caplock-epoch; do
+          for crate in intentseal-verify caplock-token caplock-taint caplock-epoch caplock-proxy; do
             grep -q '#!\[forbid(unsafe_code)\]' "crates/${crate}/src/lib.rs" || {
               echo "ERROR: crates/${crate}/src/lib.rs is missing #![forbid(unsafe_code)]"
               exit 1
             }
           done
+          grep -q '#!\[forbid(unsafe_code)\]' crates/caplock-cli/src/main.rs || {
+            echo "ERROR: crates/caplock-cli/src/main.rs is missing #![forbid(unsafe_code)]"
+            exit 1
+          }
       - name: Verify intentseal-verify #![no_std]
         run: |
           grep -q '#!\[no_std\]' crates/intentseal-verify/src/lib.rs

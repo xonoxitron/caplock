@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     image: caplock-proxy:local
     container_name: caplock-proxy
+    command: ["wrap", "--observe"]
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -12,13 +13,12 @@ services:
       - ALL
     environment:
       RUST_LOG: info,caplock=debug
-      CAPLOCK_MODE: observe
+      CAPLOCK_MODE: ${CAPLOCK_MODE:-observe}
       CAPLOCK_PROXY_ADDR: 0.0.0.0:8787
-      CAPLOCK_CONTROL_ADDR: 0.0.0.0:9091
+      CAPLOCK_UPSTREAM: ${CAPLOCK_UPSTREAM:-http://host.docker.internal:9000}
       CAPLOCK_CONTROL_SOCK: /run/caplock/control.sock
     ports:
       - "8787:8787"
-      - "9091:9091"
     volumes:
       - caplock_run:/run/caplock
     tmpfs:

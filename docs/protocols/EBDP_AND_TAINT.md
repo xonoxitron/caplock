@@ -104,7 +104,7 @@ All Tier-2/3 mutating, secret-touching, or external-egress tool invocations requ
   "tool_manifest_hash": "blake3:91d4f2...5c81",
   "taint_state": {
     "confidentiality_mask": "0x00000000",
-    "integrity_level": "I_CLEAN_VERIFIED",
+    "integrity_level": "I_ROOT",
     "context_segregation_verified": true,
     "declassifier_id": null
   },
@@ -203,7 +203,7 @@ Byte Offset:  8       9      10      11      12      13      14      15
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- **Prefix Semantics:** `PrefixBitLen` (`0..=64`) specifies how many leading bits of `epoch_prefix` are revoked. Revoking a parent branch prefix atomically revokes **all descendant sub-agents** in O(1) time without enumerating child tokens.
+- **Prefix Semantics:** `PrefixBitLen` (`1..=64`) specifies how many leading bits of `epoch_prefix` are revoked. Revoking a parent branch prefix atomically revokes **all descendant sub-agents** in O(1) time without enumerating child tokens.
 
 ### 6.2 `KillSignal/v1` (`BULKHEAD` → `CAPLOCK`, `/run/caplock/control.sock`)
 
@@ -214,7 +214,7 @@ Byte Offset:  8       9      10      11      12      13      14      15
   "epoch_prefix": "0194b8f27c417e20",
   "spiffe_id": "spiffe://acme.prod/ns/agents/sa/issue-triage",
   "causal_cut_id": "0194b8f9-22a1-7c00-9102-8b3d1e4a5c6d",
-  "trigger_reason": "AIRLOCK_MINCUT | JIT_LLM_EXEC | CHEAT_CANARY | ACTPLANE_TAINT_EXFIL",
+  "trigger_reason": "AIRLOCK_MINCUT | JIT_LLM_EXEC | CHEAT_CANARY | ACTPLANE_TAINT_EXFIL | BACKPRESSURE_FLOOD",
   "ocsf_sha256": "sha256:7f91e2...",
   "timestamp_ms": 1798234810412,
   "sig": "ed25519:base64url:..."
@@ -230,7 +230,7 @@ Byte Offset:  8       9      10      11      12      13      14      15
   "epoch_prefix": "0194b8f27c417e20",
   "spiffe_id": "spiffe://acme.prod/ns/agents/sa/issue-triage",
   "pid_or_sock_cookie": 482910442,
-  "trigger_reason": "CHEAT_CANARY_HIT | EBDP_SUBSTITUTION | MANIFEST_DRIFT | TAINT_VIOLATION",
+  "trigger_reason": "CHEAT_CANARY_HIT | EBDP_SUBSTITUTION | MANIFEST_DRIFT | TAINT_VIOLATION | SPEND_CAP_BREACH",
   "ocsf_sha256": "sha256:9b12c4...",
   "timestamp_ms": 1798234810105,
   "sig": "ed25519:base64url:..."

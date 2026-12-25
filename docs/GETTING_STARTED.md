@@ -12,54 +12,75 @@
 
 ---
 
-## 2. Build From Source
+## 2. Build & Run the Live Showcase
 
 ```bash
 git clone https://github.com/caplock-sec/caplock.git
 cd caplock
 
-# Verify workspace compilation and no_std IntentSeal verifier
+# Verify workspace compilation, #![no_std] verifier, lints, and full test suite
 make check
 make test
 
-# Build the unified `caplock` binary
-make build
-./target/debug/caplock --help
+# Build the optimized `caplock` CLI binary
+make release
+./target/release/caplock --help
+
+# Run the self-contained End-to-End Live 2027 Agentic Defense Demo (all 7 defenses live)
+./target/release/caplock demo
 ```
 
 ---
 
-## 3. Target `<5-Minute` Observe-Only Workflow
+## 3. `<5-Minute` Observe-Only & Audit Workflow
 
-CAPLOCK is designed for progressive rollout—start in zero-disruption **observe mode** to surface real exposure before enabling strict enforcement:
+CAPLOCK is designed for progressive rollout—audit your existing MCP configurations, verify out-of-band `IntentSeal/v1` governance, and start the L7 proxy in zero-disruption **observe mode** before enabling strict fail-closed enforcement:
 
 ```bash
-# 1. Intercept local MCP servers and LLM egress without blocking traffic
-caplock wrap --observe --mcp-auto --llm-proxy 127.0.0.1:8787 -- <agent-command>
+# 1. Audit an MCP client config (or live --url) for zero-auth endpoints, open OAuth DCR,
+#    tool prompt injections, Unicode TR39 traps, and hardcoded static API keys
+./target/release/caplock audit-mcp --config examples/vulnerable_mcp_config.json
 
-# 2. Initialize out-of-band Tier-0 IntentSeal/v1 governance (separate device FIDO2 / FROST)
-caplock seal init --tier0-oob
+# 2. Verify a signed RFC 9591 2-of-3 FROST IntentSeal/v1 golden envelope
+./target/release/caplock seal verify examples/sample_intent_seal.json \
+  --pubkey 292a9edb3b62cbbefd5c99cfa5622e804ff1fb0fa57509b164b2024007535013 \
+  --skip-expiry
 
-# 3. Inspect live risk findings (unauthenticated MCPs, tools/list hash drift, static LLM keys,
-#    untrusted->secret taint crossings, unsealed Tier-0 endpoints)
-caplock report --live
+# 3. Initialize your own out-of-band 2-of-3 FROST Tier-0 keyset
+./target/release/caplock seal init --tier0-oob --out /tmp/frost-keyset.json
+
+# 4. Wrap a local MCP/API/LLM upstream in zero-disruption observe mode (add --enforce to block)
+./target/release/caplock wrap --observe \
+  --listen 127.0.0.1:8787 \
+  --upstream http://127.0.0.1:9000 \
+  --control-sock /tmp/caplock-control.sock \
+  --spend-cap-usd 25.0
+
+# 5. Revoke a compromised lineage subtree over live Unix Domain Socket (<50 ms SLA)
+./target/release/caplock revoke \
+  --control-sock /tmp/caplock-control.sock \
+  --epoch-prefix 0194b8f27c417e20 \
+  --spiffe-id spiffe://acme.prod/ns/agents/sa/issue-triage \
+  --key <64-hex-signing-seed-or-keyfile>
 ```
+
+> **Tip:** Every subcommand (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) accepts global `--json` for machine-readable CI/SOAR automation and `--no-color` (or `NO_COLOR=1`) for plain terminal logs.
 
 ### Progressive Rollout Stages
 
 | Stage | Mode | What Changes | Blast Radius |
 |---|---|---|---|
-| **Day 1 (Minutes 1–5)** | `--observe` | Discovers live MCP endpoints, computes BLAKE3 `tools/list` Merkle roots, identifies static LLM keys & untrusted-to-secret flows | Zero (read-only telemetry) |
-| **Week 1** | `--shadow` | Synthesizes least-privilege Biscuit & `Progent` policies, tests `EBDP/v1` permits and `CHeaT` canary placements in dry-run | Zero (shadow alerts only) |
-| **Week 2** | `--enforce-tier0` | Activates keyless LLM broker with USD/loop caps, MCP manifest pinning, out-of-band `IntentSeal/v1` for Helpdesk/Backup/KMS, and Tier-0 `EBDP/v1` | Fail-closed on Tier-0 mutations (`>2.0 s` lease stale) |
-| **Week 4+** | Full Mesh | Connects `IRONFORGE` `BuildTrustBundle/v1` pins and Linux `BULKHEAD` bidirectional `16B X-Caplock-Lineage` + `<50 ms` `KillSignal/v1` | `<50 ms` fleet-wide subtree kill |
+| **Day 1 (Minutes 1–5)** | `--observe` | Discovers unauthenticated MCP endpoints, detects `tools/list` BLAKE3 drift, strips & logs leaked static LLM keys, and flags untrusted-to-secret flows | Zero (read-only telemetry) |
+| **Week 1** | `audit-mcp` + `seal` | Audits MCP configs/URLs, initializes out-of-band 2-of-3 FROST `IntentSeal/v1` quorums (`<=5/wk/user`), and mints offline Biscuit `CapToken` trees | Zero (offline governance) |
+| **Week 2** | `--enforce` | Activates Keyless LLM broker with USD/loop circuit breakers (`429`), MCP manifest pinning (`403 MANIFEST_DRIFT`), `FIDES` `(C,I)` taint gate (`403 TAINT_VIOLATION`), and single-use `EBDP/v1` | Fail-closed on Tier-0 mutations (`>2.0 s` lease stale) |
+| **Week 4+** | Full Mesh | Connects `IRONFORGE` signed `BuildTrustBundle/v1` (`--bundle` + `--bundle-pubkey`) and Linux `BULKHEAD` bidirectional 16B `X-Caplock-Lineage` + `<50 ms` `KillSignal/v1` | `<50 ms` fleet-wide subtree kill |
 
 ---
 
 ## 4. Deployment Topologies
 
 ### Local Developer / CI Runner
-Wrap stdio or Streamable-HTTP MCP clients (`claude-code`, `cursor`, `langgraph`, CI agents) directly with `caplock wrap` and point `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` at the local keyless broker (`http://127.0.0.1:8787`).
+Start `caplock wrap --observe --listen 127.0.0.1:8787 --upstream <mcp-or-api-url> --llm-upstream <llm-url>` and point `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` at `http://127.0.0.1:8787`.
 
 ### Container & Sidecar (Docker / Kubernetes / ECS)
 Build and launch the minimal non-root distroless proxy container:
@@ -69,14 +90,13 @@ docker compose up --build
 ```
 
 The container exposes:
-- `8787/tcp`: L7 MCP / HTTP2 enforcement proxy and Keyless LLM broker
-- `9091/tcp`: Control-plane Epoch revocation gossip and health endpoints
-- `/run/caplock/control.sock`: Node-local Unix socket for `BULKHEAD` `KillSignal/v1` ingestion
+- `8787/tcp`: L7 MCP / API / Keyless LLM proxy listener (also serves `/healthz`, `/_caplock/status`, `/_caplock/receipts`, and `/_caplock/findings`)
+- `/run/caplock/control.sock`: Node-local Unix socket for `BULKHEAD` `KillSignal/v1` ingestion (`0600` permissions)
 
 ### Cross-Plane Interoperability
 
-1. **With `IRONFORGE` (Build Plane):** Supply signed `BuildTrustBundle/v1` OCI attestations to auto-pin `agent_checksum`, MCP `tools/list` BLAKE3 Merkle roots, and default-deny Tier-0 `EBDP/v1` sinks.
-2. **With `BULKHEAD` (Linux Host/Kernel Plane):** Mount `/run/caplock/control.sock` and `/run/bulkhead/trigger.sock`. CAPLOCK emits the authenticated 32-char lowercase hex `X-Caplock-Lineage` header so `BULKHEAD` can stamp `TASK_STORAGE` inside eBPF, and executes `<50 ms` subtree revocation on `KillSignal/v1`.
+1. **With `IRONFORGE` (Build Plane):** Supply `--bundle <bundle.dsse.json> --bundle-pubkey <64-hex>` to `caplock wrap`, `caplock token mint`, `caplock ebdp mint`, or `caplock audit-mcp` to strictly verify `BuildTrustBundle/v1` DSSE signatures and auto-pin `agent_checksum`, MCP `tools/list` BLAKE3 Merkle roots, and default-deny Tier-0 `EBDP/v1` sinks.
+2. **With `BULKHEAD` (Linux Host/Kernel Plane):** Mount `--control-sock /run/caplock/control.sock` and `--bulkhead-sock /run/bulkhead/trigger.sock` with shared `--lineage-key <32-hex>` and `--bulkhead-pubkey <64-hex>`. CAPLOCK stamps the authenticated 32-char lowercase hex `X-Caplock-Lineage` header + W3C `baggage` so `BULKHEAD` can stamp eBPF `TASK_STORAGE`, emits signed `ContainmentTrigger/v1` on L7 violations, and executes `<50 ms` recursive subtree revocation on inbound `KillSignal/v1`.
 
 ---
 

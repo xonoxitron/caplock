@@ -22,46 +22,60 @@ categories = ["cryptography", "network-programming", "authentication"]
 
 [workspace.dependencies]
 # Internal workspace crates
-intentseal-verify = { path = "crates/intentseal-verify", version = "0.1.0", default-features = false }
+intentseal-verify = { path = "crates/intentseal-verify", version = "0.1.0" }
 caplock-token = { path = "crates/caplock-token", version = "0.1.0" }
 caplock-taint = { path = "crates/caplock-taint", version = "0.1.0" }
 caplock-epoch = { path = "crates/caplock-epoch", version = "0.1.0" }
 caplock-proxy = { path = "crates/caplock-proxy", version = "0.1.0" }
 
-# Shared serialization, error handling, and diagnostics
-serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+# Core serialization & RFC 8785 JCS
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ryu-js = "1.0"
+toml = "0.8"
+
+# Error handling, diagnostics & CLI
 thiserror = "2.0"
 anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+owo-colors = "4.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-# Pure-Rust cryptography & encoding
-ed25519-dalek = { version = "2.1", default-features = false }
-blake3 = { version = "1.5", default-features = false }
-sha2 = { version = "0.10", default-features = false }
-hmac = { version = "0.12", default-features = false }
-hex = { version = "0.4", default-features = false, features = ["alloc"] }
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-subtle = { version = "2.6", default-features = false }
-zeroize = { version = "1.8", default-features = false, features = ["derive"] }
+# Pure-Rust cryptography & encoding (aligned on rand_core 0.6 / digest 0.10)
+blake3 = "1.8"
+sha2 = "0.10"
+hmac = "0.12"
+ed25519-dalek = { version = "2.2", features = ["fast", "zeroize", "rand_core"] }
+frost-ed25519 = "2.2"
+siphasher = "1.0"
 rand = "0.8"
+rand_chacha = "0.3"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
+hex = "0.4"
+base64 = "0.22"
 
-# Concurrency, networking, and CLI
-tokio = { version = "1", features = ["full"] }
-hyper = { version = "1", features = ["full"] }
+# Identifiers, time & data structures
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["clock", "serde"] }
+bitflags = "2"
+parking_lot = "0.12"
+dashmap = "6"
+roaring = "0.12"
+regex = "1.12"
+
+# Async networking, HTTP/L7 proxy & testing
+tokio = { version = "1.48", features = ["full"] }
+axum = "0.8"
+hyper = { version = "1.6", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 http = "1"
 http-body-util = "0.1"
-axum = "0.8"
+tower = { version = "0.5", features = ["util", "timeout", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-clap = { version = "4", features = ["derive", "env"] }
-bitflags = "2"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-uuid = { version = "1", features = ["v4", "v7", "serde"] }
-parking_lot = "0.12"
-dashmap = "5"
 tempfile = "3"
 
 [workspace.lints.rust]
@@ -73,6 +87,18 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

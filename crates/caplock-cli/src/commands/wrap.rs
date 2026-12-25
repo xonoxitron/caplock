@@ -1,0 +1,389 @@
+//! `caplock wrap` — Live cross-OS L7 HTTP/MCP/LLM reverse proxy & UDS `KillSignal/v1` listener.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context as _, Result};
+use caplock_epoch::CanaryKind;
+use caplock_proxy::{CaplockProxy, ProxyConfig, ProxyMode, ProxyState, SpendLimit};
+use intentseal_verify::ed25519_verifying_key_from_seed;
+use rand::rngs::OsRng;
+use rand::RngCore as _;
+use serde::Serialize;
+use tokio::sync::watch;
+
+use crate::cli::WrapArgs;
+use crate::crypto::{load_key_16, load_pubkey_32, load_seed_32, load_verified_trust_bundle};
+use crate::theme::Theme;
+
+#[derive(Debug, Serialize)]
+struct CanaryStartupEntry {
+    canary_id: String,
+    label: String,
+    token: String,
+}
+
+#[derive(Debug, Serialize)]
+struct WrapStartupInfo {
+    status: &'static str,
+    mode: String,
+    listen: String,
+    proxy_spiffe_id: String,
+    tenant_id: u16,
+    mcp_upstream: Option<String>,
+    api_upstream: Option<String>,
+    llm_upstream: Option<String>,
+    control_sock: Option<String>,
+    bulkhead_sock: Option<String>,
+    node_pubkey_hex: String,
+    captoken_pubkey_hex: String,
+    ebdp_pubkey_hex: String,
+    bulkhead_pubkey_hex: String,
+    lineage_key_sha256_prefix: String,
+    spend_cap_usd: f64,
+    bundle_digest: Option<String>,
+    default_agent_checksum: Option<String>,
+    canaries: Vec<CanaryStartupEntry>,
+    local_heartbeat_enabled: bool,
+}
+
+/// Runs the live `CaplockProxy` HTTP/MCP/LLM reverse proxy and optional UDS control plane.
+///
+/// # Errors
+/// Returns an error if arguments, keys, trust bundle, TCP listener, or UDS socket fail.
+#[allow(clippy::too_many_lines)]
+pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
+    let mode = if args.observe {
+        ProxyMode::Observe
+    } else if args.enforce {
+        ProxyMode::Enforce
+    } else if let Ok(raw_mode) = std::env::var("CAPLOCK_MODE") {
+        let trimmed = raw_mode.trim();
+        if trimmed.eq_ignore_ascii_case("observe") {
+            ProxyMode::Observe
+        } else if trimmed.eq_ignore_ascii_case("enforce") {
+            ProxyMode::Enforce
+        } else {
+            bail!("invalid CAPLOCK_MODE=`{raw_mode}`; expected `observe` or `enforce`");
+        }
+    } else {
+        ProxyMode::Enforce
+    };
+
+    if args.upstream.is_none() && args.llm_upstream.is_none() {
+        bail!("at least one of --upstream <url> or --llm-upstream <url> must be provided");
+    }
+    if !(1..=64).contains(&args.kill_prefix_bits) {
+        bail!(
+            "--kill-prefix-bits must be in 1..=64, got {}",
+            args.kill_prefix_bits
+        );
+    }
+    if args.bundle.is_none() && args.bundle_pubkey.is_some() {
+        bail!("--bundle-pubkey was supplied without --bundle <path>");
+    }
+    if mode == ProxyMode::Enforce && args.control_sock.is_some() && args.bulkhead_pubkey.is_none() {
+        bail!(
+            "fail-closed: --control-sock in enforce mode requires --bulkhead-pubkey <64-hex|path> (or CAPLOCK_BULKHEAD_PUBKEY)"
+        );
+    }
+
+    let node_seed = if let Some(spec) = args.node_key.as_deref() {
+        load_seed_32(spec).context("invalid --node-key")?
+    } else {
+        let mut seed = [0_u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        seed
+    };
+    let node_pubkey = ed25519_verifying_key_from_seed(&node_seed);
+
+    let captoken_pubkey = match args.captoken_pubkey.as_deref() {
+        Some(spec) => load_pubkey_32(spec).context("invalid --captoken-pubkey")?,
+        None => node_pubkey,
+    };
+    let ebdp_pubkey = match args.ebdp_pubkey.as_deref() {
+        Some(spec) => load_pubkey_32(spec).context("invalid --ebdp-pubkey")?,
+        None => node_pubkey,
+    };
+    let bulkhead_pubkey = match args.bulkhead_pubkey.as_deref() {
+        Some(spec) => load_pubkey_32(spec).context("invalid --bulkhead-pubkey")?,
+        None => node_pubkey,
+    };
+
+    let lineage_key = if let Some(spec) = args.lineage_key.as_deref() {
+        load_key_16(spec).context("invalid --lineage-key")?
+    } else {
+        let derived = blake3::derive_key("caplock.lineage.session_key.v1", &node_seed);
+        let mut key16 = [0_u8; 16];
+        key16.copy_from_slice(&derived[..16]);
+        key16
+    };
+
+    let spend_limit = SpendLimit::from_usd(args.spend_cap_usd)
+        .map_err(|e| anyhow::anyhow!("invalid --spend-cap-usd: {e}"))?;
+
+    let mut config = ProxyConfig::new(
+        node_seed,
+        lineage_key,
+        captoken_pubkey,
+        ebdp_pubkey,
+        bulkhead_pubkey,
+    )
+    .with_mode(mode)
+    .with_proxy_spiffe_id(args.proxy_spiffe_id.clone())
+    .with_tenant_id(args.tenant_id)
+    .with_default_spend_limit(spend_limit)
+    .with_kill_signal_prefix_bit_len(args.kill_prefix_bits)
+    .with_bootstrap_local_heartbeat(!args.disable_local_heartbeat);
+
+    if let Some(ref upstream) = args.upstream {
+        config = config
+            .with_mcp_upstream(upstream.clone())
+            .with_api_upstream(upstream.clone())
+            .with_forward_proxy(true, vec![upstream.clone()]);
+        if args.llm_upstream.is_none() {
+            config = config.with_llm_upstream(upstream.clone());
+        }
+    }
+    if let Some(ref llm_url) = args.llm_upstream {
+        config = config.with_llm_upstream(llm_url.clone());
+    }
+    if let Some(ref control_sock) = args.control_sock {
+        if let Some(parent) = control_sock.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed creating directory for --control-sock `{}`",
+                        control_sock.display()
+                    )
+                })?;
+            }
+        }
+        config = config.with_control_sock(control_sock.clone());
+    }
+    if let Some(ref bulkhead_sock) = args.bulkhead_sock {
+        config = config.with_bulkhead_trigger_sock(bulkhead_sock.clone());
+    }
+    if let Some(ref receipt_log) = args.receipt_log {
+        if let Some(parent) = receipt_log.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed creating directory for --receipt-log `{}`",
+                        receipt_log.display()
+                    )
+                })?;
+            }
+        }
+        config = config.with_receipt_log_path(receipt_log.clone());
+    }
+
+    let state = ProxyState::new(config).map_err(|e| anyhow::anyhow!("proxy init failed: {e}"))?;
+
+    // Populate optional vaulted LLM keys from flag or standard provider env vars.
+    if let Some(ref llm_key) = args.llm_api_key {
+        state.vault.insert_bearer("default", llm_key.clone());
+        state.vault.insert_bearer("openai", llm_key.clone());
+        state
+            .vault
+            .insert_api_key("anthropic", "x-api-key", llm_key.clone());
+    } else {
+        if let Ok(openai) = std::env::var("OPENAI_API_KEY") {
+            if !openai.is_empty() {
+                state.vault.insert_bearer("openai", openai.clone());
+                state.vault.insert_bearer("default", openai);
+            }
+        }
+        if let Ok(anthropic) = std::env::var("ANTHROPIC_API_KEY") {
+            if !anthropic.is_empty() {
+                state
+                    .vault
+                    .insert_api_key("anthropic", "x-api-key", anthropic);
+            }
+        }
+    }
+
+    // Load & strictly verify BuildTrustBundle/v1 if supplied.
+    let mut bundle_digest = None;
+    let mut default_agent_checksum = None;
+    if let Some(ref bundle_path) = args.bundle {
+        let pubkey_spec = args.bundle_pubkey.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "--bundle requires --bundle-pubkey <64-hex|path> for strict DSSE verification"
+            )
+        })?;
+        let verified = load_verified_trust_bundle(bundle_path, pubkey_spec)?;
+        let chk = state
+            .load_trust_bundle(&verified)
+            .map_err(|e| anyhow::anyhow!("failed arming BuildTrustBundle pins: {e}"))?;
+        bundle_digest = Some(verified.bundle_digest);
+        default_agent_checksum = Some(chk);
+    }
+
+    // Plant passive CHeaT canaries if requested.
+    let mut planted_canaries = Vec::new();
+    for label in &args.canary {
+        let canary = state
+            .cheat_tripwire
+            .plant_canary(
+                args.tenant_id,
+                0,
+                args.kill_prefix_bits,
+                CanaryKind::McpDormantParam,
+                label.clone(),
+            )
+            .map_err(|e| anyhow::anyhow!("failed planting CHeaT canary `{label}`: {e}"))?;
+        planted_canaries.push(CanaryStartupEntry {
+            canary_id: canary.canary_id,
+            label: canary.label,
+            token: canary.token,
+        });
+    }
+
+    let running = CaplockProxy::new(Arc::clone(&state))
+        .bind_and_serve(args.listen)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed starting CAPLOCK proxy: {e}"))?;
+
+    // Keep Tier-0 CAP Lease alive continuously during standalone operation (every 500 ms).
+    let (hb_stop_tx, mut hb_stop_rx) = watch::channel(false);
+    let hb_task = if args.disable_local_heartbeat {
+        None
+    } else {
+        let hb_state = Arc::clone(&state);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    _ = hb_stop_rx.changed() => {
+                        if *hb_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        hb_state.refresh_local_heartbeat();
+                    }
+                }
+            }
+        }))
+    };
+
+    let lineage_fp = hex::encode(&blake3::hash(&lineage_key).as_bytes()[..8]);
+    let startup = WrapStartupInfo {
+        status: "listening",
+        mode: mode.as_str().to_string(),
+        listen: running.local_addr().to_string(),
+        proxy_spiffe_id: state.config.proxy_spiffe_id.clone(),
+        tenant_id: state.config.tenant_id,
+        mcp_upstream: state.config.upstream_targets.mcp_upstream.clone(),
+        api_upstream: state.config.upstream_targets.api_upstream.clone(),
+        llm_upstream: state.config.upstream_targets.llm_upstream.clone(),
+        control_sock: running.control_sock_path().map(|p| p.display().to_string()),
+        bulkhead_sock: state
+            .config
+            .bulkhead_trigger_sock
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        node_pubkey_hex: hex::encode(node_pubkey),
+        captoken_pubkey_hex: hex::encode(captoken_pubkey),
+        ebdp_pubkey_hex: hex::encode(ebdp_pubkey),
+        bulkhead_pubkey_hex: hex::encode(bulkhead_pubkey),
+        lineage_key_sha256_prefix: lineage_fp,
+        spend_cap_usd: args.spend_cap_usd,
+        bundle_digest,
+        default_agent_checksum,
+        canaries: planted_canaries,
+        local_heartbeat_enabled: !args.disable_local_heartbeat,
+    };
+
+    if theme.json {
+        // Print single-line NDJSON startup readiness event so orchestrators can parse immediately.
+        println!("{}", serde_json::to_string(&startup)?);
+    } else {
+        theme.banner(
+            "L7 AUTHORITY & IFC REVERSE PROXY",
+            "Zero kernel drivers · Zero runtime LLMs · Deterministic cryptographic wire TCB",
+        );
+        theme.live(
+            "LIVE",
+            &format!(
+                "Listening on {} in {} mode (Ctrl+C / SIGTERM to stop)",
+                theme.pill(&startup.listen),
+                if mode == ProxyMode::Enforce {
+                    theme.emerald("ENFORCE")
+                } else {
+                    theme.amber("OBSERVE")
+                }
+            ),
+        );
+        theme.kv("Proxy SPIFFE ID", &startup.proxy_spiffe_id);
+        if let Some(ref mcp) = startup.mcp_upstream {
+            theme.kv_cyan("MCP / API Upstream", mcp);
+        }
+        if let Some(ref llm) = startup.llm_upstream {
+            theme.kv_cyan("Keyless LLM Upstream", llm);
+        }
+        if let Some(ref sock) = startup.control_sock {
+            theme.kv_cyan("Inbound Kill Sock", sock);
+        }
+        if let Some(ref bsock) = startup.bulkhead_sock {
+            theme.kv_cyan("Outbound Trigger Sock", bsock);
+        }
+        theme.kv_cyan("Node Verifying Key", &startup.node_pubkey_hex);
+        theme.kv_cyan("Bulkhead PubKey", &startup.bulkhead_pubkey_hex);
+        theme.kv(
+            "Spend Cap Ceiling",
+            &format!("${:.2} USD / lineage", startup.spend_cap_usd),
+        );
+        if let Some(ref bd) = startup.bundle_digest {
+            theme.kv_cyan("BuildTrustBundle", bd);
+        }
+        if let Some(ref chk) = startup.default_agent_checksum {
+            theme.kv_cyan("Pinned agent_checksum", chk);
+        }
+        for c in &startup.canaries {
+            theme.kv_cyan(
+                &format!("CHeaT Canary [{}]", c.label),
+                &format!("{} (id={})", c.token, c.canary_id),
+            );
+        }
+    }
+
+    wait_for_shutdown_signal().await;
+
+    let _ = hb_stop_tx.send(true);
+    if let Some(task) = hb_task {
+        let _ = task.await;
+    }
+    running.shutdown().await;
+
+    if !theme.json {
+        theme.pass("CAPLOCK proxy shut down cleanly.");
+    }
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let term = async {
+            if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                sigterm.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = ctrl_c => {}
+            () = term => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

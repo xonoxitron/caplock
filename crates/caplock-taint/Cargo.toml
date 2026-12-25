@@ -1,6 +1,6 @@
 [package]
 name = "caplock-taint"
-description = "FIDES (C,I) dynamic IFC taint lattice, Hard Context Split enforcement, and 16-byte X-Caplock-Lineage hex codec."
+description = "FIDES (C,I) dynamic IFC taint lattice, Hard Context Split enforcement, Progent PDP, and 16-byte X-Caplock-Lineage hex codec."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,11 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+serde.workspace = true
+blake3.workspace = true
+siphasher.workspace = true
+hex.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
