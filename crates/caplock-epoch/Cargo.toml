@@ -1,0 +1,15 @@
+[package]
+name = "caplock-epoch"
+description = "Sparse Epoch-Tree <50ms recursive revocation, 92-byte EpochRevocationFrame/v1 codec, Tiered CAP Lease, and KillSignal/v1."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+intentseal-verify.workspace = true
+
+[lints]
+workspace = true

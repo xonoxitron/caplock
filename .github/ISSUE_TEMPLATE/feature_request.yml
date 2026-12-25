@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propose a deterministic capability, wire protocol extension, or adapter for CAPLOCK.
+title: "[feat]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        CAPLOCK enforces a strict **zero-runtime-LLM, zero-kernel-driver, minimal-TCB** design. Please describe how your proposal preserves these invariants.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What agentic security, authority, taint, revocation, or inference problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Deterministic Design
+      description: Specify affected crate(s), wire schemas, latency budget, and failure mode (fail-closed vs. degraded).
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: TCB Compatibility
+      options:
+        - label: Zero runtime LLMs in any blocking path
+          required: true
+        - label: Pure cross-OS user-space Rust (Linux/macOS/Windows, zero kernel drivers)
+          required: true
+        - label: Compatible with open Apache-2.0 wire contracts (IntentSeal/v1, EBDP/v1, 16B X-Caplock-Lineage, KillSignal/v1)
+          required: false

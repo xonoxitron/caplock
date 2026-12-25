@@ -1,0 +1,51 @@
+name: Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * *"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  cargo-audit:
+    name: RustSec Advisory Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  cargo-deny:
+    name: Supply-Chain License & Ban Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+  tcb-invariants:
+    name: Enforce TCB Invariants (#![forbid(unsafe_code)] & no_std)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify #![forbid(unsafe_code)] across core TCB crates
+        run: |
+          for crate in intentseal-verify caplock-token caplock-taint caplock-epoch; do
+            grep -q '#!\[forbid(unsafe_code)\]' "crates/${crate}/src/lib.rs" || {
+              echo "ERROR: crates/${crate}/src/lib.rs is missing #![forbid(unsafe_code)]"
+              exit 1
+            }
+          done
+      - name: Verify intentseal-verify #![no_std]
+        run: |
+          grep -q '#!\[no_std\]' crates/intentseal-verify/src/lib.rs
+          cargo check -p intentseal-verify --no-default-features

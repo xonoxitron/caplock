@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a deterministic defect, protocol mismatch, or cross-OS build issue in CAPLOCK.
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security notice:** If this bug involves a cryptographic bypass, authorization escape, taint leak, or revocation failure, do **not** submit a public issue — follow `SECURITY.md` instead.
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Affected Crate
+      options:
+        - intentseal-verify
+        - caplock-token
+        - caplock-taint
+        - caplock-epoch
+        - caplock-proxy
+        - caplock-cli
+        - workspace / CI / container
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the unexpected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Exact command, input JSON/hex wire vector, or Rust unit test.
+      render: bash
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g. Linux x86_64, rustc 1.96.0, caplock 0.1.0"
+    validations:
+      required: true

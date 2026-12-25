@@ -1,0 +1,23 @@
+[package]
+name = "caplock-cli"
+description = "Unified cross-OS CLI binary for the CAPLOCK cryptographic agentic authority & IFC mesh."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "caplock"
+path = "src/main.rs"
+
+[dependencies]
+intentseal-verify.workspace = true
+caplock-token.workspace = true
+caplock-taint.workspace = true
+caplock-epoch.workspace = true
+caplock-proxy.workspace = true
+
+[lints]
+workspace = true

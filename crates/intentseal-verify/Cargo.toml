@@ -1,0 +1,18 @@
+[package]
+name = "intentseal-verify"
+description = "Minimal #![no_std] + alloc verifier for IntentSeal/v1 RFC 8785 JCS FIDO2/FROST quorum envelopes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+
+[lints]
+workspace = true

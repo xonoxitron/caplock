@@ -1,0 +1,19 @@
+# Default repository owners
+* @caplock-maintainers
+
+# Cryptographic & no_std verification TCB
+/crates/intentseal-verify/ @caplock-security @caplock-crypto
+/crates/caplock-token/     @caplock-security @caplock-crypto
+/crates/caplock-taint/     @caplock-security @caplock-ifc
+/crates/caplock-epoch/     @caplock-security @caplock-systems
+
+# L7 proxy, keyless inference broker, and CLI
+/crates/caplock-proxy/     @caplock-systems
+/crates/caplock-cli/       @caplock-maintainers
+
+# Protocols, threat model, and supply-chain gates
+/docs/protocols/           @caplock-security @caplock-crypto
+/THREAT_MODEL.md           @caplock-security
+/SECURITY.md               @caplock-security
+/deny.toml                 @caplock-security
+/.github/                  @caplock-maintainers @caplock-security

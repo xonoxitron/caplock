@@ -1,0 +1,32 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local environment, keys, and runtime state
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.sock
+/run/
+
+# Editor and IDE files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Coverage and benchmark artifacts
+/profraw/
+*.profraw
+*.profdata
+lcov.info
+/criterion/

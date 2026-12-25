@@ -1,0 +1,16 @@
+[package]
+name = "caplock-token"
+description = "Execution-bound agent_checksum, offline Biscuit-style capability attenuation, and single-use EBDP/v1 permits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+intentseal-verify.workspace = true
+caplock-taint.workspace = true
+
+[lints]
+workspace = true
