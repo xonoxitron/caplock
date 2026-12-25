@@ -15,7 +15,7 @@
 ## 2. Build & Run the Live Showcase
 
 ```bash
-git clone https://github.com/caplock-sec/caplock.git
+git clone https://github.com/xonoxitron/caplock.git
 cd caplock
 
 # Verify workspace compilation, #![no_std] verifier, lints, and full test suite
@@ -102,6 +102,7 @@ The container exposes:
 
 ## 5. Next Steps
 
+- Index the full codebase and wire contracts in one pass with [`../llms.txt`](../llms.txt) (`llmstxt.org` specification)
 - Read the complete architectural overview in [`../ARCHITECTURE.md`](../ARCHITECTURE.md)
 - Review the exact binary/JSON wire contracts in [`protocols/EBDP_AND_TAINT.md`](protocols/EBDP_AND_TAINT.md)
 - Inspect the C1–C10 adversarial hardening matrix in [`../THREAT_MODEL.md`](../THREAT_MODEL.md)

@@ -14,9 +14,9 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-authors = ["CAPLOCK Contributors"]
-repository = "https://github.com/caplock-sec/caplock"
-homepage = "https://caplock.dev"
+authors = ["Matteo Pisani (@xonoxitron)"]
+repository = "https://github.com/xonoxitron/caplock"
+homepage = "https://github.com/xonoxitron/caplock"
 keywords = ["security", "agents", "capabilities", "ifc", "zero-trust"]
 categories = ["cryptography", "network-programming", "authentication"]
 

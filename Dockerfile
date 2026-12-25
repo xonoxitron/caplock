@@ -30,6 +30,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 
 LABEL org.opencontainers.image.title="CAPLOCK L7 Authority & IFC Mesh" \
       org.opencontainers.image.description="Cross-OS cryptographic capability proxy, taint IFC gate, epoch revocation node, and keyless LLM broker." \
+      org.opencontainers.image.source="https://github.com/xonoxitron/caplock" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=builder /src/target/release/caplock /usr/local/bin/caplock

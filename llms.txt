@@ -1,0 +1,113 @@
+# CAPLOCK
+
+> Cross-OS pure-Rust cryptographic capability mesh, out-of-band RFC 9591 FROST `IntentSeal/v1` sealer, `3 µs` offline Biscuit-style `CapToken` + single-use `EBDP/v1` call-hash verifier, `FIDES` `(C,I)` dynamic taint IFC gate with Hard Context Split, `<50 ms` sparse Epoch-Tree recursive revocation plane, passive `CHeaT` honeytoken tripwire, and keyless LLM inference broker for autonomous AI agent fleets (0 kernel drivers, 0 runtime LLMs, `#![forbid(unsafe_code)]`, Apache-2.0).
+
+Repository: `https://github.com/xonoxitron/caplock` · Version: `v0.1.0` · Rust MSRV: `1.85` (verified `1.96.0`) · License: `Apache-2.0` · Author: Matteo Pisani (`@xonoxitron`)
+
+## Architecture & Invariants
+
+Every change to CAPLOCK MUST preserve these non-negotiable Trusted Computing Base (TCB) invariants:
+
+- **Memory Safety (`#![forbid(unsafe_code)]`):** Enforced at the workspace lint level (`Cargo.toml`) and explicitly declared in all 6 crates (`intentseal-verify`, `caplock-token`, `caplock-taint`, `caplock-epoch`, `caplock-proxy`, `caplock-cli`). Verified in CI (`security-audit.yml`).
+- **`#![no_std]` + `alloc` Core Verifier:** `intentseal-verify` MUST compile and pass all tests with `--no-default-features` (24/24 tests) so it can be shared directly by `CAPLOCK`, `IRONFORGE`, WASI sandboxes, and embedded verifiers.
+- **Zero Panics in Library Code:** `0` `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or `unimplemented!()` in non-test production source paths across `crates/*/src/**/*.rs`; all error paths return typed `thiserror` errors or fail closed.
+- **Zero Kernel Drivers & Zero Runtime LLMs:** Runs identically on Linux, macOS, Windows, Docker, Kubernetes, and serverless runtimes with pure-Rust cryptography (`ed25519-dalek`, `frost-ed25519`, `blake3`, `sha2`, `siphasher`, `rustls`; `openssl-sys` explicitly banned in [`deny.toml`](https://github.com/xonoxitron/caplock/blob/main/deny.toml)).
+- **Hard Context Split Invariant:** Inside `caplock-taint` and `caplock-proxy`, no single LLM context window may simultaneously hold `taint_c != 0` (`C=SECRET`) and `taint_i & TAINT_I_UNTRUSTED != 0` (`I=UNTRUSTED`). Violating invocations fail closed with `403 TAINT_VIOLATION` and emit signed `ContainmentTrigger/v1`.
+- **Tiered CAP Lease Safety:** `CapLeaseEnforcer` fails `Tier0` mutating/egress calls closed if signed Epoch heartbeat staleness exceeds `2,000 ms` (`TIER0_MAX_LEASE_STALE_MS`), `Tier1` at `> 10,000 ms` (`TIER1_MAX_LEASE_STALE_MS`), and `Tier2` read-only calls degrade gracefully up to `60,000 ms` (`TIER2_MAX_LEASE_STALE_MS`) bounded by offline `CapToken` TTLs.
+- **7-Step Inline L7 Enforcement Pipeline (`caplock-proxy`):** (1) SPIFFE/WIMSE identity + pinned MCP `tools/list` BLAKE3 root (`BuildTrustBundle/v1`), (2) `<5 µs` `EpochTree` O(1) prefix revocation + `CapLeaseEnforcer`, (3) `~3 µs` offline monotonic `CapToken` verification, (4) `FIDES` `(C,I)` `TaintPdp` + Hard Context Split + passive `CHeaT` canary scan, (5) single-use `EBDP/v1` canonical call-hash verification + atomic `EbdpReplayGuard`, (6) Keyless LLM vault injection + mandate-root `SpendLedger` (`429 SPEND_CAP_EXCEEDED`) + 16-byte `X-Caplock-Lineage` & W3C `baggage` stamping, (7) signed OCSF/DSSE `ActionReceipt/v1` forensic receipt + UDS `ContainmentTrigger/v1` emission.
+- **Wire Protocol Stability Guardrail:** Do NOT modify canonical wire schema strings, null-terminated domain separators, predicate URIs (`https://ironforge.dev/BuildTrustBundle/v1`), or golden RFC 8785 JCS test vectors — they guarantee cross-repo wire interop with `xonoxitron/ironforge` and `xonoxitron/bulkhead`.
+
+## Crates & Code Map
+
+Dependency DAG: `caplock-cli` -> `caplock-proxy` -> (`intentseal-verify`, `caplock-token`, `caplock-taint`, `caplock-epoch`); `caplock-token` -> (`intentseal-verify`, `caplock-taint`); `caplock-epoch` -> `intentseal-verify`.
+
+- [`crates/intentseal-verify`](https://github.com/xonoxitron/caplock/blob/main/crates/intentseal-verify/src/lib.rs) (`#![no_std]` + `alloc`, 26 tests / 24 `--no-default-features`): Shared Hop-0 `IntentSeal/v1` verifier & signer.
+  - Modules: [`jcs.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/intentseal-verify/src/jcs.rs), [`types.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/intentseal-verify/src/types.rs), [`verify.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/intentseal-verify/src/verify.rs), [`signing.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/intentseal-verify/src/signing.rs), [`guards.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/intentseal-verify/src/guards.rs), [`error.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/intentseal-verify/src/error.rs).
+  - Key API: `canonicalize_jcs`, `canonicalize_jcs_value`, `verify_intent_seal`, `verify_intent_seal_with_origin`, `compute_constraint_digest`, `signing_jcs`, `signing_payload`, `sign_ed25519_single`, `sign_ed25519_multisig`, `generate_frost_quorum_keys` (`feature = "signing"`), `sign_frost_quorum` (`feature = "signing"`), `IntentSealV1`, `VerifiedSeal`, `KeyResolver`, `StaticKeyResolver`, `VerifyOptions`, `PromptRateGuard` (`MAX_WEEKLY_PROMPTS_PER_USER = 5`), `validate_oob_attestation`, `BehavioralDeltaDetector`.
+- [`crates/caplock-token`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-token/src/lib.rs) (25 tests): Execution-bound workload identity, `BuildTrustBundle/v1` DSSE verifier, offline Biscuit-style `CapToken`, and single-use `EBDP/v1` permits.
+  - Modules: [`spiffe.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-token/src/spiffe.rs), [`bundle.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-token/src/bundle.rs), [`attenuation.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-token/src/attenuation.rs), [`ebdp.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-token/src/ebdp.rs), [`error.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-token/src/error.rs).
+  - Key API: `SpiffeId`, `TrustDomainPolicy`, `WimseWorkloadIdentity`, `dsse_pae`, `sign_build_trust_bundle`, `verify_build_trust_bundle`, `compute_agent_checksum`, `compute_mcp_root`, `compute_bundle_digest`, `McpManifestPinRegistry`, `CapToken` (`mint`, `mint_from_intent_seal`, `attenuate`, `verify_and_authorize`, `encode_base64url`, `decode_base64url`), `CapTokenVerifier`, `Caveat`, `ContextClass`, `AuthorizationQuery`, `EbdpPermit`, `EbdpCallBinding`, `compute_ebdp_call_digest`, `sign_ebdp_permit`, `verify_ebdp_permit`, `EbdpReplayGuard`.
+- [`crates/caplock-taint`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-taint/src/lib.rs) (22 tests): `FIDES` `(C,I)` dynamic IFC lattice, Hard Context Split, `Progent` PDP, and 16-byte `X-Caplock-Lineage` codec.
+  - Modules: [`lattice.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-taint/src/lattice.rs), [`pdp.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-taint/src/pdp.rs), [`lineage.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-taint/src/lineage.rs), [`error.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-taint/src/error.rs).
+  - Key API: `TaintLabel`, `IntegrityLevel`, `taint_c_org_bit`, `ContextWindow`, `ContextRole`, `TaintPdp` (`with_secure_defaults`, `evaluate_invocation`, `register_rule`, `narrow_rule`, `register_declassifier`), `ProgentRule`, `DeclassifierRule`, `ToolInvocationRequest`, `LineageTaintV1` (`encode_hex`, `decode_and_verify_hex`, `decode_and_verify_bytes`, `compute_mac12`), `parse_http_header`, `parse_w3c_baggage`, `parse_env_entry`, `parse_env_value`.
+- [`crates/caplock-epoch`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-epoch/src/lib.rs) (44 tests): `<50 ms` sparse `EpochTree`, 92-byte gossip frame, Tiered CAP Lease, bidirectional UDS kill/trigger codecs, and passive `CHeaT` tripwire.
+  - Modules: [`epoch_tree.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-epoch/src/epoch_tree.rs), [`cap_lease.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-epoch/src/cap_lease.rs), [`signals.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-epoch/src/signals.rs), [`cheat.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-epoch/src/cheat.rs), [`error.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-epoch/src/error.rs).
+  - Key API: `EpochTree` (`revoke_prefix`, `is_revoked`, `revocation_match`, `apply_verified_frame`, `merkle_root`), `EpochRevocationFrameV1` (`new_revoke_prefix`, `new_revoke_tenant`, `new_lease_heartbeat`, `sign_and_encode`, `decode_and_verify`), `EpochGossipHub`, `derive_child_epoch_prefix`, `CapLeaseEnforcer`, `CapLeasePolicy`, `LeaseTier`, `KillSignalV1`, `ContainmentTriggerV1`, `sign_kill_signal`, `verify_kill_signal`, `apply_kill_signal`, `sign_containment_trigger`, `verify_containment_trigger`, `KillSignalReplayGuard`, `CheatTripwire`.
+- [`crates/caplock-proxy`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-proxy/src/lib.rs) (45 tests): Async Tokio/Axum L7 MCP/API/LLM enforcement proxy, Keyless LLM broker, UDS bridge, MCP auditor, and signed OCSF receipts.
+  - Modules: [`server.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-proxy/src/server.rs), [`state.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-proxy/src/state.rs), [`budget.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-proxy/src/budget.rs), [`uds.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-proxy/src/uds.rs), [`receipts.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-proxy/src/receipts.rs), [`audit_mcp.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-proxy/src/audit_mcp.rs), [`error.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-proxy/src/error.rs).
+  - Key API: `CaplockProxy` (`bind_and_serve`, `router`), `RunningProxy`, `build_router`, `ProxyConfig`, `ProxyMode` (`Observe`, `Enforce`), `ProxyState`, `KeylessVault`, `SpendLedger`, `SpendLimit`, `spawn_kill_signal_listener`, `send_kill_signal_uds`, `emit_containment_trigger`, `ActionReceiptV1`, `ActionReceiptLogger`, `sign_action_receipt`, `verify_action_receipt`, `McpSecurityAuditor`, `audit_mcp_endpoint`, `analyze_oauth_metadata`.
+- [`crates/caplock-cli`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-cli/src/main.rs) (13 tests): Unified `caplock` CLI binary with Obsidian-Cyan Vault UI and global `--json` / `--no-color`.
+  - Files: [`cli.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-cli/src/cli.rs), [`crypto.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-cli/src/crypto.rs), [`theme.rs`](https://github.com/xonoxitron/caplock/blob/main/crates/caplock-cli/src/theme.rs), [`commands/`](https://github.com/xonoxitron/caplock/tree/main/crates/caplock-cli/src/commands) (`wrap.rs`, `seal.rs`, `token.rs`, `ebdp.rs`, `lineage.rs`, `revoke.rs`, `audit_mcp.rs`, `demo.rs`).
+
+## Wire Protocols & Cross-Repo Interop
+
+Exact byte-level and JSON specifications live in [`docs/protocols/EBDP_AND_TAINT.md`](https://github.com/xonoxitron/caplock/blob/main/docs/protocols/EBDP_AND_TAINT.md):
+
+- **`IntentSeal/v1`** (`schema: "intentseal/v1"`, domain separator: `b"intentseal/v1\0"`): RFC 8785 JCS canonical signing over payload excluding `"sig"` and `"rekor_log_index"`. Supports `ED25519_SINGLE`, `ED25519_THRESHOLD_MULTISIG`, and RFC 9591 `FROST_ED25519_SHA512`. `TIER_0_QUORUM` requires `oob_verified == true` and off-workstation device attestation (rejects `host-tpm:*`), with `PromptRateGuard` capping `<= 5/wk/user`. Shared with `IRONFORGE`.
+- **`BuildTrustBundle/v1`** (`predicateType: "https://ironforge.dev/BuildTrustBundle/v1"`, `payloadType: "application/vnd.in-toto+json"`): DSSE v1.0 PAE signed by `IRONFORGE` Plane B. Seeds `McpManifestPinRegistry`, Tier-0 `EBDP/v1` sinks, and `agent_checksum = BLAKE3("caplock.checksum.v1\0" || tr39_prompt_digest || mcp_root || model_digest || subject_digest)`.
+- **`CapToken` (Offline Biscuit-Style Capability Chain):** Domain separators `b"caplock.captoken.authority.v1\0"` and `b"caplock.captoken.block.v1\0"`. Unpadded base64url transport (`X-Caplock-Token`). Enforces strictly monotonic attenuation across `AllowedTools` (subset), `ForbiddenSinks` (superset), `MaxSpendMicroUsd` (non-increasing), `MaxDelegationDepth` (decreasing), `ExpiresAt` (non-increasing), `TargetPrefix` (narrowing), and `RequireContextClass`. Measured hot verify: `2.99 µs`.
+- **`EBDP/v1`** (`schema: "caplock.ebdp/v1"`, domain separator: `b"caplock.ebdp/v1\0"`): Short-lived (5–30 s) single-use Ed25519 permit binding `call_digest = SHA-256(JCS({agent_checksum, canonical_args, exp, nonce, target_uri, tool_name}))` and `tool_manifest_hash`. Checked atomically against `EbdpReplayGuard` before dispatch; mutations return `403 EBDP_SUBSTITUTION` / `403 EBDP_REPLAY`.
+- **`LineageTaint/v1` (16-Byte `X-Caplock-Lineage`):** Fixed 32-char lowercase hex (`16` raw bytes, big-endian) carried in HTTP header `X-Caplock-Lineage`, W3C `baggage` member `caplock-lineage=<32-hex>`, and subprocess env `CAPLOCK_LINEAGE=<32-hex>`. Layout: `[0..8]` 64-bit `epoch_prefix` (`TenantEpoch_Low16 | RootMandateHash_32 | BranchPrefix_16`), `[8..12]` `taint_C: u32` bitmask (`PII=0x01`, `IAM=0x02`, `KMS=0x04`, `PROD_DB=0x08`, `SSH=0x10`, `FIN=0x20`, `SOURCE=0x40`, `PHI=0x80`, org bits `8..=31`), `[12..14]` `taint_I: u16` (`ROOT=0x0001`, `SIGNED=0x0002`, `INT_DB=0x0004`, `UNTRUSTED=0x0008`, `VIOLATION=0x8000`), `[14..16]` `flags: u16` (`b0: OOB_SEAL`, `b1: EBDP_OK`, `b2: SANDBOXED`, `b3: CANARY_ON`, `b4..15`: 12-bit truncated SipHash-2-4 MAC over bytes `0..14` + `flags[b0..3]` keyed on node-local 16B SPIFFE session secret). Consumed directly by `BULKHEAD` eBPF `TASK_STORAGE`.
+- **`EpochRevocationFrame/v1` (Fixed 92 Bytes, Big-Endian):** `[0..28]` header (`Ver(4)|Cmd(4)`, `ReasonCode(8)`, `TenantID(16)`, `TenantEpoch(32)`, `epoch_prefix(64)`, `PrefixBitLen(8)` in `1..=64`, `Flags(8)`, `Reserved(16)==0`, `TimestampMs(64)`) + `[28..92]` 64-byte Ed25519 signature (`verify_strict`). Revokes entire descendant subtrees in O(1) (`~24 ns/check`).
+- **`KillSignal/v1` (`BULKHEAD` -> `CAPLOCK`):** `schema: "killsignal/v1"`, domain separator `b"killsignal/v1\0"`, bounded 64 KiB NDJSON over `/run/caplock/control.sock` (`0600`). Verified with Ed25519 + 30 s freshness + `KillSignalReplayGuard` (`causal_cut_id`), revokes `EpochTree` subtree, broadcasts 92B frame, returns `UdsAck` (`0.554 ms` measured).
+- **`ContainmentTrigger/v1` (`CAPLOCK` -> `BULKHEAD`):** `schema: "containment_trigger/v1"`, domain separator `b"containment_trigger/v1\0"`, bounded 64 KiB NDJSON over `/run/bulkhead/trigger.sock`. Trigger reasons: `CHEAT_CANARY_HIT`, `EBDP_SUBSTITUTION`, `MANIFEST_DRIFT`, `TAINT_VIOLATION`, `SPEND_CAP_BREACH`.
+- **`ActionReceipt/v1` (Signed OCSF 1.3.0 / DSSE):** `schema: "caplock.action_receipt/v1"`, domain separator `b"caplock.action_receipt/v1\0"`, OCSF classes `6003` (API Activity) & `3002` (Authentication), paired with `X-Caplock-Receipt-Ref` HMAC-SHA256 header.
+
+## CLI & Proxy Reference
+
+Binary: `caplock` (global flags: `--json`, `--no-color`).
+
+- `caplock wrap` — Live L7 MCP/API/LLM proxy (`--observe` | `--enforce`, `--listen 127.0.0.1:8787`, `--upstream`, `--llm-upstream`, `--control-sock`, `--bulkhead-sock`, `--bundle`, `--bundle-pubkey`, `--node-key`, `--bulkhead-pubkey`, `--captoken-pubkey`, `--ebdp-pubkey`, `--lineage-key`, `--spend-cap-usd`, `--canary`, `--llm-api-key`, `--receipt-log`, `--kill-prefix-bits`).
+- `caplock seal {init|sign|verify}` — Generate Ed25519 / multisig / RFC 9591 `2-of-3` FROST keysets (`--tier0-oob`), sign canonical JCS `IntentSeal/v1`, verify seals + OOB attestation + `<=5/wk` `PromptRateGuard`.
+- `caplock token {mint|attenuate|verify}` — Mint Hop-0 `CapToken` (from `--seal` + `--bundle`), offline-attenuate monotonic child tokens, verify offline with microsecond timing (`--bench-iters`).
+- `caplock ebdp {mint|verify}` — Mint and verify single-use `EBDP/v1` canonical call-hash permits (`--test-replay`).
+- `caplock lineage {encode|inspect}` — Encode or inspect 16-byte `X-Caplock-Lineage`, W3C `baggage`, and `CAPLOCK_LINEAGE` tags with 12-bit SipHash-2-4 MAC verification.
+- `caplock revoke` — Send signed NDJSON `KillSignal/v1` to live `--control-sock` to revoke a subtree (`<50 ms`).
+- `caplock audit-mcp` — Audit live `--url` or local `--config` MCP definitions for zero-auth endpoints, broken OAuth DCR, missing PKCE `S256`, tool prompt injections, Unicode TR39 traps, hardcoded secrets, and unpinned manifests (`--fail-on-findings`).
+- `caplock demo` — Self-contained live 7-defense showcase over ephemeral TCP + live AF_UNIX `control.sock` + `trigger.sock` (0% faked).
+
+Proxy HTTP Routes (`caplock-proxy`, `MAX_BODY_BYTES = 8 MiB`):
+- Observability: `GET /healthz`, `GET /_caplock/status`, `GET /_caplock/receipts`, `GET /_caplock/findings`
+- MCP JSON-RPC: `POST /mcp`, `POST /mcp/{*path}`
+- Keyless LLM Broker: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /llm/{*path}`
+- Authenticated API & Forward Proxy: `ANY /api`, `ANY /api/{*path}`, fallback via `X-Caplock-Upstream`
+- Request/Response Headers: `X-Caplock-Token`, `X-Caplock-Ebdp`, `X-Caplock-Agent-Checksum`, `X-Caplock-Spiffe-Id`, `X-Caplock-Mcp-Server`, `X-Caplock-Target-Uri`, `X-Caplock-Tool`, `X-Caplock-Taint-C`, `X-Caplock-Taint-I`, `X-Caplock-Arg-Taint-I`, `X-Caplock-Context-Class`, `X-Caplock-Declassifier`, `X-Caplock-Epoch-Prefix`, `X-Caplock-Upstream`, `X-Caplock-Estimated-Cost-Microusd`, `X-Caplock-Lineage`, `X-Caplock-Receipt-Ref`, `X-Caplock-Manifest-Digest`, `X-Caplock-Spend-Microusd`, `X-Caplock-Trace-Id`, `baggage`
+
+## Documentation
+
+- [README.md](https://github.com/xonoxitron/caplock/blob/main/README.md) (`README.md`): Project overview, verified release benchmarks, crate table, live demo transcript, and ecosystem links.
+- [ARCHITECTURE.md](https://github.com/xonoxitron/caplock/blob/main/ARCHITECTURE.md) (`ARCHITECTURE.md`): Four unbreakable laws, crate DAG, 7-step L7 pipeline, Tiered CAP Lease, and latency budgets.
+- [THREAT_MODEL.md](https://github.com/xonoxitron/caplock/blob/main/THREAT_MODEL.md) (`THREAT_MODEL.md`): Trust boundaries B1–B5, C1–C10 adaptive red-team hardening matrix, and explicit non-goals.
+- [docs/protocols/EBDP_AND_TAINT.md](https://github.com/xonoxitron/caplock/blob/main/docs/protocols/EBDP_AND_TAINT.md) (`docs/protocols/EBDP_AND_TAINT.md`): Authoritative wire-level specification for `IntentSeal/v1`, `CapToken`, `EBDP/v1`, `FIDES` `(C,I)`, 16B `X-Caplock-Lineage`, 92B `EpochRevocationFrame/v1`, `KillSignal/v1`, `ContainmentTrigger/v1`, and passive `CHeaT`.
+- [docs/GETTING_STARTED.md](https://github.com/xonoxitron/caplock/blob/main/docs/GETTING_STARTED.md) (`docs/GETTING_STARTED.md`): `<5-minute` observe-only rollout, CLI workflows, Docker/Compose sidecar setup, and `IRONFORGE`/`BULKHEAD` integration.
+- [SECURITY.md](https://github.com/xonoxitron/caplock/blob/main/SECURITY.md) (`SECURITY.md`): Private vulnerability reporting, CVSS 4.0 response SLA, and TCB scope.
+- [CONTRIBUTING.md](https://github.com/xonoxitron/caplock/blob/main/CONTRIBUTING.md) (`CONTRIBUTING.md`): Contributor TCB invariants, Conventional Commits, and PR verification checklist.
+- [CHANGELOG.md](https://github.com/xonoxitron/caplock/blob/main/CHANGELOG.md) (`CHANGELOG.md`): Release history (`v0.1.0`).
+- [examples/sample_intent_seal.json](https://github.com/xonoxitron/caplock/blob/main/examples/sample_intent_seal.json) (`examples/sample_intent_seal.json`): Golden RFC 9591 2-of-3 FROST `IntentSeal/v1` fixture (group VK `292a9edb3b62cbbefd5c99cfa5622e804ff1fb0fa57509b164b2024007535013`).
+- [examples/vulnerable_mcp_config.json](https://github.com/xonoxitron/caplock/blob/main/examples/vulnerable_mcp_config.json) (`examples/vulnerable_mcp_config.json`): Realistic 15-finding vulnerable MCP config fixture for `caplock audit-mcp`.
+
+## Build, Test & Verification Commands
+
+Full quality gate (all must pass with 0 warnings):
+
+```bash
+cargo check -p intentseal-verify --no-default-features
+cargo test -p intentseal-verify --no-default-features         # 24/24 PASS (#![no_std] + alloc)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo test --workspace                                       # 175/175 PASS across all 6 crates
+cargo build --release --locked -p caplock-cli --bin caplock
+./target/release/caplock demo --no-color
+./target/release/caplock audit-mcp --config examples/vulnerable_mcp_config.json --no-color
+```
+
+Per-crate verified test breakdown (`175` total): `intentseal-verify` (26), `caplock-token` (25), `caplock-taint` (22), `caplock-epoch` (44), `caplock-proxy` (45), `caplock-cli` (13).
+
+## Ecosystem
+
+CAPLOCK runs 100% standalone and composes with the `xonoxitron` deterministic AI-security stack over four Apache-2.0 wire contracts (`IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, `KillSignal/v1` + `ContainmentTrigger/v1`):
+
+- [xonoxitron/ironforge](https://github.com/xonoxitron/ironforge): Build & merge control plane — hermetic TR39/MCP `context.lock`, cumulative N-PR Datalog boundary ledger, Mutant-PoC ProofLock, RFC 9591 FROST `IntentSeal/v1`, and signed EU CRA 2027 `BuildTrustBundle/v1`.
+- [xonoxitron/caplock](https://github.com/xonoxitron/caplock): Cross-OS L7 authority & IFC mesh — this repository.
+- [xonoxitron/bulkhead](https://github.com/xonoxitron/bulkhead): Linux eBPF CO-RE host containment plane — 64B causal flight recorder, sub-200ms Airlock Dinic min-cut, live RAM-KEV ELF reachability, JIT-LLM malware sniffer, and `<24h` atomic EU CRA forensics.

@@ -15,8 +15,8 @@ CAPLOCK is currently in pre-1.0 active development (`0.1.x`). Security fixes are
 
 Instead, report vulnerabilities privately through one of the following channels:
 
-1. **GitHub Private Security Advisory:** Use the repository's **Security -> Advisories -> Report a vulnerability** workflow.
-2. **Email:** Send an encrypted or plain report to `security@caplock.dev` with `[CAPLOCK-SEC]` in the subject line.
+1. **GitHub Private Vulnerability Reporting** *(preferred)*: Submit a private advisory directly at [https://github.com/xonoxitron/caplock/security/advisories/new](https://github.com/xonoxitron/caplock/security/advisories/new) (or via the repository's **Security -> Advisories -> Report a vulnerability** workflow).
+2. **Direct Maintainer Contact:** Contact [`@xonoxitron`](https://github.com/xonoxitron) privately via GitHub.
 
 Please include:
 
