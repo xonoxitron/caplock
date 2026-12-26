@@ -671,9 +671,15 @@ fn atomic_saturating_add(counter: &AtomicU64, delta: u64) {
     if delta == 0 {
         return;
     }
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_add(delta))
-    });
+    let mut cur = counter.load(Ordering::Relaxed);
+    while let Err(actual) = counter.compare_exchange_weak(
+        cur,
+        cur.saturating_add(delta),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = actual;
+    }
 }
 
 fn atomic_apply_delta(counter: &AtomicU64, prev: u64, next: u64) {
@@ -681,9 +687,15 @@ fn atomic_apply_delta(counter: &AtomicU64, prev: u64, next: u64) {
         atomic_saturating_add(counter, next - prev);
     } else if prev > next {
         let diff = prev - next;
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(diff))
-        });
+        let mut cur = counter.load(Ordering::Relaxed);
+        while let Err(actual) = counter.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(diff),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
     }
 }
 

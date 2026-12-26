@@ -32,6 +32,20 @@ struct ConcurrentTable {
 }
 
 impl ConcurrentTable {
+    fn cas_increment(counter: &AtomicU32, limit: u32) -> Option<u32> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            let next = cur + 1;
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     fn can_increment(&self, key: [u8; 16], limit: u32, max_tracked: usize) -> bool {
         let guard = self.entries.read().expect("read lock");
         match guard.get(&key) {
@@ -45,12 +59,7 @@ impl ConcurrentTable {
         {
             let guard = self.entries.read().expect("read lock");
             if let Some(counter) = guard.get(&key) {
-                return counter
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        (cur < limit).then_some(cur + 1)
-                    })
-                    .ok()
-                    .map(|prev| prev + 1);
+                return Self::cas_increment(counter, limit);
             }
         }
 
@@ -61,13 +70,7 @@ impl ConcurrentTable {
         // Slow path: insert new key under write lock with exact fail-closed cardinality check.
         let mut guard = self.entries.write().expect("write lock");
         match guard.entry(key) {
-            Entry::Occupied(occ) => occ
-                .get()
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    (cur < limit).then_some(cur + 1)
-                })
-                .ok()
-                .map(|prev| prev + 1),
+            Entry::Occupied(occ) => Self::cas_increment(occ.get(), limit),
             Entry::Vacant(vac) => {
                 if self.tracked.load(Ordering::Acquire) >= max_tracked {
                     return None;

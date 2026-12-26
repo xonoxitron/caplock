@@ -695,25 +695,37 @@ impl SessionCounterStore for DashMapSessionCounters {
         }
         let (map, count) = self.select(kind);
         if let Some(entry) = map.get(&key) {
-            match entry.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur > 0 && cur < limit).then_some(cur.saturating_add(1))
-            }) {
-                Ok(prev) => return Some(prev.saturating_add(1)),
-                // Limit reached -> fail closed immediately without acquiring insert_gate.
-                Err(cur) if cur >= limit => return None,
-                // Entry is being rolled back to 0 -> fall through to `insert_gate` slow path.
-                Err(_) => {}
+            let mut cur = entry.load(Ordering::Acquire);
+            loop {
+                if cur >= limit {
+                    // Limit reached -> fail closed immediately without acquiring insert_gate.
+                    return None;
+                }
+                if cur == 0 {
+                    // Entry is being rolled back to 0 -> fall through to `insert_gate` slow path.
+                    break;
+                }
+                let next = cur.saturating_add(1);
+                match entry.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Some(next),
+                    Err(actual) => cur = actual,
+                }
             }
         }
 
         let _gate = self.insert_gate.lock();
         if let Some(entry) = map.get(&key) {
-            return entry
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    (cur < limit).then_some(cur.saturating_add(1))
-                })
-                .ok()
-                .map(|prev| prev.saturating_add(1));
+            let mut cur = entry.load(Ordering::Acquire);
+            loop {
+                if cur >= limit {
+                    return None;
+                }
+                let next = cur.saturating_add(1);
+                match entry.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Some(next),
+                    Err(actual) => cur = actual,
+                }
+            }
         }
         if count.load(Ordering::Acquire) >= max_tracked_sessions {
             return None;
@@ -727,12 +739,18 @@ impl SessionCounterStore for DashMapSessionCounters {
         let (map, count) = self.select(kind);
         let _gate = self.insert_gate.lock();
         let became_zero = if let Some(entry) = map.get(&key) {
-            entry
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(1))
-                })
-                .ok()
-                .is_some_and(|prev| prev <= 1)
+            let mut cur = entry.load(Ordering::Acquire);
+            loop {
+                match entry.compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(prev) => break prev <= 1,
+                    Err(actual) => cur = actual,
+                }
+            }
         } else {
             false
         };
@@ -741,9 +759,15 @@ impl SessionCounterStore for DashMapSessionCounters {
                 .remove_if(&key, |_, v| v.load(Ordering::Acquire) == 0)
                 .is_some()
         {
-            let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(1))
-            });
+            let mut cur = count.load(Ordering::Acquire);
+            while let Err(actual) = count.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                cur = actual;
+            }
         }
     }
 }
