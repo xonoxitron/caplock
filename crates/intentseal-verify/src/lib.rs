@@ -32,8 +32,8 @@ pub use guards::{
     MIN_OOB_EVIDENCE_HEX_LEN,
 };
 pub use jcs::{
-    canonicalize_jcs, canonicalize_jcs_value, write_jcs_string_into, write_jcs_value_into,
-    MAX_JCS_DEPTH,
+    canonicalize_jcs, canonicalize_jcs_value, write_jcs_string_into, write_jcs_string_to,
+    write_jcs_value_into, write_jcs_value_to, MAX_JCS_DEPTH,
 };
 pub use signing::{
     ed25519_verifying_key_from_seed, encode_ed25519_sig, sign_detached_ed25519_str,

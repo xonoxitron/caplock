@@ -1,6 +1,7 @@
 //! `caplock policy validate` — Offline validation of declarative `caplock.toml` policies
 //! and optional `IntentSeal/v1` (`CAPLOCK_POLICY_UPDATE`) signature verification.
 
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _, Result};
@@ -15,6 +16,7 @@ use crate::crypto::load_pubkey_32;
 use crate::theme::Theme;
 
 #[derive(Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 struct PolicyValidateOutput {
     valid: bool,
     path: String,
@@ -26,6 +28,9 @@ struct PolicyValidateOutput {
     custom_declassifiers_count: usize,
     canaries_count: usize,
     model_pricing_count: usize,
+    velocity_enabled: bool,
+    gossip_sync_enabled: bool,
+    trusted_gossip_peers: usize,
     seal_verified: bool,
     verified_seal_id: Option<String>,
 }
@@ -40,9 +45,18 @@ pub fn run(action: PolicyCommand, theme: Theme) -> Result<()> {
     }
 }
 
+fn read_regular_file_to_string(path: &Path, label: &str) -> Result<String> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("failed reading {label} `{}`", path.display()))?;
+    if !meta.is_file() {
+        bail!("{label} path `{}` must be a regular file", path.display());
+    }
+    std::fs::read_to_string(path)
+        .with_context(|| format!("failed reading {label} `{}`", path.display()))
+}
+
 fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
-    let raw_toml = std::fs::read_to_string(&args.policy)
-        .with_context(|| format!("failed reading policy file `{}`", args.policy.display()))?;
+    let raw_toml = read_regular_file_to_string(&args.policy, "policy file")?;
 
     let compiled = parse_and_compile_policy_toml(&raw_toml)
         .map_err(|e| anyhow::anyhow!("policy validation failed: {e}"))?;
@@ -51,8 +65,7 @@ fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
     let mut verified_seal_id = None;
 
     if let Some(ref seal_path) = args.seal {
-        let seal_raw = std::fs::read_to_string(seal_path)
-            .with_context(|| format!("failed reading policy seal `{}`", seal_path.display()))?;
+        let seal_raw = read_regular_file_to_string(seal_path, "policy seal")?;
         let seal: IntentSealV1 = serde_json::from_str(&seal_raw)
             .with_context(|| format!("invalid IntentSeal/v1 JSON in `{}`", seal_path.display()))?;
 
@@ -101,6 +114,19 @@ fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
         bail!("--pubkey was supplied without --seal <path>");
     }
 
+    let has_velocity_section = compiled.velocity_policy.is_some();
+    let has_gossip_section = compiled.gossip_policy.is_some();
+    let velocity_enabled = compiled.velocity_policy.as_ref().is_some_and(|v| v.enabled);
+    let gossip_sync_enabled = compiled
+        .gossip_policy
+        .as_ref()
+        .and_then(|g| g.enable_sync_endpoints)
+        .unwrap_or(false);
+    let trusted_gossip_peers = compiled
+        .gossip_policy
+        .as_ref()
+        .map_or(0, |g| g.trusted_peer_pubkeys.len());
+
     let output = PolicyValidateOutput {
         valid: true,
         path: args.policy.display().to_string(),
@@ -112,6 +138,9 @@ fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
         custom_declassifiers_count: compiled.custom_declassifiers_count,
         canaries_count: compiled.canaries.len(),
         model_pricing_count: compiled.model_pricing.len(),
+        velocity_enabled,
+        gossip_sync_enabled,
+        trusted_gossip_peers,
         seal_verified,
         verified_seal_id,
     };
@@ -119,32 +148,70 @@ fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
     if theme.json {
         theme.print_json(&output)?;
     } else {
-        theme.banner(
-            "POLICY-AS-CODE VALIDATOR",
-            "Declarative caplock.toml schema, SSRF, taint lattice & IntentSeal/v1 check",
-        );
-        theme.pass(&format!("Policy `{}` is valid", output.path));
-        theme.kv_cyan("Policy Digest", &output.policy_digest);
-        if let Some(ref mode) = output.mode {
-            theme.kv("Proxy Mode", mode);
-        }
-        if let Some(ref spiffe) = output.proxy_spiffe_id {
-            theme.kv_cyan("Proxy SPIFFE ID", spiffe);
-        }
-        theme.kv("Taint Rules", &output.custom_rules_count.to_string());
-        theme.kv(
-            "Declassifiers",
-            &output.custom_declassifiers_count.to_string(),
-        );
-        theme.kv("CHeaT Canaries", &output.canaries_count.to_string());
-        theme.kv("Model Schedules", &output.model_pricing_count.to_string());
-        if output.seal_verified {
-            theme.pass(&format!(
-                "IntentSeal/v1 CAPLOCK_POLICY_UPDATE verified (seal_id={})",
-                output.verified_seal_id.as_deref().unwrap_or("unknown")
-            ));
-        }
+        render_validate_summary(&output, has_velocity_section, has_gossip_section, theme);
     }
 
     Ok(())
+}
+
+fn render_validate_summary(
+    output: &PolicyValidateOutput,
+    has_velocity_section: bool,
+    has_gossip_section: bool,
+    theme: Theme,
+) {
+    theme.banner(
+        "POLICY-AS-CODE VALIDATOR",
+        "Declarative caplock.toml schema, SSRF, taint lattice & IntentSeal/v1 check",
+    );
+    theme.pass(&format!("Policy `{}` is valid", output.path));
+    theme.kv_cyan("Policy Digest", &output.policy_digest);
+    if let Some(ref mode) = output.mode {
+        theme.kv("Proxy Mode", mode);
+    }
+    if let Some(ref spiffe) = output.proxy_spiffe_id {
+        theme.kv_cyan("Proxy SPIFFE ID", spiffe);
+    }
+    theme.kv("Taint Rules", &output.custom_rules_count.to_string());
+    theme.kv(
+        "Declassifiers",
+        &output.custom_declassifiers_count.to_string(),
+    );
+    theme.kv("CHeaT Canaries", &output.canaries_count.to_string());
+    theme.kv("Model Schedules", &output.model_pricing_count.to_string());
+    if has_velocity_section {
+        theme.kv(
+            "Velocity Limiter",
+            if output.velocity_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+        );
+    }
+    if has_gossip_section {
+        theme.kv(
+            "Gossip Sync",
+            &format!(
+                "{} ({} trusted peer{})",
+                if output.gossip_sync_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                output.trusted_gossip_peers,
+                if output.trusted_gossip_peers == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ),
+        );
+    }
+    if output.seal_verified {
+        theme.pass(&format!(
+            "IntentSeal/v1 CAPLOCK_POLICY_UPDATE verified (seal_id={})",
+            output.verified_seal_id.as_deref().unwrap_or("unknown")
+        ));
+    }
 }

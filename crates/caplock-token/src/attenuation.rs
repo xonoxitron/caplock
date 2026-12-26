@@ -8,9 +8,10 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use dashmap::DashMap;
@@ -20,8 +21,8 @@ use parking_lot::Mutex;
 use rand::rngs::OsRng;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
-use siphasher::sip::SipHasher13;
 
+use crate::batch_verify::verify_ed25519_batch_strict;
 use crate::error::TokenError;
 use crate::spiffe::SpiffeId;
 
@@ -109,11 +110,157 @@ impl Hasher for IdentityU64Hasher {
     }
 }
 
-/// Domain separator for raw `Base64URL` header cache entries inside [`CapTokenVerifier`].
-const RAW_CAPCACHE_DOMAIN: &[u8] = b"caplock.raw_capcache.v1\0";
+/// Fast non-cryptographic [`BuildHasher`] used exclusively for trusted, Ed25519-verified caveat
+/// string sets (`len > 8`) inside [`CompiledCapToken`].
+#[derive(Debug, Clone, Default)]
+struct FxBuildHasher;
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+impl FxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            if let Ok(arr) = <&[u8; 8]>::try_from(chunk) {
+                self.add_to_hash(u64::from_ne_bytes(*arr));
+            }
+        }
+        let rem = chunks.remainder();
+        if rem.len() >= 4 {
+            if let Ok(arr) = <&[u8; 4]>::try_from(&rem[..4]) {
+                self.add_to_hash(u64::from(u32::from_ne_bytes(*arr)));
+            }
+            for &b in &rem[4..] {
+                self.add_to_hash(u64::from(b));
+            }
+        } else {
+            for &b in rem {
+                self.add_to_hash(u64::from(b));
+            }
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(u64::try_from(i).unwrap_or(u64::MAX));
+    }
+}
+
+/// Zero-SipHash hybrid string set populated once at [`CompiledCapToken`] compile time.
+///
+/// Uses a contiguous slice with length-first scan for small sets (`len <= 8`, ~8-15 ns, zero
+/// hashing) and an `FxBuildHasher` [`HashSet`] for larger trusted sets (`len > 8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompiledStringSet {
+    Empty,
+    Small(Box<[Box<str>]>),
+    Large(HashSet<Box<str>, FxBuildHasher>),
+}
+
+impl CompiledStringSet {
+    fn from_sorted_iter<I>(iter: I, len: usize) -> Self
+    where
+        I: IntoIterator<Item = Box<str>>,
+    {
+        if len == 0 {
+            Self::Empty
+        } else if len <= 8 {
+            let mut items = Vec::with_capacity(len);
+            items.extend(iter);
+            Self::Small(items.into_boxed_slice())
+        } else {
+            let mut set = HashSet::with_capacity_and_hasher(len, FxBuildHasher);
+            set.extend(iter);
+            Self::Large(set)
+        }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn contains(&self, needle: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Small(items) => {
+                let nlen = needle.len();
+                for item in items {
+                    if item.len() == nlen && item.as_ref() == needle {
+                        return true;
+                    }
+                }
+                false
+            }
+            Self::Large(set) => set.contains(needle),
+        }
+    }
+}
 
 /// Domain separator for structured [`CapToken`] cache entries inside [`CapTokenVerifier`].
 const STRUCT_CAPCACHE_DOMAIN: &[u8] = b"caplock.struct_capcache.v1\0";
+
+/// Number of wait-free L1 front-cache slots in [`CapTokenVerifier`] (power of two).
+const RAW_L1_SLOTS: usize = 16;
+
+/// Odd full-avalanche lane multipliers for the 4-lane universal `u64` raw-header cache hash.
+const HASH_LANE_M0: u64 = 0x9E37_79B1_85EB_CA87;
+const HASH_LANE_M1: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const HASH_LANE_M2: u64 = 0x1656_67B1_9E37_79F9;
+const HASH_LANE_M3: u64 = 0x85EB_CA77_C2B2_AE63;
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn load_4xu64_le(arr: &[u8; 32]) -> [u64; 4] {
+    [
+        u64::from_le_bytes([
+            arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
+        ]),
+        u64::from_le_bytes([
+            arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
+        ]),
+        u64::from_le_bytes([
+            arr[16], arr[17], arr[18], arr[19], arr[20], arr[21], arr[22], arr[23],
+        ]),
+        u64::from_le_bytes([
+            arr[24], arr[25], arr[26], arr[27], arr[28], arr[29], arr[30], arr[31],
+        ]),
+    ]
+}
 
 /// Domain separator for Hop-0 authority blocks in [`CapToken`].
 pub const CAPTOKEN_AUTHORITY_DOMAIN: &[u8] = b"caplock.captoken.authority.v1\0";
@@ -306,9 +453,31 @@ pub struct CompiledCapToken {
     pub forbidden_exact: HashSet<String>,
     /// Pre-split forbidden sink prefixes (the prefix before trailing `*`) for fast slice scanning.
     pub forbidden_prefixes: Box<[String]>,
+    /// Zero-SipHash hybrid allowlist populated at compile time (`None` = unconstrained).
+    allowed_tools_fast: Option<CompiledStringSet>,
+    /// Zero-SipHash hybrid exact forbidden-sink set populated at compile time.
+    forbidden_exact_fast: CompiledStringSet,
 }
 
 impl CompiledCapToken {
+    /// Returns `true` if `target_uri` matches any pre-folded exact or prefix forbidden sink.
+    ///
+    /// Uses the internal zero-SipHash hybrid exact-match fast path plus prefix scan so L7 proxies
+    /// avoid `RandomState` `SipHash` lookups on hot paths.
+    #[must_use]
+    #[inline]
+    pub fn is_target_forbidden(&self, target_uri: &str) -> bool {
+        if self.forbidden_exact_fast.contains(target_uri) {
+            return true;
+        }
+        for prefix in &self.forbidden_prefixes {
+            if target_uri.starts_with(prefix.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Evaluates all pre-folded capability bounds against `query` in a single zero-allocation pass.
     ///
     /// Produces an [`AuthorizationDecision`] identical to cold [`CapToken::verify_and_authorize`].
@@ -322,7 +491,7 @@ impl CompiledCapToken {
         &self,
         query: &AuthorizationQuery<'_>,
     ) -> Result<AuthorizationDecision<'_>, TokenError> {
-        if let Some(ref allowed) = self.allowed_tools {
+        if let Some(ref allowed) = self.allowed_tools_fast {
             if !allowed.contains(query.tool_name) {
                 return Err(TokenError::CaveatDenied(format!(
                     "tool `{}` is not in effective allowed_tools set",
@@ -330,14 +499,14 @@ impl CompiledCapToken {
                 )));
             }
         }
-        if !self.forbidden_exact.is_empty() {
-            if self.forbidden_exact.contains(query.tool_name) {
+        if !self.forbidden_exact_fast.is_empty() {
+            if self.forbidden_exact_fast.contains(query.tool_name) {
                 return Err(TokenError::CaveatDenied(format!(
                     "tool `{}` / target `{}` matched forbidden sink `{}`",
                     query.tool_name, query.target_uri, query.tool_name
                 )));
             }
-            if self.forbidden_exact.contains(query.target_uri) {
+            if self.forbidden_exact_fast.contains(query.target_uri) {
                 return Err(TokenError::CaveatDenied(format!(
                     "tool `{}` / target `{}` matched forbidden sink `{}`",
                     query.tool_name, query.target_uri, query.target_uri
@@ -702,12 +871,31 @@ impl CapToken {
         })?;
         let auth_digest = hash_authority_payload(&self.authority);
         let auth_sig = Signature::from_bytes(&self.authority.sig);
-        root_vk
-            .verify_strict(&auth_digest, &auth_sig)
-            .map_err(|_| {
-                TokenError::InvalidCapTokenChain("authority Ed25519 signature invalid".to_string())
-            })?;
 
+        // Single-block fast path: direct strict verify with zero batch overhead.
+        if self.blocks.is_empty() {
+            root_vk
+                .verify_strict(&auth_digest, &auth_sig)
+                .map_err(|_| {
+                    TokenError::InvalidCapTokenChain(
+                        "authority Ed25519 signature invalid".to_string(),
+                    )
+                })?;
+            return Ok(if COMPUTE_IBCT {
+                let mut h = blake3::Hasher::new();
+                h.update(&auth_digest);
+                h.update(&self.authority.sig);
+                format!("blake3:{}", hex::encode(h.finalize().as_bytes()))
+            } else {
+                String::new()
+            });
+        }
+
+        // Multi-hop path: validate ALL structural invariants first, then verify all
+        // `1 + self.blocks.len()` block signatures in one strict cofactorless batch call.
+        let total = self.blocks.len().checked_add(1).ok_or_else(|| {
+            TokenError::InvalidCapTokenChain("delegation chain overflow".to_string())
+        })?;
         let mut ibct_hasher = if COMPUTE_IBCT {
             let mut h = blake3::Hasher::new();
             h.update(&auth_digest);
@@ -717,12 +905,43 @@ impl CapToken {
             None
         };
 
-        let mut prev_digest = if self.blocks.is_empty() {
-            [0u8; 32]
+        if total <= 8 {
+            self.verify_multihop_batch_stack(
+                total,
+                auth_digest,
+                auth_sig,
+                root_vk,
+                &mut ibct_hasher,
+            )?;
         } else {
-            hash_digest_with_sig(&auth_digest, &self.authority.sig)
-        };
+            self.verify_multihop_batch_heap(
+                total,
+                auth_digest,
+                auth_sig,
+                root_vk,
+                &mut ibct_hasher,
+            )?;
+        }
+
+        Ok(ibct_hasher.map_or_else(String::new, |h| {
+            format!("blake3:{}", hex::encode(h.finalize().as_bytes()))
+        }))
+    }
+
+    fn verify_multihop_batch_stack(
+        &self,
+        total: usize,
+        auth_digest: [u8; 32],
+        auth_sig: Signature,
+        root_vk: VerifyingKey,
+        ibct_hasher: &mut Option<blake3::Hasher>,
+    ) -> Result<(), TokenError> {
+        let mut prev_digest = hash_digest_with_sig(&auth_digest, &self.authority.sig);
         let mut expected_signer_key = self.authority.next_key;
+        let mut digests = [[0_u8; 32]; 8];
+        let mut sigs = [auth_sig; 8];
+        let mut vks = [root_vk; 8];
+        digests[0] = auth_digest;
 
         for (idx, blk) in self.blocks.iter().enumerate() {
             let expected_hop = idx
@@ -731,63 +950,99 @@ impl CapToken {
                 .ok_or_else(|| {
                     TokenError::InvalidCapTokenChain("delegation chain overflow".to_string())
                 })?;
-            if blk.hop_index != expected_hop {
-                return Err(TokenError::InvalidCapTokenChain(format!(
-                    "expected hop_index {expected_hop}, got {}",
-                    blk.hop_index
-                )));
-            }
-            if blk.prev_block_digest != prev_digest {
-                return Err(TokenError::InvalidCapTokenChain(format!(
-                    "broken BLAKE3 block link at hop {expected_hop}"
-                )));
-            }
-            if expected_signer_key == [0u8; 32] {
-                return Err(TokenError::InvalidCapTokenChain(format!(
-                    "hop {expected_hop} follows a sealed block"
-                )));
-            }
-            let hop_vk = VerifyingKey::from_bytes(&expected_signer_key).map_err(|_| {
-                TokenError::InvalidCapTokenChain(format!("invalid next_key at hop {expected_hop}"))
-            })?;
-            let blk_digest = hash_attenuation_payload(blk);
-            let blk_sig = Signature::from_bytes(&blk.sig);
-            hop_vk.verify_strict(&blk_digest, &blk_sig).map_err(|_| {
-                TokenError::InvalidCapTokenChain(format!(
-                    "invalid Ed25519 signature at hop {expected_hop}"
-                ))
-            })?;
-
-            if let Some(ref mut h) = ibct_hasher {
+            let (blk_digest, hop_vk) =
+                validate_hop_structure(blk, expected_hop, &prev_digest, &expected_signer_key)?;
+            if let Some(ref mut h) = *ibct_hasher {
                 h.update(&blk_digest);
                 h.update(&blk.sig);
             }
-
             if idx + 1 < self.blocks.len() {
                 prev_digest = hash_digest_with_sig(&blk_digest, &blk.sig);
             }
             expected_signer_key = blk.next_key;
+            digests[idx + 1] = blk_digest;
+            sigs[idx + 1] = Signature::from_bytes(&blk.sig);
+            vks[idx + 1] = hop_vk;
         }
 
-        Ok(ibct_hasher.map_or_else(String::new, |h| {
-            format!("blake3:{}", hex::encode(h.finalize().as_bytes()))
-        }))
+        let mut msg_refs: [&[u8]; 8] = [&[]; 8];
+        for (slot, digest) in msg_refs.iter_mut().zip(digests.iter()).take(total) {
+            *slot = digest.as_slice();
+        }
+        verify_ed25519_batch_strict(&msg_refs[..total], &sigs[..total], &vks[..total])
+            .map_err(map_chain_batch_verify_error)
+    }
+
+    fn verify_multihop_batch_heap(
+        &self,
+        total: usize,
+        auth_digest: [u8; 32],
+        auth_sig: Signature,
+        root_vk: VerifyingKey,
+        ibct_hasher: &mut Option<blake3::Hasher>,
+    ) -> Result<(), TokenError> {
+        let mut prev_digest = hash_digest_with_sig(&auth_digest, &self.authority.sig);
+        let mut expected_signer_key = self.authority.next_key;
+        let mut digests = Vec::with_capacity(total);
+        let mut sigs = Vec::with_capacity(total);
+        let mut vks = Vec::with_capacity(total);
+        digests.push(auth_digest);
+        sigs.push(auth_sig);
+        vks.push(root_vk);
+
+        for (idx, blk) in self.blocks.iter().enumerate() {
+            let expected_hop = idx
+                .checked_add(1)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    TokenError::InvalidCapTokenChain("delegation chain overflow".to_string())
+                })?;
+            let (blk_digest, hop_vk) =
+                validate_hop_structure(blk, expected_hop, &prev_digest, &expected_signer_key)?;
+            if let Some(ref mut h) = *ibct_hasher {
+                h.update(&blk_digest);
+                h.update(&blk.sig);
+            }
+            if idx + 1 < self.blocks.len() {
+                prev_digest = hash_digest_with_sig(&blk_digest, &blk.sig);
+            }
+            expected_signer_key = blk.next_key;
+            digests.push(blk_digest);
+            sigs.push(Signature::from_bytes(&blk.sig));
+            vks.push(hop_vk);
+        }
+
+        let msg_refs: Vec<&[u8]> = digests.iter().map(<[u8; 32]>::as_slice).collect();
+        verify_ed25519_batch_strict(&msg_refs, &sigs, &vks).map_err(map_chain_batch_verify_error)
     }
 
     fn compile_verified(&self, ibct_digest: String) -> Result<CompiledCapToken, TokenError> {
         let eff = self.fold_effective_caveats()?;
-        let allowed_tools = eff
-            .allowed_tools
-            .map(|set| set.into_iter().collect::<HashSet<String>>());
+        let (allowed_tools, allowed_tools_fast) = match eff.allowed_tools {
+            Some(set) => {
+                let fast = CompiledStringSet::from_sorted_iter(
+                    set.iter().map(|s| Box::<str>::from(s.as_str())),
+                    set.len(),
+                );
+                let compat: HashSet<String> = set.into_iter().collect();
+                (Some(compat), Some(fast))
+            }
+            None => (None, None),
+        };
+        let mut forbidden_exact_sorted: Vec<Box<str>> = Vec::new();
         let mut forbidden_exact = HashSet::new();
         let mut forbidden_prefixes_vec = Vec::new();
         for sink in eff.forbidden_sinks {
             if let Some(prefix) = sink.strip_suffix('*') {
                 forbidden_prefixes_vec.push(prefix.to_string());
             } else {
+                forbidden_exact_sorted.push(Box::<str>::from(sink.as_str()));
                 forbidden_exact.insert(sink);
             }
         }
+        let exact_len = forbidden_exact_sorted.len();
+        let forbidden_exact_fast =
+            CompiledStringSet::from_sorted_iter(forbidden_exact_sorted, exact_len);
         Ok(CompiledCapToken {
             token_id: Arc::from(self.authority.token_id.as_str()),
             sub: Arc::from(self.authority.sub.as_str()),
@@ -806,6 +1061,8 @@ impl CapToken {
             allowed_tools,
             forbidden_exact,
             forbidden_prefixes: forbidden_prefixes_vec.into_boxed_slice(),
+            allowed_tools_fast,
+            forbidden_exact_fast,
         })
     }
 
@@ -1410,6 +1667,51 @@ fn hash_attenuation_payload(blk: &AttenuationBlock) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+fn validate_hop_structure(
+    blk: &AttenuationBlock,
+    expected_hop: u32,
+    prev_digest: &[u8; 32],
+    expected_signer_key: &[u8; 32],
+) -> Result<([u8; 32], VerifyingKey), TokenError> {
+    if blk.hop_index != expected_hop {
+        return Err(TokenError::InvalidCapTokenChain(format!(
+            "expected hop_index {expected_hop}, got {}",
+            blk.hop_index
+        )));
+    }
+    if blk.prev_block_digest != *prev_digest {
+        return Err(TokenError::InvalidCapTokenChain(format!(
+            "broken BLAKE3 block link at hop {expected_hop}"
+        )));
+    }
+    if *expected_signer_key == [0u8; 32] {
+        return Err(TokenError::InvalidCapTokenChain(format!(
+            "hop {expected_hop} follows a sealed block"
+        )));
+    }
+    let hop_vk = VerifyingKey::from_bytes(expected_signer_key).map_err(|_| {
+        TokenError::InvalidCapTokenChain(format!("invalid next_key at hop {expected_hop}"))
+    })?;
+    Ok((hash_attenuation_payload(blk), hop_vk))
+}
+
+fn map_chain_batch_verify_error(fail_idx: usize) -> TokenError {
+    if fail_idx == 0 {
+        TokenError::InvalidCapTokenChain("authority Ed25519 signature invalid".to_string())
+    } else {
+        TokenError::InvalidCapTokenChain(format!("invalid Ed25519 signature at hop {fail_idx}"))
+    }
+}
+
+#[derive(Debug)]
+struct RawL1Entry {
+    slot: u64,
+    epoch: u64,
+    root_key: [u8; 32],
+    raw_token: Arc<str>,
+    compiled: Arc<CompiledCapToken>,
+}
+
 #[derive(Debug, Clone)]
 enum CapCacheEntry {
     Raw {
@@ -1425,13 +1727,14 @@ enum CapCacheEntry {
 
 /// High-throughput offline [`CapToken`] verifier for L7 proxies (`caplock-proxy`).
 ///
-/// Stores pre-verified, pre-folded [`CompiledCapToken`] records inside a two-generation bounded
-/// cache (`current` + `previous` [`DashMap`]s) that rotates smoothly at `max_cached_chains / 2`
-/// and promotes warm hits from `previous` into `current` for zero thundering-herd eviction cliffs.
+/// Stores pre-verified, pre-folded [`CompiledCapToken`] records inside a 16-slot wait-free
+/// [`ArcSwapOption`] L1 front-cache backed by a two-generation bounded cache (`current` +
+/// `previous` [`DashMap`]s) that rotates smoothly at `max_cached_chains / 2` and promotes warm
+/// hits from `previous` into `current` for zero thundering-herd eviction cliffs.
 ///
-/// Raw header lookups index the cache with a per-instance `OsRng`-seeded `SipHash-1-3` PRF and
-/// verify **exact byte-for-byte equality** on `(root_verifying_key, raw_base64url)`, combining
-/// `HashDoS` resistance with zero collision risk and sub-microsecond hot verification.
+/// Raw header lookups index the cache with a per-instance `OsRng`-seeded 4-lane universal `u64`
+/// block hash and verify **exact byte-for-byte equality** on `(root_verifying_key, raw_base64url)`,
+/// combining `HashDoS` resistance with zero collision risk and sub-microsecond hot verification.
 ///
 /// Live Datalog caveats (`tool_name`, `target_uri`, `now_unix_sec`, `requested_spend_microusd`,
 /// `agent_checksum`, `context_class`) are ALWAYS evaluated fresh on every request via
@@ -1439,10 +1742,10 @@ enum CapCacheEntry {
 #[derive(Debug)]
 pub struct CapTokenVerifier {
     max_cached_chains: usize,
-    raw_hash_k0: u64,
-    raw_hash_k1: u64,
+    raw_hash_seed: [u64; 4],
+    l1_raw: [ArcSwapOption<RawL1Entry>; RAW_L1_SLOTS],
     generations: [DashMap<u64, CapCacheEntry, IdentityU64BuildHasher>; 2],
-    active_gen: AtomicUsize,
+    active_gen: AtomicU64,
     rotate_gate: Mutex<()>,
 }
 
@@ -1464,25 +1767,30 @@ impl CapTokenVerifier {
     #[must_use]
     pub fn with_capacity(max_cached_chains: usize) -> Self {
         let mut rng = OsRng;
-        let raw_hash_k0 = rng.next_u64();
-        let raw_hash_k1 = rng.next_u64();
+        let raw_hash_seed = [
+            rng.next_u64(),
+            rng.next_u64(),
+            rng.next_u64(),
+            rng.next_u64(),
+        ];
         Self {
             max_cached_chains: max_cached_chains.max(1),
-            raw_hash_k0,
-            raw_hash_k1,
+            raw_hash_seed,
+            l1_raw: core::array::from_fn(|_| ArcSwapOption::empty()),
             generations: [
                 DashMap::with_hasher(IdentityU64BuildHasher),
                 DashMap::with_hasher(IdentityU64BuildHasher),
             ],
-            active_gen: AtomicUsize::new(0),
+            active_gen: AtomicU64::new(0),
             rotate_gate: Mutex::new(()),
         }
     }
 
     /// Raw-wire fast path for L7 proxies: verifies and compiles a `Base64URL`-encoded
-    /// `X-Caplock-Token` header, caching the pre-folded [`CompiledCapToken`] under a per-instance
-    /// `OsRng`-seeded `SipHash-1-3` slot verified by exact `(root_verifying_key, raw_base64url)`
-    /// byte equality.
+    /// `X-Caplock-Token` header, caching the pre-folded [`CompiledCapToken`] in a 16-slot
+    /// wait-free L1 front-cache backed by a two-generation [`DashMap`], indexed by a per-instance
+    /// `OsRng`-seeded 4-lane universal `u64` block hash and verified by exact
+    /// `(root_verifying_key, raw_base64url)` byte equality.
     ///
     /// On cache hit, returns `Arc::clone` immediately with zero `Base64URL` decoding, zero JSON
     /// parsing, zero Ed25519 verification, and zero caveat folding.
@@ -1496,19 +1804,41 @@ impl CapTokenVerifier {
         root_verifying_key: &[u8; 32],
     ) -> Result<Arc<CompiledCapToken>, TokenError> {
         let slot = self.raw_header_cache_slot(raw_base64url, root_verifying_key);
-        if let Some(cached) = self.lookup_raw_cached(slot, raw_base64url, root_verifying_key) {
+        let cur_epoch = self.active_gen.load(Ordering::Acquire);
+        let l1_idx = usize::try_from(slot & 15).unwrap_or(0);
+        if let Some(entry) = self.l1_raw[l1_idx].load().as_deref() {
+            if entry.epoch == cur_epoch
+                && entry.slot == slot
+                && entry.root_key == *root_verifying_key
+                && entry.raw_token.as_ref() == raw_base64url
+            {
+                return Ok(Arc::clone(&entry.compiled));
+            }
+        }
+        if let Some(cached) =
+            self.lookup_raw_cached(slot, l1_idx, raw_base64url, root_verifying_key)
+        {
             return Ok(cached);
         }
         let token = CapToken::decode_base64url(raw_base64url)?;
         let ibct_digest = token.verify_signatures_and_links_with_ibct(root_verifying_key)?;
         let compiled = Arc::new(token.compile_verified(ibct_digest)?);
-        self.insert_cached(
+        let raw_token: Arc<str> = Arc::from(raw_base64url);
+        let inserted_epoch = self.insert_cached(
             slot,
             CapCacheEntry::Raw {
                 root_key: *root_verifying_key,
-                raw_token: Arc::from(raw_base64url),
+                raw_token: Arc::clone(&raw_token),
                 compiled: Arc::clone(&compiled),
             },
+        );
+        self.populate_l1(
+            l1_idx,
+            slot,
+            inserted_epoch,
+            root_verifying_key,
+            raw_token,
+            Arc::clone(&compiled),
         );
         Ok(compiled)
     }
@@ -1531,7 +1861,7 @@ impl CapTokenVerifier {
         } else {
             let ibct_digest = token.verify_signatures_and_links_with_ibct(root_verifying_key)?;
             let compiled = Arc::new(token.compile_verified(ibct_digest)?);
-            self.insert_cached(
+            let _ = self.insert_cached(
                 slot,
                 CapCacheEntry::Structured {
                     digest,
@@ -1574,34 +1904,105 @@ impl CapTokenVerifier {
     /// Returns `(current_generation_len, previous_generation_len)` for observability and testing.
     #[must_use]
     pub fn generation_counts(&self) -> (usize, usize) {
-        let cur = self.active_gen.load(Ordering::Acquire) & 1;
+        let cur = usize::try_from(self.active_gen.load(Ordering::Acquire) & 1).unwrap_or(0);
         (self.generations[cur].len(), self.generations[cur ^ 1].len())
     }
 
     #[inline]
     fn raw_header_cache_slot(&self, raw_base64url: &str, root_verifying_key: &[u8; 32]) -> u64 {
-        let mut h = SipHasher13::new_with_keys(self.raw_hash_k0, self.raw_hash_k1);
-        h.write(RAW_CAPCACHE_DOMAIN);
-        h.write(root_verifying_key);
-        h.write(raw_base64url.as_bytes());
-        h.finish()
+        let bytes = raw_base64url.as_bytes();
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let [k0, k1, k2, k3] = load_4xu64_le(root_verifying_key);
+
+        let mut s0 = splitmix64(self.raw_hash_seed[0] ^ k0 ^ len);
+        let mut s1 = splitmix64(self.raw_hash_seed[1] ^ k1);
+        let mut s2 = splitmix64(self.raw_hash_seed[2] ^ k2);
+        let mut s3 = splitmix64(self.raw_hash_seed[3] ^ k3);
+
+        let mut chunks = bytes.chunks_exact(32);
+        for chunk in &mut chunks {
+            if let Ok(arr) = <&[u8; 32]>::try_from(chunk) {
+                let [w0, w1, w2, w3] = load_4xu64_le(arr);
+                s0 = (s0 ^ w0).wrapping_mul(HASH_LANE_M0).rotate_left(31);
+                s1 = (s1 ^ w1).wrapping_mul(HASH_LANE_M1).rotate_left(29);
+                s2 = (s2 ^ w2).wrapping_mul(HASH_LANE_M2).rotate_left(27);
+                s3 = (s3 ^ w3).wrapping_mul(HASH_LANE_M3).rotate_left(23);
+            }
+        }
+
+        let rem = chunks.remainder();
+        let mut rem_chunks = rem.chunks_exact(8);
+        if let Some(c) = rem_chunks.next() {
+            if let Ok(arr) = <&[u8; 8]>::try_from(c) {
+                s0 = (s0 ^ u64::from_le_bytes(*arr))
+                    .wrapping_mul(HASH_LANE_M0)
+                    .rotate_left(31);
+            }
+        }
+        if let Some(c) = rem_chunks.next() {
+            if let Ok(arr) = <&[u8; 8]>::try_from(c) {
+                s1 = (s1 ^ u64::from_le_bytes(*arr))
+                    .wrapping_mul(HASH_LANE_M1)
+                    .rotate_left(29);
+            }
+        }
+        if let Some(c) = rem_chunks.next() {
+            if let Ok(arr) = <&[u8; 8]>::try_from(c) {
+                s2 = (s2 ^ u64::from_le_bytes(*arr))
+                    .wrapping_mul(HASH_LANE_M2)
+                    .rotate_left(27);
+            }
+        }
+        let tail = rem_chunks.remainder();
+        if !tail.is_empty() {
+            let mut tail_buf = [0_u8; 8];
+            tail_buf[..tail.len()].copy_from_slice(tail);
+            let tw = u64::from_le_bytes(tail_buf);
+            s3 = (s3 ^ tw).wrapping_mul(HASH_LANE_M3).rotate_left(23);
+        }
+
+        let folded = splitmix64(s0 ^ s1.rotate_left(17))
+            ^ splitmix64(s2.rotate_left(33) ^ s3.rotate_left(49))
+            ^ len.wrapping_mul(HASH_LANE_M0);
+        splitmix64(folded)
     }
 
     #[inline]
     fn structured_cache_slot(&self, digest: &[u8; 32]) -> u64 {
         let mut lo = [0_u8; 8];
         lo.copy_from_slice(&digest[..8]);
-        u64::from_le_bytes(lo) ^ self.raw_hash_k0
+        u64::from_le_bytes(lo) ^ self.raw_hash_seed[0]
+    }
+
+    #[inline]
+    fn populate_l1(
+        &self,
+        l1_idx: usize,
+        slot: u64,
+        epoch: u64,
+        root_verifying_key: &[u8; 32],
+        raw_token: Arc<str>,
+        compiled: Arc<CompiledCapToken>,
+    ) {
+        self.l1_raw[l1_idx].store(Some(Arc::new(RawL1Entry {
+            slot,
+            epoch,
+            root_key: *root_verifying_key,
+            raw_token,
+            compiled,
+        })));
     }
 
     fn lookup_raw_cached(
         &self,
         slot: u64,
+        l1_idx: usize,
         raw_base64url: &str,
         root_verifying_key: &[u8; 32],
     ) -> Option<Arc<CompiledCapToken>> {
-        let cur_idx = self.active_gen.load(Ordering::Acquire) & 1;
-        if let Some(entry) = self.generations[cur_idx].get(&slot) {
+        let cur_epoch = self.active_gen.load(Ordering::Acquire);
+        let cur_idx = usize::try_from(cur_epoch & 1).unwrap_or(0);
+        let cur_hit = self.generations[cur_idx].get(&slot).and_then(|entry| {
             if let CapCacheEntry::Raw {
                 root_key,
                 raw_token,
@@ -1609,9 +2010,21 @@ impl CapTokenVerifier {
             } = entry.value()
             {
                 if root_key == root_verifying_key && raw_token.as_ref() == raw_base64url {
-                    return Some(Arc::clone(compiled));
+                    return Some((Arc::clone(raw_token), Arc::clone(compiled)));
                 }
             }
+            None
+        });
+        if let Some((raw_token, compiled)) = cur_hit {
+            self.populate_l1(
+                l1_idx,
+                slot,
+                cur_epoch,
+                root_verifying_key,
+                raw_token,
+                Arc::clone(&compiled),
+            );
+            return Some(compiled);
         }
         if self.max_cached_chains < 2 {
             return None;
@@ -1632,13 +2045,21 @@ impl CapTokenVerifier {
             None
         });
         if let Some((raw_token, compiled)) = promoted {
-            self.insert_cached(
+            let inserted_epoch = self.insert_cached(
                 slot,
                 CapCacheEntry::Raw {
                     root_key: *root_verifying_key,
-                    raw_token,
+                    raw_token: Arc::clone(&raw_token),
                     compiled: Arc::clone(&compiled),
                 },
+            );
+            self.populate_l1(
+                l1_idx,
+                slot,
+                inserted_epoch,
+                root_verifying_key,
+                raw_token,
+                Arc::clone(&compiled),
             );
             return Some(compiled);
         }
@@ -1650,7 +2071,7 @@ impl CapTokenVerifier {
         slot: u64,
         digest: &[u8; 32],
     ) -> Option<Arc<CompiledCapToken>> {
-        let cur_idx = self.active_gen.load(Ordering::Acquire) & 1;
+        let cur_idx = usize::try_from(self.active_gen.load(Ordering::Acquire) & 1).unwrap_or(0);
         if let Some(entry) = self.generations[cur_idx].get(&slot) {
             if let CapCacheEntry::Structured {
                 digest: stored,
@@ -1679,7 +2100,7 @@ impl CapTokenVerifier {
             None
         });
         if let Some(compiled) = promoted {
-            self.insert_cached(
+            let _ = self.insert_cached(
                 slot,
                 CapCacheEntry::Structured {
                     digest: *digest,
@@ -1691,32 +2112,41 @@ impl CapTokenVerifier {
         None
     }
 
-    fn insert_cached(&self, slot: u64, entry: CapCacheEntry) {
+    fn insert_cached(&self, slot: u64, entry: CapCacheEntry) -> u64 {
         if self.max_cached_chains < 2 {
             let _gate = self.rotate_gate.lock();
-            let cur_idx = self.active_gen.load(Ordering::Acquire) & 1;
+            let mut cur_epoch = self.active_gen.load(Ordering::Acquire);
+            let cur_idx = usize::try_from(cur_epoch & 1).unwrap_or(0);
             if self.generations[cur_idx].len() >= self.max_cached_chains {
                 self.generations[cur_idx].clear();
+                // Advance epoch by 2 so `cur_idx` stays unchanged while invalidating all L1 slots.
+                cur_epoch = cur_epoch.wrapping_add(2);
+                self.active_gen.store(cur_epoch, Ordering::Release);
             }
             self.generations[cur_idx].insert(slot, entry);
-            return;
+            return cur_epoch;
         }
 
         let gen_limit = self.max_cached_chains / 2;
-        let cur_idx = self.active_gen.load(Ordering::Acquire) & 1;
+        let cur_epoch = self.active_gen.load(Ordering::Acquire);
+        let cur_idx = usize::try_from(cur_epoch & 1).unwrap_or(0);
         if self.generations[cur_idx].len() >= gen_limit {
             let _gate = self.rotate_gate.lock();
-            let active = self.active_gen.load(Ordering::Acquire) & 1;
+            let mut active_epoch = self.active_gen.load(Ordering::Acquire);
+            let active = usize::try_from(active_epoch & 1).unwrap_or(0);
             if self.generations[active].len() >= gen_limit {
-                let next = active ^ 1;
+                let next_epoch = active_epoch.wrapping_add(1);
+                let next = usize::try_from(next_epoch & 1).unwrap_or(0);
                 self.generations[next].clear();
-                self.active_gen.store(next, Ordering::Release);
+                self.active_gen.store(next_epoch, Ordering::Release);
+                active_epoch = next_epoch;
             }
-            let target = self.active_gen.load(Ordering::Acquire) & 1;
+            let target = usize::try_from(active_epoch & 1).unwrap_or(0);
             self.generations[target].insert(slot, entry);
-            return;
+            return active_epoch;
         }
         self.generations[cur_idx].insert(slot, entry);
+        cur_epoch
     }
 }
 

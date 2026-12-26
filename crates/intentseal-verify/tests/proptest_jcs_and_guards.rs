@@ -3,8 +3,8 @@
 use core::fmt::Write as _;
 use intentseal_verify::{
     canonicalize_jcs, canonicalize_jcs_value, parse_oob_attestation, validate_oob_attestation,
-    write_jcs_string_into, write_jcs_value_into, IntentSealError, JcsError, PromptRateGuard,
-    DEFAULT_PROMPT_WINDOW_SECS, MAX_JCS_DEPTH, MAX_WEEKLY_PROMPTS_PER_USER,
+    write_jcs_string_into, write_jcs_value_into, write_jcs_value_to, IntentSealError, JcsError,
+    PromptRateGuard, DEFAULT_PROMPT_WINDOW_SECS, MAX_JCS_DEPTH, MAX_WEEKLY_PROMPTS_PER_USER,
 };
 use proptest::prelude::*;
 use serde_json::{Map, Number, Value};
@@ -261,4 +261,156 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn prop_jcs_stack_vs_heap_sort_parity_across_boundaries(
+        entries in prop::collection::btree_map(
+            prop::collection::vec(
+                prop_oneof![
+                    prop::char::range('a', 'z'),
+                    Just('\u{00E9}'),
+                    Just('\u{D7FF}'),
+                    Just('\u{E000}'),
+                    Just('\u{10000}'),
+                    Just('\u{1F600}'),
+                ],
+                1..5,
+            ).prop_map(|chars| chars.into_iter().collect::<String>()),
+            arb_json_leaf(),
+            0..=32,
+        )
+    ) {
+        let mut map = Map::new();
+        for (k, v) in &entries {
+            map.insert(k.clone(), v.clone());
+        }
+        let val = Value::Object(map);
+        let fast = canonicalize_jcs_value(&val).expect("fast jcs");
+        let oracle = naive_oracle_jcs(&val);
+        prop_assert_eq!(fast, oracle);
+    }
+
+    #[test]
+    fn prop_jcs_nested_small_and_large_objects_parity(
+        outer in prop::collection::btree_map("[a-z\u{E000}\u{1F600}]{1,4}", arb_json_value(), 0..20)
+    ) {
+        let mut map = Map::new();
+        for (k, v) in outer {
+            map.insert(k, v);
+        }
+        let val = Value::Object(map);
+        prop_assert_eq!(canonicalize_jcs_value(&val).expect("nested jcs"), naive_oracle_jcs(&val));
+    }
+
+    #[test]
+    fn prop_write_jcs_value_to_matches_canonicalize_jcs_value(val in arb_json_value()) {
+        struct CountingSink {
+            buf: String,
+            chunks: usize,
+        }
+        impl core::fmt::Write for CountingSink {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                self.chunks += 1;
+                self.buf.push_str(s);
+                Ok(())
+            }
+        }
+        let expected = canonicalize_jcs_value(&val).expect("canonicalize");
+        let mut sink = CountingSink {
+            buf: String::new(),
+            chunks: 0,
+        };
+        write_jcs_value_to(&val, &mut sink).expect("write_jcs_value_to");
+        prop_assert_eq!(sink.buf, expected);
+        prop_assert!(sink.chunks > 0);
+    }
+}
+
+fn naive_oracle_jcs(val: &Value) -> String {
+    let mut out = String::new();
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                let _ = write!(out, "{i}");
+            } else if let Some(u) = n.as_u64() {
+                let _ = write!(out, "{u}");
+            } else if let Some(f) = n.as_f64() {
+                if f == 0.0 {
+                    out.push('0');
+                } else {
+                    let mut buf = ryu_js::Buffer::new();
+                    out.push_str(buf.format_finite(f));
+                }
+            }
+        }
+        Value::String(s) => naive_write_jcs_string(s, &mut out),
+        Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&naive_oracle_jcs(item));
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                naive_write_jcs_string(k, &mut out);
+                out.push(':');
+                out.push_str(&naive_oracle_jcs(v));
+            }
+            out.push('}');
+        }
+    }
+    out
+}
+
+#[test]
+fn jcs_boundary_key_counts_0_1_15_16_17_32_with_surrogates() {
+    for count in [0_usize, 1, 15, 16, 17, 32] {
+        let mut map = Map::new();
+        for idx in 0..count {
+            let key = if idx % 3 == 0 {
+                format!("\u{E000}_{idx:02}")
+            } else if idx % 3 == 1 {
+                format!("\u{1F600}_{idx:02}")
+            } else {
+                format!("ascii_{idx:02}")
+            };
+            map.insert(key, Value::Number(Number::from(idx as u64)));
+        }
+        let val = Value::Object(map);
+        let fast = canonicalize_jcs_value(&val).expect("boundary jcs");
+        assert_eq!(fast, naive_oracle_jcs(&val), "mismatch at count={count}");
+    }
+}
+
+#[test]
+fn jcs_write_to_propagates_writer_error() {
+    struct FailAfter {
+        remaining: usize,
+    }
+    impl core::fmt::Write for FailAfter {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            if s.len() > self.remaining {
+                return Err(core::fmt::Error);
+            }
+            self.remaining -= s.len();
+            Ok(())
+        }
+    }
+
+    let val = serde_json::json!({"alpha": 1, "beta": "hello", "gamma": [true, false]});
+    let mut sink = FailAfter { remaining: 8 };
+    let err = write_jcs_value_to(&val, &mut sink).expect_err("must propagate fmt::Error");
+    assert!(matches!(err, JcsError::Serialize));
 }

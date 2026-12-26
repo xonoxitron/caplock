@@ -21,8 +21,17 @@ pub const LATENCY_BUCKET_BOUNDS_US: [u64; 12] = [
 const NUM_ROUTES: usize = 5;
 const NUM_STATUS_CLASSES: usize = 3;
 const NUM_DECISIONS: usize = 3;
-const NUM_REASONS: usize = 31;
+const NUM_REASONS: usize = 32;
 const NUM_LATENCY_SLOTS: usize = LATENCY_BUCKET_BOUNDS_US.len() + 1;
+const BAD_REQUEST_REASON_INDEX: usize = 24;
+
+const VELOCITY_TRIP_LABELS: [(&str, &str); 4] = [
+    ("agent", "requests"),
+    ("agent", "spend"),
+    ("tenant", "requests"),
+    ("tenant", "spend"),
+];
+const EPOCH_SYNC_OUTCOME_LABELS: [&str; 3] = ["applied", "duplicate", "rejected"];
 
 const ROUTE_LABELS: [&str; NUM_ROUTES] = ["mcp", "llm", "api", "forward", "uds"];
 const STATUS_LABELS: [&str; NUM_STATUS_CLASSES] = ["2xx", "4xx", "5xx"];
@@ -59,6 +68,7 @@ const REASON_LABELS: [&str; NUM_REASONS] = [
     "CRYPTO_ERROR",
     "UDS_ERROR",
     "IO_ERROR",
+    "VELOCITY_LIMIT_EXCEEDED",
 ];
 
 /// Lock-free atomic Prometheus metrics registry embedded in [`crate::ProxyState`].
@@ -71,6 +81,8 @@ pub struct ProxyMetrics {
     latency_count: AtomicU64,
     policy_reload_epoch: AtomicU64,
     sse_streams_active: AtomicU64,
+    velocity_trips: [AtomicU64; 4],
+    epoch_sync_frames: [AtomicU64; 3],
 }
 
 impl Default for ProxyMetrics {
@@ -91,6 +103,29 @@ impl ProxyMetrics {
             latency_count: AtomicU64::new(0),
             policy_reload_epoch: AtomicU64::new(0),
             sse_streams_active: AtomicU64::new(0),
+            velocity_trips: std::array::from_fn(|_| AtomicU64::new(0)),
+            epoch_sync_frames: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    /// Records a single velocity circuit-breaker trip for `(scope, kind)` where `scope` is
+    /// `"agent"` or `"tenant"` and `kind` is `"requests"` or `"spend"`.
+    pub fn record_velocity_trip(&self, scope: &str, kind: &str) {
+        let scope_idx = usize::from(scope == "tenant");
+        let kind_idx = usize::from(kind == "spend");
+        self.velocity_trips[scope_idx * 2 + kind_idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records counts of signed `EpochRevocationFrame/v1` gossip sync frames processed by outcome.
+    pub fn record_epoch_sync_frames(&self, applied: u64, duplicate: u64, rejected: u64) {
+        if applied > 0 {
+            self.epoch_sync_frames[0].fetch_add(applied, Ordering::Relaxed);
+        }
+        if duplicate > 0 {
+            self.epoch_sync_frames[1].fetch_add(duplicate, Ordering::Relaxed);
+        }
+        if rejected > 0 {
+            self.epoch_sync_frames[2].fetch_add(rejected, Ordering::Relaxed);
         }
     }
 
@@ -156,6 +191,7 @@ impl ProxyMetrics {
 
     /// Renders all CAPLOCK metrics in strict Prometheus Text Exposition Format `0.0.4`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn render_prometheus(
         &self,
         spend_microusd_total: u64,
@@ -258,6 +294,26 @@ impl ProxyMetrics {
             self.sse_streams_active.load(Ordering::Acquire)
         );
 
+        out.push_str("# HELP caplock_velocity_trips_total Velocity circuit breaker trips by scope and limit kind.\n");
+        out.push_str("# TYPE caplock_velocity_trips_total counter\n");
+        for (idx, &(scope, kind)) in VELOCITY_TRIP_LABELS.iter().enumerate() {
+            let count = self.velocity_trips[idx].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "caplock_velocity_trips_total{{scope=\"{scope}\",kind=\"{kind}\"}} {count}"
+            );
+        }
+
+        out.push_str("# HELP caplock_epoch_sync_frames_total Signed EpochRevocationFrame/v1 gossip sync frames processed by outcome.\n");
+        out.push_str("# TYPE caplock_epoch_sync_frames_total counter\n");
+        for (idx, &outcome) in EPOCH_SYNC_OUTCOME_LABELS.iter().enumerate() {
+            let count = self.epoch_sync_frames[idx].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "caplock_epoch_sync_frames_total{{outcome=\"{outcome}\"}} {count}"
+            );
+        }
+
         out
     }
 }
@@ -308,7 +364,7 @@ fn reason_index(reason_code: &str) -> usize {
     REASON_LABELS
         .iter()
         .position(|&label| label == reason_code)
-        .unwrap_or(24) // BAD_REQUEST fallback (never panics, strictly bounded)
+        .unwrap_or(BAD_REQUEST_REASON_INDEX) // BAD_REQUEST fallback (never panics, strictly bounded)
 }
 
 #[cfg(test)]
@@ -361,5 +417,41 @@ mod tests {
         assert!(rendered.contains("caplock_canaries_armed 3"));
         assert!(rendered.contains("caplock_policy_reload_epoch 1"));
         assert!(rendered.contains("caplock_sse_streams_active 1"));
+    }
+
+    #[test]
+    fn prometheus_renders_velocity_trips_and_epoch_sync_frame_counters() {
+        let metrics = ProxyMetrics::new();
+        metrics.record_decision(
+            "api",
+            429,
+            ReceiptDecision::Deny,
+            "VELOCITY_LIMIT_EXCEEDED",
+            9,
+        );
+        metrics.record_velocity_trip("agent", "requests");
+        metrics.record_velocity_trip("agent", "spend");
+        metrics.record_velocity_trip("tenant", "requests");
+        metrics.record_velocity_trip("tenant", "spend");
+        metrics.record_velocity_trip("tenant", "spend");
+        metrics.record_epoch_sync_frames(5, 2, 1);
+
+        let rendered = metrics.render_prometheus(0, 0, None, 0);
+        assert!(rendered.contains(
+            "caplock_decisions_total{decision=\"DENY\",reason=\"VELOCITY_LIMIT_EXCEEDED\"} 1"
+        ));
+        assert!(
+            rendered.contains("caplock_velocity_trips_total{scope=\"agent\",kind=\"requests\"} 1")
+        );
+        assert!(rendered.contains("caplock_velocity_trips_total{scope=\"agent\",kind=\"spend\"} 1"));
+        assert!(
+            rendered.contains("caplock_velocity_trips_total{scope=\"tenant\",kind=\"requests\"} 1")
+        );
+        assert!(
+            rendered.contains("caplock_velocity_trips_total{scope=\"tenant\",kind=\"spend\"} 2")
+        );
+        assert!(rendered.contains("caplock_epoch_sync_frames_total{outcome=\"applied\"} 5"));
+        assert!(rendered.contains("caplock_epoch_sync_frames_total{outcome=\"duplicate\"} 2"));
+        assert!(rendered.contains("caplock_epoch_sync_frames_total{outcome=\"rejected\"} 1"));
     }
 }

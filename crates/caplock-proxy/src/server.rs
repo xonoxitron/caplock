@@ -16,7 +16,7 @@
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxumPath, Request, State};
@@ -28,19 +28,19 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use bytes::Bytes;
 use caplock_epoch::{
-    format_epoch_prefix, parse_epoch_prefix_hex, CanarySurface, CheatEnforcementContext,
-    ContainmentTriggerReason, EpochRevocationFrameV1, LeaseTier, RevocationReasonCode,
-    FRAME_FLAG_PROPAGATE_BULKHEAD, FRAME_FLAG_TIER0_FAIL_CLOSED,
+    format_epoch_prefix, format_epoch_prefix_stack, parse_epoch_prefix_hex, CanarySurface,
+    CheatEnforcementContext, ContainmentTriggerReason, EpochRevocationFrameV1, LeaseTier,
+    RevocationReasonCode, FRAME_FLAG_PROPAGATE_BULKHEAD, FRAME_FLAG_TIER0_FAIL_CLOSED,
 };
 use caplock_taint::{
     parse_http_header, LineageTaintV1, TaintLabel, ToolInvocationRequest, FLAG_CANARY_ON,
-    FLAG_EBDP_OK, FLAG_OOB_SEAL, LINEAGE_HEADER_NAME, TAINT_C_CLEAN, TAINT_I_SIGNED,
-    TAINT_I_UNTRUSTED,
+    FLAG_EBDP_OK, FLAG_OOB_SEAL, TAINT_C_CLEAN, TAINT_I_SIGNED, TAINT_I_UNTRUSTED,
 };
 use caplock_token::{
     verify_ebdp_permit, AuthorizationQuery, CompiledCapToken, ContextClass, EbdpCallBinding,
     EbdpPermit, SpiffeId, TokenError,
 };
+use http_body_util::{BodyExt as _, Full};
 use intentseal_verify::canonicalize_jcs_value;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -54,25 +54,31 @@ use zeroize::Zeroizing;
 use crate::audit_mcp::looks_like_static_secret;
 use crate::budget::{estimate_llm_tokens, extract_llm_usage};
 use crate::error::ProxyError;
+use crate::gossip_sync::{
+    authorize_epoch_sync_request, build_epoch_root_response, process_epoch_sync_request,
+    EpochSyncRequest,
+};
 use crate::headers::{
     extract_single_baggage_lineage_member, merge_w3c_baggage, scrub_secret_bytes, scrub_secret_str,
     validate_incoming_headers, H_AGENT_CHECKSUM, H_ARG_TAINT_I, H_AUTHORIZATION, H_BAGGAGE,
-    H_CAPTOKEN, H_CONTEXT_CLASS, H_DECLASSIFIER, H_EBDP, H_EPOCH_PREFIX, H_ESTIMATED_COST,
-    H_LINEAGE, H_MCP_SERVER, H_MCP_SESSION_ID, H_SPIFFE_ID, H_TAINT_C, H_TAINT_I, H_TARGET_URI,
-    H_TOOL, H_UPSTREAM,
+    H_CAPTOKEN, H_CONTENT_LENGTH, H_CONTENT_TYPE, H_CONTEXT_CLASS, H_DECLASSIFIER, H_EBDP,
+    H_EPOCH_PREFIX, H_ESTIMATED_COST, H_LINEAGE, H_MANIFEST_DIGEST, H_MCP_SERVER, H_MCP_SESSION_ID,
+    H_RECEIPT_REF, H_RETRY_AFTER, H_SPEND_MICROUSD, H_SPIFFE_ID, H_TAINT_C, H_TAINT_I,
+    H_TARGET_URI, H_TOOL, H_TRACEPARENT, H_TRACESTATE, H_TRACE_ID, H_UPSTREAM,
 };
 use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::policy::PolicyReloadRequest;
 use crate::receipts::{
     ActionReceiptV1, ReceiptDecision, SignedActionReceipt, ACTION_RECEIPT_SCHEMA_V1,
-    OCSF_CLASS_API_ACTIVITY, OCSF_CLASS_AUTHENTICATION, OCSF_VERSION, RECEIPT_REF_HEADER_NAME,
+    OCSF_CLASS_API_ACTIVITY, OCSF_CLASS_AUTHENTICATION, OCSF_VERSION,
 };
 use crate::state::{ProxyMode, ProxyState, ShadowFinding, ShadowFindingKind};
 use crate::stream::{
-    extract_mcp_tools_list_from_sse, is_event_stream, stream_llm_sse_response,
-    stream_mcp_sse_response, LlmSseStreamConfig, McpSseStreamConfig,
+    extract_mcp_tools_list_from_sse, is_event_stream, is_http_event_stream,
+    stream_llm_sse_response, stream_mcp_sse_hyper_response, stream_mcp_sse_response,
+    LlmSseStreamConfig, McpHyperSseStreamConfig, McpSseStreamConfig,
 };
-use crate::trace::{TraceContext, HEADER_TRACEPARENT, HEADER_TRACESTATE};
+use crate::trace::TraceContext;
 use crate::uds::{
     emit_containment_trigger, emit_signed_containment_trigger, spawn_kill_signal_listener,
     UdsControlHandle,
@@ -120,6 +126,9 @@ pub const HEADER_MCP_SESSION_ID: &str = "Mcp-Session-Id";
 /// Maximum HTTP request and upstream response body size enforced by `caplock-proxy` (`8 MiB`).
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MANDATE_ROOT_MASK: u64 = !0xFFFF_u64;
+const HYPER_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+
+static EMPTY_JSON_OBJ: LazyLock<Value> = LazyLock::new(|| Value::Object(serde_json::Map::new()));
 
 struct TcpNoDelayListener(TcpListener);
 
@@ -268,6 +277,8 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/_caplock/status", get(handle_status))
         .route("/_caplock/metrics", get(handle_metrics))
         .route("/_caplock/reload", post(handle_policy_reload))
+        .route("/_caplock/epochs/root", get(handle_epochs_root))
+        .route("/_caplock/epochs/sync", post(handle_epochs_sync))
         .route("/_caplock/receipts", get(handle_receipts))
         .route("/_caplock/findings", get(handle_findings))
         .route("/mcp", post(handle_mcp_root).get(handle_mcp_get_root))
@@ -329,6 +340,8 @@ async fn handle_status(State(state): State<Arc<ProxyState>>) -> impl IntoRespons
         "proxy_spiffe_id": state.config.proxy_spiffe_id,
         "revoked_prefixes": state.epoch_tree.revoked_prefix_count(),
         "epoch_merkle_root": hex::encode(state.epoch_tree.merkle_root()),
+        "epoch_sync_cursor": state.epoch_sync_log.cursor(),
+        "velocity_enabled": state.velocity_limiter.is_enabled(),
         "lease": {
             "last_heartbeat_ms": lease.last_heartbeat_ms,
             "last_tenant_epoch": lease.last_tenant_epoch,
@@ -450,6 +463,47 @@ async fn handle_policy_reload(
             )
                 .into_response()
         }
+    }
+}
+
+async fn handle_epochs_root(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
+    if let Err((status, code, msg)) = authorize_epoch_sync_request(&state, &headers) {
+        return (status, Json(json!({ "error": code, "message": msg }))).into_response();
+    }
+    (StatusCode::OK, Json(build_epoch_root_response(&state))).into_response()
+}
+
+async fn handle_epochs_sync(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err((status, code, msg)) = authorize_epoch_sync_request(&state, &headers) {
+        return (status, Json(json!({ "error": code, "message": msg }))).into_response();
+    }
+    let req: EpochSyncRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "BAD_REQUEST",
+                    "message": format!("invalid epoch sync JSON body: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+    match process_epoch_sync_request(&state, &req) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => (
+            err.http_status(),
+            Json(json!({
+                "error": err.error_code(),
+                "message": err.to_string()
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -600,7 +654,7 @@ async fn process_mcp_sse_get(
 
     if let Some(raw_token) = extract_captoken_header(&headers) {
         match verify_token_identity_and_target(&state, raw_token, &headers, Some(&mcp_server_uri)) {
-            Ok((compiled, spiffe, chk, ep)) => {
+            Ok((compiled, ep)) => {
                 authority_epoch_prefix = compiled.epoch_prefix;
                 has_oob_seal = !compiled.root_seal_id.is_empty();
                 if let Some(rec) = check_revoked_prefix(&state, compiled.epoch_prefix, ep) {
@@ -615,9 +669,11 @@ async fn process_mcp_sse_get(
                             target_uri: mcp_server_uri.clone(),
                             tool_name: Some("mcp:stream".to_string()),
                             trace_ctx,
-                            actor_spiffe_id: Some(spiffe),
+                            actor_spiffe_id: Some(compiled.active_spiffe_id.as_str().to_string()),
                             epoch_prefix: ep,
-                            agent_checksum: Some(chk),
+                            agent_checksum: Some(
+                                compiled.active_agent_checksum.as_ref().to_string(),
+                            ),
                             taint_c: 0,
                             taint_i: 0,
                             class_uid: OCSF_CLASS_AUTHENTICATION,
@@ -633,8 +689,8 @@ async fn process_mcp_sse_get(
                         err.to_string(),
                     );
                 }
-                actor_spiffe_id = Some(spiffe);
-                agent_checksum = Some(chk);
+                actor_spiffe_id = Some(compiled.active_spiffe_id.as_str().to_string());
+                agent_checksum = Some(compiled.active_agent_checksum.as_ref().to_string());
                 epoch_prefix = ep;
             }
             Err(err) => {
@@ -711,7 +767,7 @@ async fn process_mcp_sse_get(
             .encode_hex_stack(&state.config.lineage_session_key);
     let lineage_hex = (epoch_prefix != 0).then(|| lineage_hex_stack.as_str().to_string());
 
-    let signed = record_allow_receipt(
+    let receipt_ref = enqueue_allow_receipt(
         &state,
         &AllowReceiptInput {
             route_kind: "mcp",
@@ -732,7 +788,6 @@ async fn process_mcp_sse_get(
         },
         started,
     );
-    let receipt_ref = signed.map(|s| s.receipt_ref);
 
     let mut req_builder = state
         .http_client
@@ -807,13 +862,13 @@ async fn process_mcp_sse_get(
     )
         .into_response();
     if let Some(ref sid) = resp_session_id {
-        attach_header(&mut response, HEADER_MCP_SESSION_ID, sid);
+        attach_header(&mut response, &H_MCP_SESSION_ID, sid);
     }
     if let Some(ref lineage) = lineage_hex {
-        attach_header(&mut response, LINEAGE_HEADER_NAME, lineage);
+        attach_header(&mut response, &H_LINEAGE, lineage);
     }
     if let Some(ref rcpt_ref) = receipt_ref {
-        attach_header(&mut response, RECEIPT_REF_HEADER_NAME, rcpt_ref);
+        attach_header(&mut response, &H_RECEIPT_REF, rcpt_ref);
     }
     attach_trace_headers(&mut response, &trace_ctx);
     response
@@ -947,13 +1002,12 @@ async fn handle_mcp_tools_list(
     started: Instant,
 ) -> Response {
     let mode = state.active_mode();
-    let mut actor_spiffe_id = None;
+    let mut compiled_tok: Option<Arc<CompiledCapToken>> = None;
     let mut epoch_prefix = 0_u64;
-    let mut agent_checksum = None;
 
     if let Some(raw_token) = extract_captoken_header(&headers) {
         match verify_token_identity_and_target(&state, raw_token, &headers, Some(mcp_server_uri)) {
-            Ok((compiled, spiffe, chk, ep)) => {
+            Ok((compiled, ep)) => {
                 if let Some(rec) = check_revoked_prefix(&state, compiled.epoch_prefix, ep) {
                     let err = ProxyError::RevokedEpoch {
                         epoch_prefix: format_epoch_prefix(ep),
@@ -966,9 +1020,11 @@ async fn handle_mcp_tools_list(
                             target_uri: mcp_server_uri.to_string(),
                             tool_name: Some("tools/list".to_string()),
                             trace_ctx,
-                            actor_spiffe_id: Some(spiffe),
+                            actor_spiffe_id: Some(compiled.active_spiffe_id.as_str().to_string()),
                             epoch_prefix: ep,
-                            agent_checksum: Some(chk),
+                            agent_checksum: Some(
+                                compiled.active_agent_checksum.as_ref().to_string(),
+                            ),
                             taint_c: 0,
                             taint_i: 0,
                             class_uid: OCSF_CLASS_AUTHENTICATION,
@@ -984,8 +1040,7 @@ async fn handle_mcp_tools_list(
                         err.to_string(),
                     );
                 }
-                actor_spiffe_id = Some(spiffe);
-                agent_checksum = Some(chk);
+                compiled_tok = Some(compiled);
                 epoch_prefix = ep;
             }
             Err(err) => {
@@ -1014,13 +1069,18 @@ async fn handle_mcp_tools_list(
         );
     }
 
+    let actor_spiffe_ref = compiled_tok.as_deref().map(|c| c.active_spiffe_id.as_str());
+    let agent_checksum_ref = compiled_tok
+        .as_deref()
+        .map(|c| c.active_agent_checksum.as_ref());
+
     if let Some(hit) = scan_headers_for_cheat(&state, &headers) {
         if let Some(resp) = handle_cheat_hit(
             &state,
             hit,
             epoch_prefix,
-            actor_spiffe_id.as_deref().unwrap_or(mcp_server_uri),
-            agent_checksum.as_deref(),
+            actor_spiffe_ref.unwrap_or(mcp_server_uri),
+            agent_checksum_ref,
             "mcp",
             "POST",
             mcp_server_uri,
@@ -1046,49 +1106,141 @@ async fn handle_mcp_tools_list(
         }
     };
 
-    let mut req_builder = state
-        .http_client
-        .post(upstream_url)
-        .header("content-type", "application/json");
-    if let Some(sid) = header_str_name(&headers, &H_MCP_SESSION_ID) {
-        req_builder = req_builder.header(HEADER_MCP_SESSION_ID, sid);
-    }
-    req_builder = stamp_lineage_headers(req_builder, &headers, None, None, &trace_ctx);
-
-    let upstream_resp = match req_builder.body(canonical_body).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return deny_response(
-                &state,
-                &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
-                &ProxyError::UpstreamFailure(e.to_string()),
-                started,
-            );
-        }
-    };
-
-    let status = upstream_resp.status();
-    let is_sse = is_event_stream(upstream_resp.headers());
-    let content_type = validated_upstream_content_type(upstream_resp.headers());
-    let resp_session_id = upstream_resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.bytes().any(|b| b.is_ascii_control()))
-        .map(ToString::to_string);
-
     // Fail-closed: buffer tools/list up to MAX_BODY_BYTES even when SSE-encoded so
     // McpManifestPinRegistry verifies the BLAKE3 manifest BEFORE releasing bytes to the agent!
-    let resp_bytes = match read_bounded_response_bytes(upstream_resp, MAX_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(err) => {
-            return deny_response(
-                &state,
-                &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
-                &err,
-                started,
-            );
+    let (status, is_sse, content_type, resp_session_id, resp_bytes) = if upstream_url
+        .starts_with("http://")
+    {
+        let hyper_uri: axum::http::Uri = match upstream_url.parse() {
+            Ok(u) => u,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(format!("invalid MCP upstream URI: {e}")),
+                    started,
+                );
+            }
+        };
+        let mut req_builder = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(hyper_uri)
+            .header(H_CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(sid) = header_str_name(&headers, &H_MCP_SESSION_ID) {
+            if let Ok(hv) = HeaderValue::from_str(sid) {
+                req_builder = req_builder.header(H_MCP_SESSION_ID, hv);
+            }
         }
+        let mut hyper_req = match req_builder.body(Full::new(Bytes::from(canonical_body))) {
+            Ok(r) => r,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(format!(
+                        "failed building MCP upstream request: {e}"
+                    )),
+                    started,
+                );
+            }
+        };
+        stamp_hyper_lineage_headers(hyper_req.headers_mut(), &headers, None, None, &trace_ctx);
+
+        let hyper_resp = match tokio::time::timeout(
+            HYPER_UPSTREAM_TIMEOUT,
+            state.hyper_http_client.request(hyper_req),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(e.to_string()),
+                    started,
+                );
+            }
+            Err(_) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure("upstream MCP tools/list timed out".to_string()),
+                    started,
+                );
+            }
+        };
+
+        let status = hyper_resp.status();
+        let is_sse = is_http_event_stream(hyper_resp.headers());
+        let content_type = validated_http_content_type(hyper_resp.headers());
+        let resp_session_id = extract_http_mcp_session_id(hyper_resp.headers());
+        let content_len = parse_http_content_length(hyper_resp.headers());
+        let resp_bytes = match tokio::time::timeout(
+            HYPER_UPSTREAM_TIMEOUT,
+            read_bounded_hyper_body(hyper_resp.into_body(), content_len, MAX_BODY_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
+                    &err,
+                    started,
+                );
+            }
+            Err(_) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(
+                        "timed out reading MCP tools/list response body".to_string(),
+                    ),
+                    started,
+                );
+            }
+        };
+        (status, is_sse, content_type, resp_session_id, resp_bytes)
+    } else {
+        let mut req_builder = state
+            .http_client
+            .post(upstream_url)
+            .header(&H_CONTENT_TYPE, "application/json");
+        if let Some(sid) = header_str_name(&headers, &H_MCP_SESSION_ID) {
+            req_builder = req_builder.header(&H_MCP_SESSION_ID, sid);
+        }
+        req_builder = stamp_lineage_headers(req_builder, &headers, None, None, &trace_ctx);
+
+        let upstream_resp = match req_builder.body(canonical_body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(e.to_string()),
+                    started,
+                );
+            }
+        };
+
+        let status = upstream_resp.status();
+        let is_sse = is_event_stream(upstream_resp.headers());
+        let content_type = validated_upstream_content_type(upstream_resp.headers());
+        let resp_session_id = extract_http_mcp_session_id(upstream_resp.headers());
+        let resp_bytes = match read_bounded_response_bytes(upstream_resp, MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(err) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
+                    &err,
+                    started,
+                );
+            }
+        };
+        (status, is_sse, content_type, resp_session_id, resp_bytes)
     };
 
     let resp_json: Value = if is_sse {
@@ -1128,8 +1280,8 @@ async fn handle_mcp_tools_list(
                 &state,
                 hit,
                 epoch_prefix,
-                actor_spiffe_id.as_deref().unwrap_or(mcp_server_uri),
-                agent_checksum.as_deref(),
+                actor_spiffe_ref.unwrap_or(mcp_server_uri),
+                agent_checksum_ref,
                 "mcp",
                 "POST",
                 mcp_server_uri,
@@ -1162,9 +1314,9 @@ async fn handle_mcp_tools_list(
     );
 
     let pin_check = {
-        let guard = state.mcp_pins.read();
+        let guard = state.mcp_pins.load();
         guard
-            .as_ref()
+            .as_deref()
             .map(|reg| reg.verify_live_manifest_digest(mcp_server_uri, &observed_digest))
     };
 
@@ -1199,9 +1351,9 @@ async fn handle_mcp_tools_list(
                 target_uri: mcp_server_uri.to_string(),
                 tool_name: Some("tools/list".to_string()),
                 trace_ctx,
-                actor_spiffe_id: actor_spiffe_id.clone(),
+                actor_spiffe_id: actor_spiffe_ref.map(ToString::to_string),
                 epoch_prefix,
-                agent_checksum,
+                agent_checksum: agent_checksum_ref.map(ToString::to_string),
                 taint_c: 0,
                 taint_i: TAINT_I_UNTRUSTED,
                 class_uid: OCSF_CLASS_API_ACTIVITY,
@@ -1214,7 +1366,7 @@ async fn handle_mcp_tools_list(
             if epoch_prefix != 0 {
                 revoke_and_gossip(&state, epoch_prefix, RevocationReasonCode::ManifestDrift);
             }
-            let spiffe = actor_spiffe_id.as_deref().unwrap_or(mcp_server_uri);
+            let spiffe = actor_spiffe_ref.unwrap_or(mcp_server_uri);
             let _ = emit_containment_trigger(
                 &state,
                 epoch_prefix,
@@ -1238,7 +1390,7 @@ async fn handle_mcp_tools_list(
         );
     }
 
-    let signed = record_allow_receipt(
+    let receipt_ref = enqueue_allow_receipt(
         &state,
         &AllowReceiptInput {
             route_kind: "mcp",
@@ -1246,9 +1398,9 @@ async fn handle_mcp_tools_list(
             target_uri: mcp_server_uri,
             tool_name: Some("tools/list"),
             trace_ctx: &trace_ctx,
-            actor_spiffe_id: actor_spiffe_id.as_deref(),
+            actor_spiffe_id: actor_spiffe_ref,
             epoch_prefix,
-            agent_checksum: agent_checksum.as_deref(),
+            agent_checksum: agent_checksum_ref,
             taint_c: 0,
             taint_i: 0,
             http_status: status.as_u16(),
@@ -1286,12 +1438,12 @@ async fn handle_mcp_tools_list(
         out_body,
     )
         .into_response();
-    attach_header(&mut response, HEADER_MANIFEST_DIGEST, &observed_digest);
+    attach_header(&mut response, &H_MANIFEST_DIGEST, &observed_digest);
     if let Some(ref sid) = resp_session_id {
-        attach_header(&mut response, HEADER_MCP_SESSION_ID, sid);
+        attach_header(&mut response, &H_MCP_SESSION_ID, sid);
     }
-    if let Some(ref rcpt) = signed {
-        attach_header(&mut response, RECEIPT_REF_HEADER_NAME, &rcpt.receipt_ref);
+    if let Some(ref rcpt_ref) = receipt_ref {
+        attach_header(&mut response, &H_RECEIPT_REF, rcpt_ref);
     }
     attach_trace_headers(&mut response, &trace_ctx);
     response
@@ -1309,7 +1461,7 @@ async fn handle_mcp_tools_call(
     trace_ctx: TraceContext,
     started: Instant,
 ) -> Response {
-    let (raw_tool_name, arguments) = if rpc_method == "tools/call" {
+    let (raw_tool_name, arguments): (&str, &Value) = if rpc_method == "tools/call" {
         let Some(params_obj) = rpc_json.get("params").and_then(Value::as_object) else {
             return deny_response(
                 &state,
@@ -1335,9 +1487,9 @@ async fn handle_mcp_tools_call(
                 started,
             );
         };
-        let args = match params_obj.get("arguments") {
-            None | Some(Value::Null) => json!({}),
-            Some(v @ Value::Object(_)) => v.clone(),
+        let args: &Value = match params_obj.get("arguments") {
+            None | Some(Value::Null) => &EMPTY_JSON_OBJ,
+            Some(v @ Value::Object(_)) => v,
             Some(_) => {
                 return deny_response(
                     &state,
@@ -1351,9 +1503,9 @@ async fn handle_mcp_tools_call(
         };
         (name, args)
     } else {
-        let params_val = match rpc_json.get("params") {
-            None | Some(Value::Null) => json!({}),
-            Some(v @ (Value::Object(_) | Value::Array(_))) => v.clone(),
+        let params_val: &Value = match rpc_json.get("params") {
+            None | Some(Value::Null) => &EMPTY_JSON_OBJ,
+            Some(v @ (Value::Object(_) | Value::Array(_))) => v,
             Some(_) => {
                 return deny_response(
                     &state,
@@ -1403,10 +1555,10 @@ async fn handle_mcp_tools_call(
         target_uri: &target_uri,
         tool_name: &tool_name,
         mcp_server_uri: Some(mcp_server_uri),
-        canonical_args: &arguments,
+        canonical_args: arguments,
         full_json_body: Some(rpc_json),
         raw_body: Some(raw_body.as_ref()),
-        payload_bytes: json_serialized_len(&arguments),
+        payload_bytes: json_serialized_len(arguments),
         trace_ctx: &trace_ctx,
     };
 
@@ -1427,70 +1579,185 @@ async fn handle_mcp_tools_call(
         }
     };
 
-    let mut req_builder = state
-        .http_client
-        .post(upstream_url)
-        .header("content-type", "application/json");
-    if let Some(sid) = header_str_name(&headers, &H_MCP_SESSION_ID) {
-        req_builder = req_builder.header(HEADER_MCP_SESSION_ID, sid);
-    }
-    req_builder = stamp_lineage_headers(
-        req_builder,
-        &headers,
-        enforced.lineage_hex.as_deref(),
-        enforced.receipt_ref.as_deref(),
-        &trace_ctx,
-    );
-
-    let upstream_resp = match req_builder.body(canonical_body).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return deny_response(
-                &state,
-                &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
-                &ProxyError::UpstreamFailure(e.to_string()),
-                started,
-            );
+    let (status, resp_session_id, content_type, resp_bytes) = if upstream_url.starts_with("http://")
+        && !client_accepts_sse(&headers)
+    {
+        let hyper_uri: axum::http::Uri = match upstream_url.parse() {
+            Ok(u) => u,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(format!("invalid MCP upstream URI: {e}")),
+                    started,
+                );
+            }
+        };
+        let mut req_builder = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(hyper_uri)
+            .header(H_CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(sid) = header_str_name(&headers, &H_MCP_SESSION_ID) {
+            if let Ok(hv) = HeaderValue::from_str(sid) {
+                req_builder = req_builder.header(H_MCP_SESSION_ID, hv);
+            }
         }
-    };
-
-    let status = upstream_resp.status();
-    let resp_session_id = upstream_resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.bytes().any(|b| b.is_ascii_control()))
-        .map(ToString::to_string);
-
-    if is_event_stream(upstream_resp.headers()) {
-        return stream_mcp_sse_response(
-            state,
-            McpSseStreamConfig {
-                status,
-                upstream_resp,
-                mcp_session_id: resp_session_id,
-                epoch_prefix: enforced.epoch_prefix,
-                authority_epoch_prefix: enforced.authority_epoch_prefix,
-                actor_spiffe_id: enforced.actor_spiffe_id,
-                target_uri,
-                lineage_hex: enforced.lineage_hex,
-                receipt_ref: enforced.receipt_ref,
-                trace_ctx,
-            },
+        let mut hyper_req = match req_builder.body(Full::new(Bytes::from(canonical_body))) {
+            Ok(r) => r,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(format!(
+                        "failed building MCP upstream request: {e}"
+                    )),
+                    started,
+                );
+            }
+        };
+        stamp_hyper_lineage_headers(
+            hyper_req.headers_mut(),
+            &headers,
+            enforced.lineage_hex.as_deref(),
+            enforced.receipt_ref.as_deref(),
+            &trace_ctx,
         );
-    }
 
-    let content_type = validated_upstream_content_type(upstream_resp.headers());
-    let resp_bytes = match read_bounded_response_bytes(upstream_resp, MAX_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(err) => {
-            return deny_response(
-                &state,
-                &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
-                &err,
-                started,
+        let hyper_resp = match tokio::time::timeout(
+            HYPER_UPSTREAM_TIMEOUT,
+            state.hyper_http_client.request(hyper_req),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(e.to_string()),
+                    started,
+                );
+            }
+            Err(_) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure("upstream MCP call timed out".to_string()),
+                    started,
+                );
+            }
+        };
+
+        let status = hyper_resp.status();
+        let resp_session_id = extract_http_mcp_session_id(hyper_resp.headers());
+
+        if is_http_event_stream(hyper_resp.headers()) {
+            return stream_mcp_sse_hyper_response(
+                state,
+                McpHyperSseStreamConfig {
+                    status,
+                    upstream_body: hyper_resp.into_body(),
+                    mcp_session_id: resp_session_id,
+                    epoch_prefix: enforced.epoch_prefix,
+                    authority_epoch_prefix: enforced.authority_epoch_prefix,
+                    actor_spiffe_id: enforced.actor_spiffe_id().map(ToString::to_string),
+                    target_uri,
+                    lineage_hex: enforced.lineage_hex,
+                    receipt_ref: enforced.receipt_ref,
+                    trace_ctx,
+                },
             );
         }
+
+        let content_type = validated_http_content_type(hyper_resp.headers());
+        let content_len = parse_http_content_length(hyper_resp.headers());
+        let resp_bytes = match tokio::time::timeout(
+            HYPER_UPSTREAM_TIMEOUT,
+            read_bounded_hyper_body(hyper_resp.into_body(), content_len, MAX_BODY_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &err,
+                    started,
+                );
+            }
+            Err(_) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure("timed out reading MCP upstream body".to_string()),
+                    started,
+                );
+            }
+        };
+        (status, resp_session_id, content_type, resp_bytes)
+    } else {
+        let mut req_builder = state
+            .http_client
+            .post(upstream_url)
+            .header(&H_CONTENT_TYPE, "application/json");
+        if let Some(sid) = header_str_name(&headers, &H_MCP_SESSION_ID) {
+            req_builder = req_builder.header(&H_MCP_SESSION_ID, sid);
+        }
+        req_builder = stamp_lineage_headers(
+            req_builder,
+            &headers,
+            enforced.lineage_hex.as_deref(),
+            enforced.receipt_ref.as_deref(),
+            &trace_ctx,
+        );
+
+        let upstream_resp = match req_builder.body(canonical_body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &ProxyError::UpstreamFailure(e.to_string()),
+                    started,
+                );
+            }
+        };
+
+        let status = upstream_resp.status();
+        let resp_session_id = extract_http_mcp_session_id(upstream_resp.headers());
+
+        if is_event_stream(upstream_resp.headers()) {
+            return stream_mcp_sse_response(
+                state,
+                McpSseStreamConfig {
+                    status,
+                    upstream_resp,
+                    mcp_session_id: resp_session_id,
+                    epoch_prefix: enforced.epoch_prefix,
+                    authority_epoch_prefix: enforced.authority_epoch_prefix,
+                    actor_spiffe_id: enforced.actor_spiffe_id().map(ToString::to_string),
+                    target_uri,
+                    lineage_hex: enforced.lineage_hex,
+                    receipt_ref: enforced.receipt_ref,
+                    trace_ctx,
+                },
+            );
+        }
+
+        let content_type = validated_upstream_content_type(upstream_resp.headers());
+        let resp_bytes = match read_bounded_response_bytes(upstream_resp, MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(err) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &err,
+                    started,
+                );
+            }
+        };
+        (status, resp_session_id, content_type, resp_bytes)
     };
 
     // Passive CHeaT canary scan on upstream MCP response payload
@@ -1503,11 +1770,8 @@ async fn handle_mcp_tools_call(
                 &state,
                 hit,
                 enforced.epoch_prefix,
-                enforced
-                    .actor_spiffe_id
-                    .as_deref()
-                    .unwrap_or(mcp_server_uri),
-                enforced.agent_checksum.as_deref(),
+                enforced.actor_spiffe_id().unwrap_or(mcp_server_uri),
+                enforced.agent_checksum(),
                 "mcp",
                 "POST",
                 &target_uri,
@@ -1529,13 +1793,13 @@ async fn handle_mcp_tools_call(
     )
         .into_response();
     if let Some(ref sid) = resp_session_id {
-        attach_header(&mut response, HEADER_MCP_SESSION_ID, sid);
+        attach_header(&mut response, &H_MCP_SESSION_ID, sid);
     }
     if let Some(ref lineage) = enforced.lineage_hex {
-        attach_header(&mut response, LINEAGE_HEADER_NAME, lineage);
+        attach_header(&mut response, &H_LINEAGE, lineage);
     }
     if let Some(ref rcpt_ref) = enforced.receipt_ref {
-        attach_header(&mut response, RECEIPT_REF_HEADER_NAME, rcpt_ref);
+        attach_header(&mut response, &H_RECEIPT_REF, rcpt_ref);
     }
     attach_trace_headers(&mut response, &trace_ctx);
     response
@@ -1791,6 +2055,41 @@ async fn process_llm_request(
     };
     let est_tokens = est_in.saturating_add(est_out);
 
+    // 4a. Lock-free atomic GCRA velocity circuit breaker (request rate + pre-flight estimated spend rate)
+    // checked BEFORE SpendLedger::check_and_reserve so burst spikes never reserve or leak budget!
+    if let Err(err) = state
+        .velocity_limiter
+        .check_request_and_spend(epoch_prefix, est_microusd)
+    {
+        if let ProxyError::VelocityLimitExceeded { scope, kind, .. } = err {
+            state.metrics.record_velocity_trip(scope, kind);
+        }
+        if mode == ProxyMode::Enforce {
+            let ctx = DenyContext {
+                route_kind: "llm",
+                method: "POST",
+                target_uri: safe_target_uri.clone(),
+                tool_name: Some(tool_name.clone()),
+                trace_ctx,
+                actor_spiffe_id,
+                epoch_prefix,
+                agent_checksum,
+                taint_c: taint_label.taint_c,
+                taint_i: taint_label.taint_i,
+                class_uid: OCSF_CLASS_API_ACTIVITY,
+            };
+            return deny_response(&state, &ctx, &err, started);
+        }
+        record_shadow(
+            &state,
+            &trace_ctx.trace_id,
+            ShadowFindingKind::VelocityLimitExceeded,
+            "llm",
+            &safe_target_uri,
+            err.to_string(),
+        );
+    }
+
     let reservation = match state.spend_ledger.check_and_reserve(
         epoch_prefix,
         est_microusd,
@@ -2004,29 +2303,26 @@ async fn process_llm_request(
         }
     }
 
-    let signed = record_allow_receipt(
-        &state,
-        &AllowReceiptInput {
-            route_kind: "llm",
-            method: "POST",
-            target_uri: &safe_target_uri,
-            tool_name: Some(&tool_name),
-            trace_ctx: &trace_ctx,
-            actor_spiffe_id: actor_spiffe_id.as_deref(),
-            epoch_prefix,
-            agent_checksum: agent_checksum.as_deref(),
-            taint_c: taint_label.taint_c,
-            taint_i: taint_label.taint_i,
-            http_status: status.as_u16(),
-            spend_microusd: Some(billed_microusd),
-            lineage_hex: Some(lineage_hex),
-            decision: ReceiptDecision::Allow,
-            reason_code: "ALLOW",
-        },
-        started,
-    );
+    let allow_input = AllowReceiptInput {
+        route_kind: "llm",
+        method: "POST",
+        target_uri: &safe_target_uri,
+        tool_name: Some(&tool_name),
+        trace_ctx: &trace_ctx,
+        actor_spiffe_id: actor_spiffe_id.as_deref(),
+        epoch_prefix,
+        agent_checksum: agent_checksum.as_deref(),
+        taint_c: taint_label.taint_c,
+        taint_i: taint_label.taint_i,
+        http_status: status.as_u16(),
+        spend_microusd: Some(billed_microusd),
+        lineage_hex: Some(lineage_hex),
+        decision: ReceiptDecision::Allow,
+        reason_code: "ALLOW",
+    };
 
-    if breached_after_reconcile && mode == ProxyMode::Enforce {
+    let receipt_ref = if breached_after_reconcile && mode == ProxyMode::Enforce {
+        let signed = record_allow_receipt_sync(&state, &allow_input, started);
         let ocsf_sha = signed
             .as_ref()
             .map_or_else(fallback_ocsf_sha256, |s| s.ocsf_sha256.clone());
@@ -2039,7 +2335,10 @@ async fn process_llm_request(
             &ocsf_sha,
         )
         .await;
-    }
+        signed.map(|s| s.receipt_ref)
+    } else {
+        enqueue_allow_receipt(&state, &allow_input, started)
+    };
 
     let mut response = (
         status,
@@ -2047,14 +2346,14 @@ async fn process_llm_request(
         resp_bytes,
     )
         .into_response();
-    attach_header(&mut response, LINEAGE_HEADER_NAME, lineage_hex);
+    attach_header(&mut response, &H_LINEAGE, lineage_hex);
     attach_header(
         &mut response,
-        HEADER_SPEND_MICROUSD,
+        &H_SPEND_MICROUSD,
         &billed_microusd.to_string(),
     );
-    if let Some(ref rcpt) = signed {
-        attach_header(&mut response, RECEIPT_REF_HEADER_NAME, &rcpt.receipt_ref);
+    if let Some(ref rcpt_ref) = receipt_ref {
+        attach_header(&mut response, &H_RECEIPT_REF, rcpt_ref);
     }
     attach_trace_headers(&mut response, &trace_ctx);
     response
@@ -2100,29 +2399,28 @@ fn authenticate_llm_caller(
         return Ok((0, 0, None, None, None, false, TaintLabel::clean_signed()));
     };
 
-    let (compiled, spiffe, checksum, epoch_prefix) =
-        match verify_token_identity_only(state, raw_token, headers) {
-            Ok(v) => v,
-            Err(err) => {
-                if mode == ProxyMode::Enforce {
-                    return Err(deny_response(
-                        state,
-                        &DenyContext::minimal("llm", "POST", target_uri, trace_ctx.clone()),
-                        &err,
-                        started,
-                    ));
-                }
-                record_shadow(
+    let (compiled, epoch_prefix) = match verify_token_identity_only(state, raw_token, headers) {
+        Ok(v) => v,
+        Err(err) => {
+            if mode == ProxyMode::Enforce {
+                return Err(deny_response(
                     state,
-                    &trace_ctx.trace_id,
-                    ShadowFindingKind::InvalidCapToken,
-                    "llm",
-                    target_uri,
-                    err.to_string(),
-                );
-                return Ok((0, 0, None, None, None, false, TaintLabel::clean_signed()));
+                    &DenyContext::minimal("llm", "POST", target_uri, trace_ctx.clone()),
+                    &err,
+                    started,
+                ));
             }
-        };
+            record_shadow(
+                state,
+                &trace_ctx.trace_id,
+                ShadowFindingKind::InvalidCapToken,
+                "llm",
+                target_uri,
+                err.to_string(),
+            );
+            return Ok((0, 0, None, None, None, false, TaintLabel::clean_signed()));
+        }
+    };
 
     // Authorize pre-folded CompiledCapToken caveats in O(1) (~40 ns, zero Ed25519!).
     let context_class = match extract_context_class(headers, &compiled) {
@@ -2151,7 +2449,7 @@ fn authenticate_llm_caller(
         target_uri,
         requested_spend_microusd: current_spend,
         now_unix_sec: state.now_unix_sec(),
-        active_agent_checksum: &checksum,
+        active_agent_checksum: compiled.active_agent_checksum.as_ref(),
         active_context_class: context_class,
     };
     let max_spend = match compiled.authorize(&query) {
@@ -2164,9 +2462,9 @@ fn authenticate_llm_caller(
                     target_uri: target_uri.to_string(),
                     tool_name: Some(tool_name.to_string()),
                     trace_ctx: trace_ctx.clone(),
-                    actor_spiffe_id: Some(spiffe),
+                    actor_spiffe_id: Some(compiled.active_spiffe_id.as_str().to_string()),
                     epoch_prefix,
-                    agent_checksum: Some(checksum),
+                    agent_checksum: Some(compiled.active_agent_checksum.as_ref().to_string()),
                     taint_c: 0,
                     taint_i: 0,
                     class_uid: OCSF_CLASS_AUTHENTICATION,
@@ -2203,9 +2501,9 @@ fn authenticate_llm_caller(
                 target_uri: target_uri.to_string(),
                 tool_name: Some(tool_name.to_string()),
                 trace_ctx: trace_ctx.clone(),
-                actor_spiffe_id: Some(spiffe),
+                actor_spiffe_id: Some(compiled.active_spiffe_id.as_str().to_string()),
                 epoch_prefix,
-                agent_checksum: Some(checksum),
+                agent_checksum: Some(compiled.active_agent_checksum.as_ref().to_string()),
                 taint_c: 0,
                 taint_i: 0,
                 class_uid: OCSF_CLASS_AUTHENTICATION,
@@ -2257,7 +2555,7 @@ fn authenticate_llm_caller(
                     started,
                 ));
             }
-            (TaintLabel::clean_signed(), Vec::new())
+            (TaintLabel::clean_signed(), None)
         }
     };
 
@@ -2265,8 +2563,8 @@ fn authenticate_llm_caller(
     Ok((
         epoch_prefix,
         compiled.epoch_prefix,
-        Some(spiffe),
-        Some(checksum),
+        Some(compiled.active_spiffe_id.as_str().to_string()),
+        Some(compiled.active_agent_checksum.as_ref().to_string()),
         max_spend,
         has_oob,
         taint_label,
@@ -2285,9 +2583,10 @@ async fn process_api_request(
     is_forward_mode: bool,
 ) -> Response {
     let started = Instant::now();
-    let method = req.method().clone();
-    let uri = req.uri().clone();
-    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let method = parts.method;
+    let uri = parts.uri;
+    let headers = parts.headers;
     let trace_ctx = TraceContext::from_headers(&headers);
     let route_kind = if is_forward_mode { "forward" } else { "api" };
 
@@ -2328,7 +2627,7 @@ async fn process_api_request(
     };
     let safe_upstream_url = redact_uri_secrets(&upstream_url);
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
+    let body_bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => {
             let msg = e.to_string();
@@ -2353,11 +2652,12 @@ async fn process_api_request(
         }
     };
 
-    let parsed_json = if body_bytes.is_empty() {
-        json!({})
+    let owned_json = if body_bytes.is_empty() {
+        None
     } else {
-        serde_json::from_slice::<Value>(&body_bytes).unwrap_or_else(|_| json!({}))
+        serde_json::from_slice::<Value>(&body_bytes).ok()
     };
+    let parsed_json: &Value = owned_json.as_ref().unwrap_or(&EMPTY_JSON_OBJ);
     let derived_tool_name = format!("{method} {upstream_path}");
     if let Some(header_tool) = header_str_name(&headers, &H_TOOL) {
         if header_tool != derived_tool_name {
@@ -2385,16 +2685,16 @@ async fn process_api_request(
             );
         }
     }
-    let target_uri = upstream_url.clone();
+    let target_uri = upstream_url.as_str();
 
     let eval_req = L7EnforcementInput {
         route_kind,
         method: method.as_str(),
-        target_uri: &target_uri,
+        target_uri,
         tool_name: &tool_name,
         mcp_server_uri: None,
-        canonical_args: &parsed_json,
-        full_json_body: (!body_bytes.is_empty()).then_some(&parsed_json),
+        canonical_args: parsed_json,
+        full_json_body: (!body_bytes.is_empty()).then_some(parsed_json),
         raw_body: (!body_bytes.is_empty()).then_some(body_bytes.as_ref()),
         payload_bytes: body_bytes.len(),
         trace_ctx: &trace_ctx,
@@ -2405,55 +2705,192 @@ async fn process_api_request(
         Err(resp) => return resp,
     };
 
-    let Ok(reqwest_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
-        return deny_response(
-            &state,
-            &DenyContext::minimal(route_kind, method.as_str(), &safe_upstream_url, trace_ctx),
-            &ProxyError::BadRequest(format!("invalid HTTP method `{method}`")),
-            started,
-        );
-    };
-
-    let mut req_builder = state.http_client.request(reqwest_method, &upstream_url);
-    if let Some(ct) = headers.get(axum::http::header::CONTENT_TYPE) {
-        if let Ok(ct_str) = ct.to_str() {
-            if !ct_str.bytes().any(|b| b.is_ascii_control()) {
-                req_builder = req_builder.header("content-type", ct_str);
+    let (status, content_type, resp_bytes) = if upstream_url.starts_with("http://") {
+        let hyper_uri: axum::http::Uri = match upstream_url.parse() {
+            Ok(u) => u,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal(
+                        route_kind,
+                        method.as_str(),
+                        &safe_upstream_url,
+                        trace_ctx,
+                    ),
+                    &ProxyError::UpstreamFailure(format!("invalid API upstream URI: {e}")),
+                    started,
+                );
+            }
+        };
+        let mut req_builder = axum::http::Request::builder()
+            .method(method.clone())
+            .uri(hyper_uri);
+        if let Some(ct) = headers.get(&H_CONTENT_TYPE) {
+            if let Ok(ct_str) = ct.to_str() {
+                if !ct_str.bytes().any(|b| b.is_ascii_control()) {
+                    req_builder = req_builder.header(H_CONTENT_TYPE, ct.clone());
+                }
             }
         }
-    }
-    req_builder = stamp_lineage_headers(
-        req_builder,
-        &headers,
-        enforced.lineage_hex.as_deref(),
-        enforced.receipt_ref.as_deref(),
-        &trace_ctx,
-    );
+        let mut hyper_req = match req_builder.body(Full::new(body_bytes)) {
+            Ok(r) => r,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal(
+                        route_kind,
+                        method.as_str(),
+                        &safe_upstream_url,
+                        trace_ctx,
+                    ),
+                    &ProxyError::UpstreamFailure(format!("failed building upstream request: {e}")),
+                    started,
+                );
+            }
+        };
+        stamp_hyper_lineage_headers(
+            hyper_req.headers_mut(),
+            &headers,
+            enforced.lineage_hex.as_deref(),
+            enforced.receipt_ref.as_deref(),
+            &trace_ctx,
+        );
 
-    let upstream_resp = match req_builder.body(body_bytes).send().await {
-        Ok(r) => r,
-        Err(e) => {
+        let hyper_resp = match tokio::time::timeout(
+            HYPER_UPSTREAM_TIMEOUT,
+            state.hyper_http_client.request(hyper_req),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal(
+                        route_kind,
+                        method.as_str(),
+                        &safe_upstream_url,
+                        trace_ctx,
+                    ),
+                    &ProxyError::UpstreamFailure(e.to_string()),
+                    started,
+                );
+            }
+            Err(_) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal(
+                        route_kind,
+                        method.as_str(),
+                        &safe_upstream_url,
+                        trace_ctx,
+                    ),
+                    &ProxyError::UpstreamFailure("upstream request timed out".to_string()),
+                    started,
+                );
+            }
+        };
+
+        let status = hyper_resp.status();
+        let content_type = validated_http_content_type(hyper_resp.headers());
+        let content_len = parse_http_content_length(hyper_resp.headers());
+        let resp_bytes = match tokio::time::timeout(
+            HYPER_UPSTREAM_TIMEOUT,
+            read_bounded_hyper_body(hyper_resp.into_body(), content_len, MAX_BODY_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal(
+                        route_kind,
+                        method.as_str(),
+                        &safe_upstream_url,
+                        trace_ctx,
+                    ),
+                    &err,
+                    started,
+                );
+            }
+            Err(_) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal(
+                        route_kind,
+                        method.as_str(),
+                        &safe_upstream_url,
+                        trace_ctx,
+                    ),
+                    &ProxyError::UpstreamFailure("timed out reading upstream body".to_string()),
+                    started,
+                );
+            }
+        };
+        (status, content_type, resp_bytes)
+    } else {
+        let Ok(reqwest_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
             return deny_response(
                 &state,
                 &DenyContext::minimal(route_kind, method.as_str(), &safe_upstream_url, trace_ctx),
-                &ProxyError::UpstreamFailure(e.to_string()),
+                &ProxyError::BadRequest(format!("invalid HTTP method `{method}`")),
                 started,
             );
-        }
-    };
+        };
 
-    let status = upstream_resp.status();
-    let content_type = validated_upstream_content_type(upstream_resp.headers());
-    let resp_bytes = match read_bounded_response_bytes(upstream_resp, MAX_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(err) => {
-            return deny_response(
-                &state,
-                &DenyContext::minimal(route_kind, method.as_str(), &safe_upstream_url, trace_ctx),
-                &err,
-                started,
-            );
+        let mut req_builder = state.http_client.request(reqwest_method, &upstream_url);
+        if let Some(ct) = headers.get(&H_CONTENT_TYPE) {
+            if let Ok(ct_str) = ct.to_str() {
+                if !ct_str.bytes().any(|b| b.is_ascii_control()) {
+                    req_builder = req_builder.header(&H_CONTENT_TYPE, ct_str);
+                }
+            }
         }
+        req_builder = stamp_lineage_headers(
+            req_builder,
+            &headers,
+            enforced.lineage_hex.as_deref(),
+            enforced.receipt_ref.as_deref(),
+            &trace_ctx,
+        );
+
+        let upstream_resp = match req_builder.body(body_bytes).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal(
+                        route_kind,
+                        method.as_str(),
+                        &safe_upstream_url,
+                        trace_ctx,
+                    ),
+                    &ProxyError::UpstreamFailure(e.to_string()),
+                    started,
+                );
+            }
+        };
+
+        let status = upstream_resp.status();
+        let content_type = validated_upstream_content_type(upstream_resp.headers());
+        let resp_bytes = match read_bounded_response_bytes(upstream_resp, MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(err) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal(
+                        route_kind,
+                        method.as_str(),
+                        &safe_upstream_url,
+                        trace_ctx,
+                    ),
+                    &err,
+                    started,
+                );
+            }
+        };
+        (status, content_type, resp_bytes)
     };
 
     // Passive CHeaT canary scan on upstream API/Forward response body.
@@ -2466,11 +2903,8 @@ async fn process_api_request(
                 &state,
                 hit,
                 enforced.epoch_prefix,
-                enforced
-                    .actor_spiffe_id
-                    .as_deref()
-                    .unwrap_or(&safe_upstream_url),
-                enforced.agent_checksum.as_deref(),
+                enforced.actor_spiffe_id().unwrap_or(&safe_upstream_url),
+                enforced.agent_checksum(),
                 route_kind,
                 method.as_str(),
                 &safe_upstream_url,
@@ -2492,10 +2926,10 @@ async fn process_api_request(
     )
         .into_response();
     if let Some(ref lineage) = enforced.lineage_hex {
-        attach_header(&mut response, LINEAGE_HEADER_NAME, lineage);
+        attach_header(&mut response, &H_LINEAGE, lineage);
     }
     if let Some(ref rcpt_ref) = enforced.receipt_ref {
-        attach_header(&mut response, RECEIPT_REF_HEADER_NAME, rcpt_ref);
+        attach_header(&mut response, &H_RECEIPT_REF, rcpt_ref);
     }
     attach_trace_headers(&mut response, &trace_ctx);
     response
@@ -2521,10 +2955,25 @@ struct L7EnforcementInput<'a> {
 struct L7EnforcementOutcome {
     epoch_prefix: u64,
     authority_epoch_prefix: u64,
-    actor_spiffe_id: Option<String>,
-    agent_checksum: Option<String>,
+    compiled: Option<Arc<CompiledCapToken>>,
     lineage_hex: Option<String>,
     receipt_ref: Option<String>,
+}
+
+impl L7EnforcementOutcome {
+    #[inline]
+    fn actor_spiffe_id(&self) -> Option<&str> {
+        self.compiled
+            .as_deref()
+            .map(|c| c.active_spiffe_id.as_str())
+    }
+
+    #[inline]
+    fn agent_checksum(&self) -> Option<&str> {
+        self.compiled
+            .as_deref()
+            .map(|c| c.active_agent_checksum.as_ref())
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2536,7 +2985,7 @@ async fn enforce_l7_pipeline(
 ) -> Result<L7EnforcementOutcome, Response> {
     let mode = state.active_mode();
 
-    // Step 1: Raw-header BLAKE3-cached CapToken + BuildTrustBundle agent_checksum + SPIFFE identity.
+    // Step 1: Raw-header cached CapToken + BuildTrustBundle agent_checksum + SPIFFE identity.
     let Some(raw_token) = extract_captoken_header(headers) else {
         if mode == ProxyMode::Enforce {
             let ctx = DenyContext {
@@ -2570,43 +3019,45 @@ async fn enforce_l7_pipeline(
         return Ok(observe_passthrough_receipt(state, input, started));
     };
 
-    let (compiled, spiffe_id, agent_checksum, epoch_prefix) =
-        match verify_token_identity_only(state, raw_token, headers) {
-            Ok(v) => v,
-            Err(err) => {
-                if mode == ProxyMode::Enforce {
-                    let ctx = DenyContext {
-                        route_kind: input.route_kind,
-                        method: input.method,
-                        target_uri: input.target_uri.to_string(),
-                        tool_name: Some(input.tool_name.to_string()),
-                        trace_ctx: input.trace_ctx.clone(),
-                        actor_spiffe_id: None,
-                        epoch_prefix: 0,
-                        agent_checksum: None,
-                        taint_c: 0,
-                        taint_i: 0,
-                        class_uid: OCSF_CLASS_AUTHENTICATION,
-                    };
-                    return Err(deny_response(state, &ctx, &err, started));
-                }
-                let kind = match err {
-                    ProxyError::AgentChecksumMismatch { .. } => {
-                        ShadowFindingKind::AgentChecksumMismatch
-                    }
-                    _ => ShadowFindingKind::InvalidCapToken,
+    let (compiled, epoch_prefix) = match verify_token_identity_only(state, raw_token, headers) {
+        Ok(v) => v,
+        Err(err) => {
+            if mode == ProxyMode::Enforce {
+                let ctx = DenyContext {
+                    route_kind: input.route_kind,
+                    method: input.method,
+                    target_uri: input.target_uri.to_string(),
+                    tool_name: Some(input.tool_name.to_string()),
+                    trace_ctx: input.trace_ctx.clone(),
+                    actor_spiffe_id: None,
+                    epoch_prefix: 0,
+                    agent_checksum: None,
+                    taint_c: 0,
+                    taint_i: 0,
+                    class_uid: OCSF_CLASS_AUTHENTICATION,
                 };
-                record_shadow(
-                    state,
-                    &input.trace_ctx.trace_id,
-                    kind,
-                    input.route_kind,
-                    input.target_uri,
-                    err.to_string(),
-                );
-                return Ok(observe_passthrough_receipt(state, input, started));
+                return Err(deny_response(state, &ctx, &err, started));
             }
-        };
+            let kind = match err {
+                ProxyError::AgentChecksumMismatch { .. } => {
+                    ShadowFindingKind::AgentChecksumMismatch
+                }
+                _ => ShadowFindingKind::InvalidCapToken,
+            };
+            record_shadow(
+                state,
+                &input.trace_ctx.trace_id,
+                kind,
+                input.route_kind,
+                input.target_uri,
+                err.to_string(),
+            );
+            return Ok(observe_passthrough_receipt(state, input, started));
+        }
+    };
+
+    let spiffe_id = compiled.active_spiffe_id.as_str();
+    let agent_checksum = compiled.active_agent_checksum.as_ref();
 
     // Step 2: Wait-free Sparse Epoch-Tree revocation check (<25 ns via ArcSwap).
     if let Some(rec) = check_revoked_prefix(state, compiled.epoch_prefix, epoch_prefix) {
@@ -2621,9 +3072,9 @@ async fn enforce_l7_pipeline(
                 target_uri: input.target_uri.to_string(),
                 tool_name: Some(input.tool_name.to_string()),
                 trace_ctx: input.trace_ctx.clone(),
-                actor_spiffe_id: Some(spiffe_id),
+                actor_spiffe_id: Some(spiffe_id.to_string()),
                 epoch_prefix,
-                agent_checksum: Some(agent_checksum),
+                agent_checksum: Some(agent_checksum.to_string()),
                 taint_c: 0,
                 taint_i: 0,
                 class_uid: OCSF_CLASS_AUTHENTICATION,
@@ -2634,6 +3085,40 @@ async fn enforce_l7_pipeline(
             state,
             &input.trace_ctx.trace_id,
             ShadowFindingKind::RevokedEpoch,
+            input.route_kind,
+            input.target_uri,
+            err.to_string(),
+        );
+    }
+
+    // Step 2b: Lock-free atomic GCRA sliding-window velocity circuit breaker (request rate).
+    if let Err(err) = state
+        .velocity_limiter
+        .check_request_and_spend(epoch_prefix, 0)
+    {
+        if let ProxyError::VelocityLimitExceeded { scope, kind, .. } = err {
+            state.metrics.record_velocity_trip(scope, kind);
+        }
+        if mode == ProxyMode::Enforce {
+            let ctx = DenyContext {
+                route_kind: input.route_kind,
+                method: input.method,
+                target_uri: input.target_uri.to_string(),
+                tool_name: Some(input.tool_name.to_string()),
+                trace_ctx: input.trace_ctx.clone(),
+                actor_spiffe_id: Some(spiffe_id.to_string()),
+                epoch_prefix,
+                agent_checksum: Some(agent_checksum.to_string()),
+                taint_c: 0,
+                taint_i: 0,
+                class_uid: OCSF_CLASS_API_ACTIVITY,
+            };
+            return Err(deny_response(state, &ctx, &err, started));
+        }
+        record_shadow(
+            state,
+            &input.trace_ctx.trace_id,
+            ShadowFindingKind::VelocityLimitExceeded,
             input.route_kind,
             input.target_uri,
             err.to_string(),
@@ -2676,7 +3161,7 @@ async fn enforce_l7_pipeline(
         target_uri: input.target_uri,
         requested_spend_microusd: current_spend,
         now_unix_sec: state.now_unix_sec(),
-        active_agent_checksum: &agent_checksum,
+        active_agent_checksum: agent_checksum,
         active_context_class: context_class,
     };
     if let Err(err) = compiled.authorize(&auth_query) {
@@ -2688,9 +3173,9 @@ async fn enforce_l7_pipeline(
                 target_uri: input.target_uri.to_string(),
                 tool_name: Some(input.tool_name.to_string()),
                 trace_ctx: input.trace_ctx.clone(),
-                actor_spiffe_id: Some(spiffe_id),
+                actor_spiffe_id: Some(spiffe_id.to_string()),
                 epoch_prefix,
-                agent_checksum: Some(agent_checksum),
+                agent_checksum: Some(agent_checksum.to_string()),
                 taint_c: 0,
                 taint_i: 0,
                 class_uid: OCSF_CLASS_AUTHENTICATION,
@@ -2722,8 +3207,8 @@ async fn enforce_l7_pipeline(
                 state,
                 hit,
                 epoch_prefix,
-                &spiffe_id,
-                Some(&agent_checksum),
+                spiffe_id,
+                Some(agent_checksum),
                 input.route_kind,
                 input.method,
                 input.target_uri,
@@ -2739,7 +3224,7 @@ async fn enforce_l7_pipeline(
     }
 
     // Step 5: Wait-free FIDES (C,I) Taint Lattice & pre-indexed Progent TaintPdp evaluation.
-    let (context_label, arg_labels) =
+    let (context_label, arg_label) =
         match compute_request_taint(state, headers, &compiled, context_class) {
             Ok(pair) => pair,
             Err(err) => {
@@ -2750,9 +3235,9 @@ async fn enforce_l7_pipeline(
                         target_uri: input.target_uri.to_string(),
                         tool_name: Some(input.tool_name.to_string()),
                         trace_ctx: input.trace_ctx.clone(),
-                        actor_spiffe_id: Some(spiffe_id.clone()),
+                        actor_spiffe_id: Some(spiffe_id.to_string()),
                         epoch_prefix,
-                        agent_checksum: Some(agent_checksum.clone()),
+                        agent_checksum: Some(agent_checksum.to_string()),
                         taint_c: 0,
                         taint_i: TAINT_I_UNTRUSTED,
                         class_uid: OCSF_CLASS_API_ACTIVITY,
@@ -2764,7 +3249,7 @@ async fn enforce_l7_pipeline(
                     let _ = emit_containment_trigger(
                         state,
                         epoch_prefix,
-                        &spiffe_id,
+                        spiffe_id,
                         0,
                         ContainmentTriggerReason::TaintViolation,
                         &ocsf_sha,
@@ -2784,21 +3269,22 @@ async fn enforce_l7_pipeline(
                     input.target_uri,
                     err.to_string(),
                 );
-                (TaintLabel::clean_signed(), Vec::new())
+                (TaintLabel::clean_signed(), None)
             }
         };
 
     // Account TaintPdp per-session call caps against the immutable 48-bit mandate root so rotating
-    // 16-bit branch suffixes cannot bypass per-session Progent ceilings.
-    let session_id = format_epoch_prefix(compiled.epoch_prefix & MANDATE_ROOT_MASK);
+    // 16-bit branch suffixes cannot bypass per-session Progent ceilings (zero-alloc stack hex!).
+    let session_id = format_epoch_prefix_stack(compiled.epoch_prefix & MANDATE_ROOT_MASK);
+    let arg_slice = arg_label.as_slice();
     let declassifier_id = header_str_name(headers, &H_DECLASSIFIER);
     let has_valid_intent_seal = !compiled.root_seal_id.is_empty();
     let pdp = state.taint_pdp.load();
     let taint_eval = pdp.evaluate_with_counters(
         &ToolInvocationRequest {
-            session_id: &session_id,
+            session_id: session_id.as_str(),
             context_label,
-            arg_labels: &arg_labels,
+            arg_labels: arg_slice,
             tool_name: input.tool_name,
             sink_uri: input.target_uri,
             payload_bytes: input.payload_bytes,
@@ -2823,9 +3309,9 @@ async fn enforce_l7_pipeline(
                     target_uri: input.target_uri.to_string(),
                     tool_name: Some(input.tool_name.to_string()),
                     trace_ctx: input.trace_ctx.clone(),
-                    actor_spiffe_id: Some(spiffe_id.clone()),
+                    actor_spiffe_id: Some(spiffe_id.to_string()),
                     epoch_prefix,
-                    agent_checksum: Some(agent_checksum.clone()),
+                    agent_checksum: Some(agent_checksum.to_string()),
                     taint_c: context_label.taint_c,
                     taint_i: context_label.taint_i,
                     class_uid: OCSF_CLASS_API_ACTIVITY,
@@ -2837,7 +3323,7 @@ async fn enforce_l7_pipeline(
                 let _ = emit_containment_trigger(
                     state,
                     epoch_prefix,
-                    &spiffe_id,
+                    spiffe_id,
                     0,
                     ContainmentTriggerReason::TaintViolation,
                     &ocsf_sha,
@@ -2864,8 +3350,8 @@ async fn enforce_l7_pipeline(
     // Step 6: Lock-free atomic Tiered CAP Lease check (`Tier0` <= 2s, `Tier1` <= 10s, `Tier2` <= 60s).
     let bundle_requires_ebdp = state
         .mcp_pins
-        .read()
-        .as_ref()
+        .load()
+        .as_deref()
         .is_some_and(|reg| reg.requires_tier0_ebdp(input.tool_name));
     let lease_tier = if is_tier0_sink || bundle_requires_ebdp {
         LeaseTier::Tier0
@@ -2883,9 +3369,9 @@ async fn enforce_l7_pipeline(
                 target_uri: input.target_uri.to_string(),
                 tool_name: Some(input.tool_name.to_string()),
                 trace_ctx: input.trace_ctx.clone(),
-                actor_spiffe_id: Some(spiffe_id),
+                actor_spiffe_id: Some(spiffe_id.to_string()),
                 epoch_prefix,
-                agent_checksum: Some(agent_checksum),
+                agent_checksum: Some(agent_checksum.to_string()),
                 taint_c: effective_label.taint_c,
                 taint_i: effective_label.taint_i,
                 class_uid: OCSF_CLASS_AUTHENTICATION,
@@ -2910,7 +3396,7 @@ async fn enforce_l7_pipeline(
         ebdp_header,
         ebdp_required,
         &compiled,
-        &agent_checksum,
+        agent_checksum,
         input,
     ) {
         Ok(verified) => verified,
@@ -2922,9 +3408,9 @@ async fn enforce_l7_pipeline(
                     target_uri: input.target_uri.to_string(),
                     tool_name: Some(input.tool_name.to_string()),
                     trace_ctx: input.trace_ctx.clone(),
-                    actor_spiffe_id: Some(spiffe_id.clone()),
+                    actor_spiffe_id: Some(spiffe_id.to_string()),
                     epoch_prefix,
-                    agent_checksum: Some(agent_checksum),
+                    agent_checksum: Some(agent_checksum.to_string()),
                     taint_c: effective_label.taint_c,
                     taint_i: effective_label.taint_i,
                     class_uid: OCSF_CLASS_API_ACTIVITY,
@@ -2937,7 +3423,7 @@ async fn enforce_l7_pipeline(
                     let _ = emit_containment_trigger(
                         state,
                         epoch_prefix,
-                        &spiffe_id,
+                        spiffe_id,
                         0,
                         reason,
                         &ocsf_sha,
@@ -2966,13 +3452,13 @@ async fn enforce_l7_pipeline(
         }
     };
 
-    // Stamp verified 16-byte X-Caplock-Lineage (stack LUT!) + emit signed ActionReceipt/v1.
+    // Stamp verified 16-byte X-Caplock-Lineage (stack LUT!) + async zero-Ed25519 receipt enqueue!
     let cap_bits = build_lineage_cap_bits(state, has_valid_intent_seal, ebdp_verified);
     let lineage = LineageTaintV1::from_label(epoch_prefix, effective_label, cap_bits);
     let lineage_hex_stack = lineage.encode_hex_stack(&state.config.lineage_session_key);
     let lineage_hex = lineage_hex_stack.as_str().to_string();
 
-    let signed = record_allow_receipt(
+    let receipt_ref = enqueue_allow_receipt(
         state,
         &AllowReceiptInput {
             route_kind: input.route_kind,
@@ -2980,9 +3466,9 @@ async fn enforce_l7_pipeline(
             target_uri: input.target_uri,
             tool_name: Some(input.tool_name),
             trace_ctx: input.trace_ctx,
-            actor_spiffe_id: Some(&spiffe_id),
+            actor_spiffe_id: Some(spiffe_id),
             epoch_prefix,
-            agent_checksum: Some(&agent_checksum),
+            agent_checksum: Some(agent_checksum),
             taint_c: effective_label.taint_c,
             taint_i: effective_label.taint_i,
             http_status: 200,
@@ -2994,13 +3480,13 @@ async fn enforce_l7_pipeline(
         started,
     );
 
+    let authority_epoch_prefix = compiled.epoch_prefix;
     Ok(L7EnforcementOutcome {
         epoch_prefix,
-        authority_epoch_prefix: compiled.epoch_prefix,
-        actor_spiffe_id: Some(spiffe_id),
-        agent_checksum: Some(agent_checksum),
+        authority_epoch_prefix,
+        compiled: Some(compiled),
         lineage_hex: Some(lineage_hex),
-        receipt_ref: signed.map(|s| s.receipt_ref),
+        receipt_ref,
     })
 }
 
@@ -3095,8 +3581,8 @@ fn resolve_expected_manifest_hash(
     mcp_server_uri: Option<&str>,
 ) -> Result<String, (ProxyError, Option<ContainmentTriggerReason>)> {
     if let Some(server_uri) = mcp_server_uri {
-        let guard = state.mcp_pins.read();
-        if let Some(reg) = guard.as_ref() {
+        let guard = state.mcp_pins.load();
+        if let Some(reg) = guard.as_deref() {
             match reg.verify_live_manifest_digest(server_uri, &permit.tool_manifest_hash) {
                 Ok(()) => return Ok(permit.tool_manifest_hash.clone()),
                 Err(TokenError::ManifestDrift {
@@ -3134,7 +3620,7 @@ fn verify_token_identity_only(
     state: &ProxyState,
     raw_token: &str,
     headers: &HeaderMap,
-) -> Result<(Arc<CompiledCapToken>, String, String, u64), ProxyError> {
+) -> Result<(Arc<CompiledCapToken>, u64), ProxyError> {
     verify_token_identity_and_target(state, raw_token, headers, None)
 }
 
@@ -3143,7 +3629,7 @@ fn verify_token_identity_and_target(
     raw_token: &str,
     headers: &HeaderMap,
     expected_target_uri: Option<&str>,
-) -> Result<(Arc<CompiledCapToken>, String, String, u64), ProxyError> {
+) -> Result<(Arc<CompiledCapToken>, u64), ProxyError> {
     let compiled = state
         .captoken_verifier
         .verify_raw_header(raw_token, &state.config.captoken_root_verifying_key)
@@ -3172,19 +3658,14 @@ fn verify_token_identity_and_target(
                 )));
             }
         }
-        if compiled.forbidden_exact.contains(target_uri)
-            || compiled
-                .forbidden_prefixes
-                .iter()
-                .any(|p| target_uri.starts_with(p.as_str()))
-        {
+        if compiled.is_target_forbidden(target_uri) {
             return Err(ProxyError::InvalidCapToken(format!(
                 "target_uri `{target_uri}` matched forbidden sink"
             )));
         }
     }
 
-    let active_spiffe = compiled.active_spiffe_id.as_str().to_string();
+    let active_spiffe = compiled.active_spiffe_id.as_str();
     if let Some(claimed_spiffe) = header_str_name(headers, &H_SPIFFE_ID) {
         let parsed = SpiffeId::parse(claimed_spiffe)
             .map_err(|e| ProxyError::InvalidCapToken(e.to_string()))?;
@@ -3196,18 +3677,16 @@ fn verify_token_identity_and_target(
         }
     }
 
-    let observed_checksum = header_str_name(headers, &H_AGENT_CHECKSUM).map_or_else(
-        || compiled.active_agent_checksum.to_string(),
-        ToString::to_string,
-    );
+    let observed_checksum = header_str_name(headers, &H_AGENT_CHECKSUM)
+        .unwrap_or(compiled.active_agent_checksum.as_ref());
     if observed_checksum != compiled.active_agent_checksum.as_ref() {
         return Err(ProxyError::AgentChecksumMismatch {
-            observed: observed_checksum,
+            observed: observed_checksum.to_string(),
         });
     }
-    if !state.is_agent_checksum_allowed(&observed_checksum) {
+    if !state.is_agent_checksum_allowed(observed_checksum) {
         return Err(ProxyError::AgentChecksumMismatch {
-            observed: observed_checksum,
+            observed: observed_checksum.to_string(),
         });
     }
 
@@ -3234,7 +3713,7 @@ fn verify_token_identity_and_target(
         auth_ep
     };
 
-    Ok((compiled, active_spiffe, observed_checksum, epoch_prefix))
+    Ok((compiled, epoch_prefix))
 }
 
 fn check_revoked_prefix(
@@ -3283,7 +3762,7 @@ fn compute_request_taint(
     headers: &HeaderMap,
     compiled: &CompiledCapToken,
     context_class: ContextClass,
-) -> Result<(TaintLabel, Vec<TaintLabel>), ProxyError> {
+) -> Result<(TaintLabel, Option<TaintLabel>), ProxyError> {
     let mut label = if context_class == ContextClass::UntrustedWorkerZeroSecret {
         TaintLabel::untrusted()
     } else if !compiled.root_seal_id.is_empty() {
@@ -3326,13 +3805,14 @@ fn compute_request_taint(
         label = label.join(TaintLabel::new(TAINT_C_CLEAN, i));
     }
 
-    let mut arg_labels = Vec::new();
-    if let Some(raw_arg_i) = header_str_name(headers, &H_ARG_TAINT_I) {
+    let arg_label = if let Some(raw_arg_i) = header_str_name(headers, &H_ARG_TAINT_I) {
         let i = parse_hex_or_dec_u16(raw_arg_i)?;
-        arg_labels.push(TaintLabel::new(TAINT_C_CLEAN, i));
-    }
+        Some(TaintLabel::new(TAINT_C_CLEAN, i))
+    } else {
+        None
+    };
 
-    Ok((label, arg_labels))
+    Ok((label, arg_label))
 }
 
 fn parse_hex_or_dec_u32(raw: &str) -> Result<u32, ProxyError> {
@@ -3532,6 +4012,9 @@ async fn handle_cheat_hit(
         &state.config.proxy_signing_seed,
     ) {
         Ok(trip) => {
+            if let Ok(wire) = trip.revocation_frame.encode() {
+                let _ = state.epoch_sync_log.record_frame(wire);
+            }
             let _ = emit_signed_containment_trigger(state, trip.containment_trigger).await;
         }
         Err(err) => {
@@ -3563,6 +4046,7 @@ fn revoke_and_gossip(state: &ProxyState, epoch_prefix: u64, reason: RevocationRe
         now_ms,
     ) {
         if let Ok(wire) = frame.sign_and_encode(&state.config.proxy_signing_seed) {
+            let _ = state.epoch_sync_log.record_frame(wire);
             let _ = state.gossip_hub.publish_raw(wire);
         }
     }
@@ -3582,6 +4066,68 @@ fn build_lineage_cap_bits(state: &ProxyState, has_oob_seal: bool, ebdp_ok: bool)
     bits
 }
 
+#[inline]
+fn format_baggage_lineage_stack(lineage_hex: &str) -> Option<[u8; 48]> {
+    const PREFIX: &[u8; 16] = b"caplock-lineage=";
+    let hex_bytes = lineage_hex.as_bytes();
+    if hex_bytes.len() != 32 {
+        return None;
+    }
+    let mut buf = [0_u8; 48];
+    buf[..16].copy_from_slice(PREFIX);
+    buf[16..48].copy_from_slice(hex_bytes);
+    Some(buf)
+}
+
+fn stamp_hyper_lineage_headers(
+    out_headers: &mut HeaderMap,
+    incoming_headers: &HeaderMap,
+    lineage_hex: Option<&str>,
+    receipt_ref: Option<&str>,
+    trace_ctx: &TraceContext,
+) {
+    if let Ok(hv) = HeaderValue::from_str(&trace_ctx.trace_id) {
+        out_headers.insert(H_TRACE_ID, hv);
+    }
+    let tp = trace_ctx.outbound_traceparent_stack();
+    if let Ok(hv) = HeaderValue::from_bytes(&tp) {
+        out_headers.insert(H_TRACEPARENT, hv);
+    }
+    if let Some(ref ts) = trace_ctx.tracestate {
+        if let Ok(hv) = HeaderValue::from_str(ts.as_str()) {
+            out_headers.insert(H_TRACESTATE, hv);
+        }
+    }
+    if let Some(hex) = lineage_hex {
+        if let Ok(hv) = HeaderValue::from_str(hex) {
+            out_headers.insert(H_LINEAGE, hv);
+        }
+        if incoming_headers.get(&H_BAGGAGE).is_none() {
+            if let Some(buf) = format_baggage_lineage_stack(hex) {
+                if let Ok(hv) = HeaderValue::from_bytes(&buf) {
+                    out_headers.insert(H_BAGGAGE, hv);
+                }
+            } else {
+                let baggage = merge_w3c_baggage(None, hex);
+                if let Ok(hv) = HeaderValue::from_str(&baggage) {
+                    out_headers.insert(H_BAGGAGE, hv);
+                }
+            }
+        } else {
+            let combined_baggage = join_baggage_headers(incoming_headers);
+            let baggage = merge_w3c_baggage(combined_baggage.as_deref(), hex);
+            if let Ok(hv) = HeaderValue::from_str(&baggage) {
+                out_headers.insert(H_BAGGAGE, hv);
+            }
+        }
+    }
+    if let Some(rcpt) = receipt_ref {
+        if let Ok(hv) = HeaderValue::from_str(rcpt) {
+            out_headers.insert(H_RECEIPT_REF, hv);
+        }
+    }
+}
+
 fn stamp_lineage_headers(
     mut builder: reqwest::RequestBuilder,
     incoming_headers: &HeaderMap,
@@ -3589,20 +4135,33 @@ fn stamp_lineage_headers(
     receipt_ref: Option<&str>,
     trace_ctx: &TraceContext,
 ) -> reqwest::RequestBuilder {
-    builder = builder
-        .header(HEADER_TRACE_ID, &trace_ctx.trace_id)
-        .header(HEADER_TRACEPARENT, trace_ctx.outbound_traceparent());
+    builder = builder.header(&H_TRACE_ID, &trace_ctx.trace_id);
+    let tp = trace_ctx.outbound_traceparent_stack();
+    if let Ok(hv) = HeaderValue::from_bytes(&tp) {
+        builder = builder.header(&H_TRACEPARENT, hv);
+    }
     if let Some(ref ts) = trace_ctx.tracestate {
-        builder = builder.header(HEADER_TRACESTATE, ts.as_str());
+        builder = builder.header(&H_TRACESTATE, ts.as_str());
     }
     if let Some(hex) = lineage_hex {
-        builder = builder.header(LINEAGE_HEADER_NAME, hex);
-        let combined_baggage = join_baggage_headers(incoming_headers);
-        let baggage = merge_w3c_baggage(combined_baggage.as_deref(), hex);
-        builder = builder.header("baggage", baggage);
+        builder = builder.header(&H_LINEAGE, hex);
+        if incoming_headers.get(&H_BAGGAGE).is_none() {
+            if let Some(buf) = format_baggage_lineage_stack(hex) {
+                if let Ok(hv) = HeaderValue::from_bytes(&buf) {
+                    builder = builder.header(&H_BAGGAGE, hv);
+                }
+            } else {
+                let baggage = merge_w3c_baggage(None, hex);
+                builder = builder.header(&H_BAGGAGE, baggage);
+            }
+        } else {
+            let combined_baggage = join_baggage_headers(incoming_headers);
+            let baggage = merge_w3c_baggage(combined_baggage.as_deref(), hex);
+            builder = builder.header(&H_BAGGAGE, baggage);
+        }
     }
     if let Some(rcpt) = receipt_ref {
-        builder = builder.header(RECEIPT_REF_HEADER_NAME, rcpt);
+        builder = builder.header(&H_RECEIPT_REF, rcpt);
     }
     builder
 }
@@ -3627,7 +4186,7 @@ fn resolve_mcp_upstream_url(
     mcp_server_uri: &str,
     subpath: Option<&str>,
 ) -> Result<String, ProxyError> {
-    let upstreams = state.active_upstreams();
+    let upstreams = state.active_upstreams_guard();
     if let Some(mapped) = upstreams.mcp_routes.get(mcp_server_uri) {
         return Ok(mapped.clone());
     }
@@ -3649,7 +4208,7 @@ fn resolve_llm_upstream_url(
     upstream_path: &str,
     query: Option<&str>,
 ) -> Result<String, ProxyError> {
-    let upstreams = state.active_upstreams();
+    let upstreams = state.active_upstreams_guard();
     let base = upstreams
         .llm_routes
         .get(&provider.to_ascii_lowercase())
@@ -3674,7 +4233,7 @@ fn resolve_api_or_forward_url(
     query: Option<&str>,
     is_forward_mode: bool,
 ) -> Result<(String, String), ProxyError> {
-    let upstreams = state.active_upstreams();
+    let upstreams = state.active_upstreams_guard();
     if is_forward_mode {
         if !upstreams.allow_forward_proxy {
             return Err(ProxyError::UpstreamNotConfigured(
@@ -3931,12 +4490,41 @@ fn json_serialized_len(val: &Value) -> usize {
 }
 
 fn validated_upstream_content_type(headers: &reqwest::header::HeaderMap) -> String {
+    validated_http_content_type(headers)
+}
+
+fn validated_http_content_type(headers: &HeaderMap) -> String {
     headers
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(&H_CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control()))
         .unwrap_or("application/json")
         .to_string()
+}
+
+fn extract_http_mcp_session_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(&H_MCP_SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.bytes().any(|b| b.is_ascii_control()))
+        .map(ToString::to_string)
+}
+
+fn parse_http_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(&H_CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn client_accepts_sse(headers: &HeaderMap) -> bool {
+    headers.get_all(axum::http::header::ACCEPT).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',')
+                .map(|part| part.split(';').next().unwrap_or(part).trim())
+                .any(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+        })
+    })
 }
 
 fn payload_too_large_response(
@@ -3971,6 +4559,8 @@ fn payload_too_large_response(
         http_status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
         spend_microusd: None,
         lineage_hex: None,
+        chain_seq: None,
+        prev_receipt_digest: None,
         sig: String::new(),
     };
     let signed = state.receipt_logger.record(receipt).ok();
@@ -3989,29 +4579,149 @@ fn payload_too_large_response(
     });
     let mut response = (StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response();
     if let Some(rcpt) = signed {
-        attach_header(&mut response, RECEIPT_REF_HEADER_NAME, &rcpt.receipt_ref);
+        attach_header(&mut response, &H_RECEIPT_REF, &rcpt.receipt_ref);
     }
     attach_trace_headers(&mut response, &ctx.trace_ctx);
     response
+}
+
+async fn next_hyper_data_frame(
+    body: &mut hyper::body::Incoming,
+) -> Result<Option<Bytes>, ProxyError> {
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| {
+            ProxyError::UpstreamFailure(format!("failed reading upstream body: {e}"))
+        })?;
+        if let Ok(data) = frame.into_data() {
+            if !data.is_empty() {
+                return Ok(Some(data));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Zero-copy single-frame bounded body collector for `hyper::body::Incoming`.
+///
+/// Returns the first `Bytes` frame directly with **0 `Vec` allocations and 0 `memcpy`** when the
+/// response fits in a single HTTP/1.1 frame, while strictly enforcing `max_bytes` and draining
+/// EOF so idle keep-alive sockets return cleanly to the `hyper-util` pool.
+async fn read_bounded_hyper_body(
+    mut body: hyper::body::Incoming,
+    content_length: Option<u64>,
+    max_bytes: usize,
+) -> Result<Bytes, ProxyError> {
+    if let Some(len) = content_length {
+        match usize::try_from(len) {
+            Ok(n) if n <= max_bytes => {}
+            _ => {
+                return Err(ProxyError::UpstreamFailure(format!(
+                    "upstream response exceeds {max_bytes}-byte limit"
+                )));
+            }
+        }
+    }
+
+    let Some(first) = next_hyper_data_frame(&mut body).await? else {
+        return Ok(Bytes::new());
+    };
+    if first.len() > max_bytes {
+        return Err(ProxyError::UpstreamFailure(format!(
+            "upstream response exceeded {max_bytes}-byte limit"
+        )));
+    }
+    if http_body::Body::is_end_stream(&body) {
+        return Ok(first);
+    }
+
+    let Some(second) = next_hyper_data_frame(&mut body).await? else {
+        return Ok(first);
+    };
+    let combined_len = first.len().saturating_add(second.len());
+    if combined_len > max_bytes {
+        return Err(ProxyError::UpstreamFailure(format!(
+            "upstream response exceeded {max_bytes}-byte limit"
+        )));
+    }
+
+    let initial_cap = content_length
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= max_bytes)
+        .map_or(combined_len, |n| n.max(combined_len));
+    let mut buf = Vec::with_capacity(initial_cap);
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+
+    while let Some(chunk) = next_hyper_data_frame(&mut body).await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ProxyError::UpstreamFailure(format!(
+                "upstream response exceeded {max_bytes}-byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
+async fn next_reqwest_nonempty_chunk(
+    resp: &mut reqwest::Response,
+) -> Result<Option<Bytes>, ProxyError> {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ProxyError::UpstreamFailure(format!("failed reading upstream body: {e}")))?
+    {
+        if !chunk.is_empty() {
+            return Ok(Some(chunk));
+        }
+    }
+    Ok(None)
 }
 
 async fn read_bounded_response_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Bytes, ProxyError> {
-    if let Some(len) = resp.content_length() {
-        if usize::try_from(len).map_or(true, |n| n > max_bytes) {
-            return Err(ProxyError::UpstreamFailure(format!(
-                "upstream response exceeds {max_bytes}-byte limit"
-            )));
+    let content_length = resp.content_length();
+    if let Some(len) = content_length {
+        match usize::try_from(len) {
+            Ok(n) if n <= max_bytes => {}
+            _ => {
+                return Err(ProxyError::UpstreamFailure(format!(
+                    "upstream response exceeds {max_bytes}-byte limit"
+                )));
+            }
         }
     }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| ProxyError::UpstreamFailure(format!("failed reading upstream body: {e}")))?
-    {
+
+    let Some(first) = next_reqwest_nonempty_chunk(&mut resp).await? else {
+        return Ok(Bytes::new());
+    };
+    if first.len() > max_bytes {
+        return Err(ProxyError::UpstreamFailure(format!(
+            "upstream response exceeded {max_bytes}-byte limit"
+        )));
+    }
+    // Zero-copy single-frame fast path: 0 Vec allocations, 0 memcpy!
+    let Some(second) = next_reqwest_nonempty_chunk(&mut resp).await? else {
+        return Ok(first);
+    };
+    let combined_len = first.len().saturating_add(second.len());
+    if combined_len > max_bytes {
+        return Err(ProxyError::UpstreamFailure(format!(
+            "upstream response exceeded {max_bytes}-byte limit"
+        )));
+    }
+
+    let initial_cap = content_length
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= max_bytes)
+        .map_or(combined_len, |n| n.max(combined_len));
+    let mut buf = Vec::with_capacity(initial_cap);
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+
+    while let Some(chunk) = next_reqwest_nonempty_chunk(&mut resp).await? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(ProxyError::UpstreamFailure(format!(
                 "upstream response exceeded {max_bytes}-byte limit"
@@ -4054,22 +4764,20 @@ fn header_str_name<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a 
         .filter(|s| !s.is_empty())
 }
 
-fn attach_header(response: &mut Response, name: &'static str, value: &str) {
-    if let (Ok(h_name), Ok(h_val)) = (
-        HeaderName::from_bytes(name.as_bytes()),
-        HeaderValue::from_str(value),
-    ) {
-        response.headers_mut().insert(h_name, h_val);
+#[inline]
+fn attach_header(response: &mut Response, name: &HeaderName, value: &str) {
+    if let Ok(h_val) = HeaderValue::from_str(value) {
+        response.headers_mut().insert(name.clone(), h_val);
     }
 }
 
+#[inline]
 fn attach_trace_headers(response: &mut Response, trace_ctx: &TraceContext) {
-    attach_header(
-        response,
-        HEADER_TRACEPARENT,
-        &trace_ctx.outbound_traceparent(),
-    );
-    attach_header(response, HEADER_TRACE_ID, &trace_ctx.trace_id);
+    let tp = trace_ctx.outbound_traceparent_stack();
+    if let Ok(hv) = HeaderValue::from_bytes(&tp) {
+        response.headers_mut().insert(H_TRACEPARENT, hv);
+    }
+    attach_header(response, &H_TRACE_ID, &trace_ctx.trace_id);
 }
 
 fn record_shadow(
@@ -4095,7 +4803,7 @@ fn observe_passthrough_receipt(
     input: &L7EnforcementInput<'_>,
     started: Instant,
 ) -> L7EnforcementOutcome {
-    let signed = record_allow_receipt(
+    let receipt_ref = enqueue_allow_receipt(
         state,
         &AllowReceiptInput {
             route_kind: input.route_kind,
@@ -4119,10 +4827,9 @@ fn observe_passthrough_receipt(
     L7EnforcementOutcome {
         epoch_prefix: 0,
         authority_epoch_prefix: 0,
-        actor_spiffe_id: None,
-        agent_checksum: None,
+        compiled: None,
         lineage_hex: None,
-        receipt_ref: signed.map(|s| s.receipt_ref),
+        receipt_ref,
     }
 }
 
@@ -4181,11 +4888,11 @@ struct AllowReceiptInput<'a> {
     reason_code: &'a str,
 }
 
-fn record_allow_receipt(
+fn build_allow_receipt(
     state: &ProxyState,
     input: &AllowReceiptInput<'_>,
     started: Instant,
-) -> Option<SignedActionReceipt> {
+) -> (ActionReceiptV1, u64) {
     let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let receipt = ActionReceiptV1 {
         schema: ACTION_RECEIPT_SCHEMA_V1.to_string(),
@@ -4213,8 +4920,39 @@ fn record_allow_receipt(
         http_status: input.http_status,
         spend_microusd: input.spend_microusd,
         lineage_hex: input.lineage_hex.map(ToString::to_string),
+        chain_seq: None,
+        prev_receipt_digest: None,
         sig: String::new(),
     };
+    (receipt, latency_us)
+}
+
+/// Zero-Ed25519 async fast path for `ALLOW` / shadow-passthrough receipts where only
+/// `X-Caplock-Receipt-Ref` is needed on the HTTP response critical path.
+fn enqueue_allow_receipt(
+    state: &ProxyState,
+    input: &AllowReceiptInput<'_>,
+    started: Instant,
+) -> Option<String> {
+    let (receipt, latency_us) = build_allow_receipt(state, input, started);
+    state.metrics.record_decision(
+        input.route_kind,
+        input.http_status,
+        input.decision,
+        input.reason_code,
+        latency_us,
+    );
+    state.receipt_logger.enqueue_with_ref(receipt).ok()
+}
+
+/// Synchronous barrier path for allow receipts that also need `signed.ocsf_sha256` immediately
+/// (e.g., post-reconciliation spend cap breach triggering `ContainmentTrigger/v1`).
+fn record_allow_receipt_sync(
+    state: &ProxyState,
+    input: &AllowReceiptInput<'_>,
+    started: Instant,
+) -> Option<SignedActionReceipt> {
+    let (receipt, latency_us) = build_allow_receipt(state, input, started);
     state.metrics.record_decision(
         input.route_kind,
         input.http_status,
@@ -4260,6 +4998,8 @@ fn record_deny_receipt(
         http_status,
         spend_microusd: None,
         lineage_hex: None,
+        chain_seq: None,
+        prev_receipt_digest: None,
         sig: String::new(),
     };
     state.metrics.record_decision(
@@ -4295,8 +5035,12 @@ fn build_error_response(
         "trace_id": signed.map(|s| s.receipt.trace_id.as_str()),
     });
     let mut response = (status, Json(body)).into_response();
+    if let ProxyError::VelocityLimitExceeded { retry_after_ms, .. } = err {
+        let retry_after_secs = retry_after_ms.div_ceil(1_000).max(1);
+        attach_header(&mut response, &H_RETRY_AFTER, &retry_after_secs.to_string());
+    }
     if let Some(rcpt) = signed {
-        attach_header(&mut response, RECEIPT_REF_HEADER_NAME, &rcpt.receipt_ref);
+        attach_header(&mut response, &H_RECEIPT_REF, &rcpt.receipt_ref);
     }
     if let Some(tc) = trace_ctx {
         attach_trace_headers(&mut response, tc);
@@ -4314,6 +5058,7 @@ fn fallback_ocsf_sha256() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caplock_taint::LINEAGE_HEADER_NAME;
 
     #[test]
     #[allow(clippy::too_many_lines)]

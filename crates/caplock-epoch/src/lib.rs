@@ -25,6 +25,7 @@ pub mod cheat;
 pub mod epoch_tree;
 pub mod error;
 pub mod signals;
+pub mod sync;
 
 pub use cap_lease::{
     CapLeaseEnforcer, CapLeasePolicy, LeaseGrant, LeaseSnapshot, LeaseTier,
@@ -35,12 +36,12 @@ pub use cheat::{
     CheatTripResult, CheatTripwire,
 };
 pub use epoch_tree::{
-    derive_child_epoch_prefix, format_epoch_prefix, mask_epoch_prefix, parse_epoch_prefix_hex,
-    prefix_bitmask, prefix_contains, EpochFrameCommand, EpochGossipHub, EpochGossipSubscriber,
-    EpochRevocationFrameV1, EpochTree, RevocationReasonCode, RevocationRecord,
-    DEFAULT_GOSSIP_CHANNEL_CAPACITY, DEFAULT_HEARTBEAT_FUTURE_SKEW_MS, EPOCH_FRAME_VERSION_V1,
-    EPOCH_PREFIX_HEX_LEN, EPOCH_REVOCATION_FRAME_BYTES, EPOCH_REVOCATION_HEADER_BYTES,
-    FRAME_FLAG_PROPAGATE_BULKHEAD, FRAME_FLAG_TIER0_FAIL_CLOSED,
+    derive_child_epoch_prefix, format_epoch_prefix, format_epoch_prefix_stack, mask_epoch_prefix,
+    parse_epoch_prefix_hex, prefix_bitmask, prefix_contains, EpochFrameCommand, EpochGossipHub,
+    EpochGossipSubscriber, EpochPrefixHex, EpochRevocationFrameV1, EpochTree, RevocationReasonCode,
+    RevocationRecord, DEFAULT_GOSSIP_CHANNEL_CAPACITY, DEFAULT_HEARTBEAT_FUTURE_SKEW_MS,
+    EPOCH_FRAME_VERSION_V1, EPOCH_PREFIX_HEX_LEN, EPOCH_REVOCATION_FRAME_BYTES,
+    EPOCH_REVOCATION_HEADER_BYTES, FRAME_FLAG_PROPAGATE_BULKHEAD, FRAME_FLAG_TIER0_FAIL_CLOSED,
 };
 pub use error::EpochError;
 pub use signals::{
@@ -54,6 +55,11 @@ pub use signals::{
     DEFAULT_BULKHEAD_TRIGGER_SOCK, DEFAULT_CAPLOCK_CONTROL_SOCK, DEFAULT_KILL_REPLAY_CAPACITY,
     DEFAULT_SIGNAL_FRESHNESS_MS, KILLSIGNAL_DOMAIN_SEP, KILLSIGNAL_SCHEMA_V1,
     MAX_UDS_NDJSON_FRAME_BYTES,
+};
+pub use sync::{
+    verify_and_apply_sync_batch, EpochSyncBatchOutcome, EpochSyncLog,
+    DEFAULT_EPOCH_SYNC_LOG_CAPACITY, EPOCH_ROOT_SCHEMA_V1, EPOCH_SYNC_SCHEMA_V1,
+    MAX_EPOCH_SYNC_BATCH,
 };
 
 /// Canonical wire schema identifier alias for inbound `KillSignal/v1` revocation triggers.

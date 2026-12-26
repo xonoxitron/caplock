@@ -12,7 +12,9 @@
 //! typically `1..=4`, accelerated via an atomic 64-bit active-level mask and Roaring Bitmaps).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{BuildHasher, Hasher};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -48,6 +50,92 @@ pub const DEFAULT_HEARTBEAT_FUTURE_SKEW_MS: u64 = 5_000;
 
 /// Exact ASCII character length of a formatted 64-bit `epoch_prefix` hex string.
 pub const EPOCH_PREFIX_HEX_LEN: usize = 16;
+
+/// 512-byte precomputed lowercase hexadecimal byte-pair lookup table (`0x00..=0xFF`).
+const HEX_PAIRS: [[u8; 2]; 256] = {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut table = [[0_u8; 2]; 256];
+    let mut i = 0_usize;
+    while i < 256 {
+        table[i] = [DIGITS[i >> 4], DIGITS[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
+
+/// Zero-allocation stack-resident 16-byte lowercase ASCII hex representation of a 64-bit
+/// `epoch_prefix`.
+///
+/// Every byte is guaranteed to be an ASCII lowercase hexadecimal digit (`0-9`, `a-f`), making
+/// [`Self::as_str`] total and panic-free under `#![forbid(unsafe_code)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EpochPrefixHex([u8; EPOCH_PREFIX_HEX_LEN]);
+
+impl EpochPrefixHex {
+    /// Returns the raw 16-byte lowercase ASCII hex representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; EPOCH_PREFIX_HEX_LEN] {
+        &self.0
+    }
+
+    /// Returns the 16-character lowercase ASCII hex string slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        // Pure safe Rust (#![forbid(unsafe_code)]): all bytes originate from HEX_PAIRS (ASCII).
+        core::str::from_utf8(&self.0).unwrap_or_default()
+    }
+}
+
+impl Deref for EpochPrefixHex {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for EpochPrefixHex {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for EpochPrefixHex {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Display for EpochPrefixHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Formats a 64-bit `epoch_prefix` into a stack-resident 16-character lowercase hex buffer
+/// using a 512-byte lookup table with zero heap allocations.
+#[inline]
+#[must_use]
+pub const fn format_epoch_prefix_stack(epoch_prefix: u64) -> EpochPrefixHex {
+    let b = epoch_prefix.to_be_bytes();
+    let p0 = HEX_PAIRS[b[0] as usize];
+    let p1 = HEX_PAIRS[b[1] as usize];
+    let p2 = HEX_PAIRS[b[2] as usize];
+    let p3 = HEX_PAIRS[b[3] as usize];
+    let p4 = HEX_PAIRS[b[4] as usize];
+    let p5 = HEX_PAIRS[b[5] as usize];
+    let p6 = HEX_PAIRS[b[6] as usize];
+    let p7 = HEX_PAIRS[b[7] as usize];
+    EpochPrefixHex([
+        p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], p4[0], p4[1], p5[0], p5[1], p6[0],
+        p6[1], p7[0], p7[1],
+    ])
+}
 
 /// Computes the 64-bit MSB bitmask for `prefix_bit_len` in `1..=64`.
 ///
@@ -103,7 +191,7 @@ pub const fn prefix_contains(
 /// Formats a 64-bit `epoch_prefix` into its canonical 16-character lowercase big-endian hex string.
 #[must_use]
 pub fn format_epoch_prefix(epoch_prefix: u64) -> String {
-    format!("{epoch_prefix:016x}")
+    format_epoch_prefix_stack(epoch_prefix).as_str().to_owned()
 }
 
 /// Parses a strict 16-character lowercase hexadecimal `epoch_prefix` string into a `u64`.
@@ -644,6 +732,49 @@ impl LevelBucket {
     }
 }
 
+#[inline]
+const fn level_bloom_slot(masked_prefix: u64) -> (usize, u64) {
+    let h = (masked_prefix ^ (masked_prefix >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let idx = ((h >> 56) & 255) as usize;
+    let b1 = (h >> 50) & 63;
+    let b2 = (h >> 44) & 63;
+    (idx, (1_u64 << b1) | (1_u64 << b2))
+}
+
+#[inline]
+fn set_level_bloom(bloom: &mut [u64; 256], masked_prefix: u64) {
+    let (idx, mask) = level_bloom_slot(masked_prefix);
+    bloom[idx] |= mask;
+}
+
+#[inline]
+fn test_level_bloom(bloom: &[u64; 256], masked_prefix: u64) -> bool {
+    let (idx, mask) = level_bloom_slot(masked_prefix);
+    (bloom[idx] & mask) == mask
+}
+
+#[inline]
+const fn bitlen_mask(bitlen: u8) -> u64 {
+    if bitlen == 64 {
+        u64::MAX
+    } else {
+        !0_u64 << (64 - bitlen)
+    }
+}
+
+/// Dense packed active prefix level for contiguous scan without walking `[Option<...>; 64]`.
+#[derive(Debug, Clone)]
+struct CompactLevel {
+    /// Bit-prefix length (`1..=64`), kept sorted ascending for broadest-ancestor matching.
+    bitlen: u8,
+    /// Precomputed MSB mask for `bitlen`.
+    mask: u64,
+    /// 2 KiB single-word 2-bit blocked L1 Bloom filter rejecting ~93-98% of misses in 1 load.
+    bloom: Arc<[u64; 256]>,
+    /// Underlying exact COW prefix bucket.
+    bucket: Arc<LevelBucket>,
+}
+
 /// Immutable wait-free read snapshot published via [`ArcSwap`] inside [`EpochTree`].
 #[derive(Debug, Clone)]
 struct EpochSnapshot {
@@ -654,10 +785,13 @@ struct EpochSnapshot {
     inline_hot: [(u64, u64, RevocationRecord); INLINE_HOT_CAP],
     /// `0..=8`: all prefix revocations live in `inline_hot[..len]`; `> 8`: overflowed to `levels`.
     inline_hot_len: u8,
-    /// Structural-sharing COW buckets across bit lengths `1..=64`.
+    /// Direct 8 KiB `/16` bitset created lazily when `bitlen == 16` exceeds inline cap (`> 4`)
+    /// for 1-load `O(1)` `/16` prefix checks.
+    prefix16_bitset: Option<Arc<[u64; 1024]>>,
+    /// Dense contiguous slice of active non-bitset levels sorted by ascending `bitlen`.
+    active_levels: Box<[CompactLevel]>,
+    /// Structural-sharing COW buckets across bit lengths `1..=64` (retained for writes & Merkle).
     levels: [Option<Arc<LevelBucket>>; 64],
-    /// Compressed Roaring Bitmap of revoked 16-bit top prefixes (`bitlen == 16`).
-    prefix16_bitmap: Arc<RoaringBitmap>,
     /// Compressed Roaring Bitmap of explicitly revoked 16-bit tenant IDs (`RevokeTenant`).
     revoked_tenants: Arc<RoaringBitmap>,
     /// Total number of distinct prefix revocations currently installed.
@@ -670,11 +804,78 @@ impl EpochSnapshot {
             active_bitlens: 0,
             inline_hot: [(0_u64, 0_u64, EMPTY_REVOCATION_RECORD); INLINE_HOT_CAP],
             inline_hot_len: 0,
+            prefix16_bitset: None,
+            active_levels: Box::new([]),
             levels: std::array::from_fn(|_| None),
-            prefix16_bitmap: Arc::new(RoaringBitmap::new()),
             revoked_tenants: Arc::new(RoaringBitmap::new()),
             prefix_count: 0,
         }
+    }
+
+    fn upsert_compact_level(&mut self, bitlen: u8, masked_prefix: u64, bucket: Arc<LevelBucket>) {
+        let mut levels_vec = self.active_levels.to_vec();
+        match levels_vec.binary_search_by_key(&bitlen, |lvl| lvl.bitlen) {
+            Ok(pos) => {
+                let bloom_mut = Arc::make_mut(&mut levels_vec[pos].bloom);
+                set_level_bloom(bloom_mut, masked_prefix);
+                levels_vec[pos].bucket = bucket;
+            }
+            Err(pos) => {
+                let mut bloom = [0_u64; 256];
+                set_level_bloom(&mut bloom, masked_prefix);
+                levels_vec.insert(
+                    pos,
+                    CompactLevel {
+                        bitlen,
+                        mask: bitlen_mask(bitlen),
+                        bloom: Arc::new(bloom),
+                        bucket,
+                    },
+                );
+            }
+        }
+        self.active_levels = levels_vec.into_boxed_slice();
+    }
+
+    fn remove_compact_level(&mut self, bitlen: u8) {
+        if let Ok(pos) = self
+            .active_levels
+            .binary_search_by_key(&bitlen, |lvl| lvl.bitlen)
+        {
+            let mut levels_vec = self.active_levels.to_vec();
+            levels_vec.remove(pos);
+            self.active_levels = levels_vec.into_boxed_slice();
+        }
+    }
+
+    fn update_level_acceleration(
+        &mut self,
+        bitlen: u8,
+        masked_prefix: u64,
+        bucket: Arc<LevelBucket>,
+    ) {
+        if bitlen == 16 {
+            if let Some(existing) = &mut self.prefix16_bitset {
+                let top16 = usize::try_from(masked_prefix >> 48).unwrap_or(0);
+                let bs_mut = Arc::make_mut(existing);
+                bs_mut[top16 >> 6] |= 1_u64 << (top16 & 63);
+                return;
+            }
+            if bucket.inline_len > bucket.inline_keys.len() {
+                let mut bs = Arc::new([0_u64; 1024]);
+                let bs_mut = Arc::make_mut(&mut bs);
+                let mut keys = Vec::new();
+                bucket.extend_keys(&mut keys);
+                for key in keys {
+                    let top16 = usize::try_from(key >> 48).unwrap_or(0);
+                    bs_mut[top16 >> 6] |= 1_u64 << (top16 & 63);
+                }
+                self.prefix16_bitset = Some(bs);
+                self.remove_compact_level(16);
+                return;
+            }
+        }
+        self.upsert_compact_level(bitlen, masked_prefix, bucket);
     }
 
     fn push_inline_hot(
@@ -685,11 +886,7 @@ impl EpochSnapshot {
     ) {
         let len = usize::from(self.inline_hot_len);
         if len < INLINE_HOT_CAP {
-            let mask = if prefix_bit_len == 64 {
-                u64::MAX
-            } else {
-                !0_u64 << (64 - prefix_bit_len)
-            };
+            let mask = bitlen_mask(prefix_bit_len);
             let entry = (mask, masked_prefix, record);
             let mut pos = len;
             while pos > 0 && self.inline_hot[pos - 1].2.prefix_bit_len > prefix_bit_len {
@@ -716,34 +913,16 @@ impl EpochSnapshot {
             }
             return hit;
         }
-        let mut active = self.active_bitlens;
-        while active != 0 {
-            let idx = active.trailing_zeros();
-            active &= active - 1;
-            if idx == 15 {
-                if let Some(bucket) = &self.levels[15] {
-                    if bucket.inline_len <= bucket.inline_keys.len() {
-                        if bucket.contains_key(epoch_prefix & 0xFFFF_0000_0000_0000) {
-                            return true;
-                        }
-                        continue;
-                    }
-                }
-                let top16 = u32::try_from(epoch_prefix >> 48).unwrap_or(0);
-                if self.prefix16_bitmap.contains(top16) {
-                    return true;
-                }
-                continue;
+        if let Some(bs) = &self.prefix16_bitset {
+            let top16 = usize::try_from(epoch_prefix >> 48).unwrap_or(0);
+            if ((bs[top16 >> 6] >> (top16 & 63)) & 1) != 0 {
+                return true;
             }
-            let mask = if idx == 63 {
-                u64::MAX
-            } else {
-                !0_u64 << (63 - idx)
-            };
-            if let Some(bucket) = &self.levels[idx as usize] {
-                if bucket.contains_key(epoch_prefix & mask) {
-                    return true;
-                }
+        }
+        for level in &self.active_levels {
+            let masked = epoch_prefix & level.mask;
+            if test_level_bloom(&level.bloom, masked) && level.bucket.contains_key(masked) {
+                return true;
             }
         }
         false
@@ -763,17 +942,31 @@ impl EpochSnapshot {
             }
             return None;
         }
-        let mut active = self.active_bitlens;
-        while active != 0 {
-            let idx = active.trailing_zeros();
-            active &= active - 1;
-            let mask = if idx == 63 {
-                u64::MAX
-            } else {
-                !0_u64 << (63 - idx)
-            };
-            if let Some(bucket) = &self.levels[idx as usize] {
-                if let Some(rec) = bucket.get(epoch_prefix & mask) {
+        let mut split_idx = 0_usize;
+        while split_idx < self.active_levels.len() && self.active_levels[split_idx].bitlen < 16 {
+            let level = &self.active_levels[split_idx];
+            let masked = epoch_prefix & level.mask;
+            if test_level_bloom(&level.bloom, masked) {
+                if let Some(rec) = level.bucket.get(masked) {
+                    return Some(*rec);
+                }
+            }
+            split_idx += 1;
+        }
+        if let Some(bs) = &self.prefix16_bitset {
+            let top16 = usize::try_from(epoch_prefix >> 48).unwrap_or(0);
+            if ((bs[top16 >> 6] >> (top16 & 63)) & 1) != 0 {
+                if let Some(bucket) = &self.levels[15] {
+                    if let Some(rec) = bucket.get(epoch_prefix & 0xFFFF_0000_0000_0000) {
+                        return Some(*rec);
+                    }
+                }
+            }
+        }
+        for level in &self.active_levels[split_idx..] {
+            let masked = epoch_prefix & level.mask;
+            if test_level_bloom(&level.bloom, masked) {
+                if let Some(rec) = level.bucket.get(masked) {
                     return Some(*rec);
                 }
             }
@@ -928,16 +1121,12 @@ impl EpochTree {
         if !inserted {
             return Ok(false);
         }
-        next.levels[level_idx] = Some(Arc::new(next_bucket));
+        let bucket_arc = Arc::new(next_bucket);
+        next.levels[level_idx] = Some(Arc::clone(&bucket_arc));
         next.prefix_count += 1;
         next.active_bitlens |= 1_u64 << (prefix_bit_len - 1);
         next.push_inline_hot(prefix_bit_len, masked_prefix, record);
-        if prefix_bit_len == 16 {
-            let top16 = u32::try_from(masked_prefix >> 48).unwrap_or(0);
-            let mut next_bm = (*next.prefix16_bitmap).clone();
-            next_bm.insert(top16);
-            next.prefix16_bitmap = Arc::new(next_bm);
-        }
+        next.update_level_acceleration(prefix_bit_len, masked_prefix, bucket_arc);
 
         write_state.cached_root = None;
         self.snapshot.store(Arc::new(next));
@@ -994,13 +1183,12 @@ impl EpochTree {
                 .cloned()
                 .unwrap_or_else(LevelBucket::new);
             if next_bucket.insert(masked_prefix, record) {
-                next.levels[15] = Some(Arc::new(next_bucket));
+                let bucket_arc = Arc::new(next_bucket);
+                next.levels[15] = Some(Arc::clone(&bucket_arc));
                 next.prefix_count += 1;
                 next.active_bitlens |= 1_u64 << 15;
                 next.push_inline_hot(16, masked_prefix, record);
-                let mut next_bm = (*next.prefix16_bitmap).clone();
-                next_bm.insert(tenant_u32);
-                next.prefix16_bitmap = Arc::new(next_bm);
+                next.update_level_acceleration(16, masked_prefix, bucket_arc);
                 write_state.cached_root = None;
             }
         }

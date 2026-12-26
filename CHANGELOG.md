@@ -4,6 +4,31 @@ All notable changes to **CAPLOCK** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+### Added
+- **Tamper-Evident Hash-Chained `ActionReceipt/v1` Audit Ledger & `caplock receipt verify` CLI (`caplock-proxy`, `caplock-cli`):**
+  - Strictly additive-optional `chain_seq: Option<u64>` and `prev_receipt_digest: Option<String>` (`"blake3:<64-hex>"` over `b"caplock.receipt_chain.v1\0" || full_signed_jcs`) in exact RFC 8785 UTF-16 JCS ordering — 100% wire-compatible with `v0.1.0`/`v0.2.0` receipts when omitted.
+  - Unified single-owner background receipt signer + hash-chainer + NDJSON sink (`caplock-receipt-signer`, 4,096 bounded queue with optional fail-closed backpressure), preserving strict linear `chain_seq = 0, 1, 2, ...` ordering across async `ALLOW` and synchronous `DENY` paths, deterministic drain on `flush`/`Drop`, and NDJSON restart-resume from the last valid chained record.
+  - Offline `O(N)` forensic verifier (`verify_receipt_chain` / `caplock receipt verify <LOG_NDJSON> --pubkey <64-hex|path> [--expected-tail-digest ...] [--verify-dsse] [--allow-unchained] [--json]`) with 256 KiB per-line anti-OOM caps, 64-way batch Ed25519 verification (**`39.2 µs/receipt`**, `25.4k rcpts/s`), and deterministic detection of deletes, head/tail truncations, reorderings, duplicates, field mutations, forged signatures, and DSSE mismatches.
+- **Per-Tenant / Per-Agent Atomic GCRA Velocity Circuit Breaker (`caplock-proxy`, `caplock-cli`):**
+  - Lock-free continuous sliding-window GCRA rate & spend-rate limiter (`VelocityLimiter` / `VelocityPolicy`) enforcing dual 48-bit mandate-root (anti-branch-rotation) and 16-bit tenant ceilings via precompiled `CompiledRate` + `compare_exchange_weak` CAS loops (**`140 ns` p50**, `6.83M ops/s`, zero deprecated `Atomic::fetch_update`), with full CAS rollback on partial multi-scope rejection, HTTP **`429 VELOCITY_LIMIT_EXCEEDED`** + `Retry-After` header, `Observe` shadow mode, additive `[velocity]` `caplock.toml` hot-reload, `--agent-max-rps` CLI override, and Prometheus `caplock_velocity_trips_total{scope,kind}` metrics.
+- **Distributed Multi-Sidecar Signed Epoch-Tree Gossip Sync (`caplock-epoch`, `caplock-proxy`, `caplock-cli`):**
+  - Added bounded `EpochSyncLog` (`16,384` deduplicated 92B signed frames) and `verify_and_apply_sync_batch` (`MAX_EPOCH_SYNC_BATCH = 256`, future-skew rejection, strict Ed25519 verification against trusted peer keys).
+  - Mounted opt-in, fail-closed `GET /_caplock/epochs/root` and `POST /_caplock/epochs/sync` endpoints (disabled by default, rejects `X-Caplock-Token`, constant-time `subtle::ConstantTimeEq` BLAKE3 bearer verification), 1-RTT bidirectional `sync_epoch_with_peer` convergence helper, additive `[gossip]` `caplock.toml` section, `--enable-epoch-sync` / `--epoch-sync-token` / `--trusted-gossip-pubkey` CLI flags, and Prometheus `caplock_epoch_sync_frames_total{outcome}` metrics.
+- **Strict Cofactorless Batch Ed25519 & Batch `EBDP/v1` Verification (`caplock-token`):**
+  - Added `verify_ed25519_batch_strict` (enabling `ed25519-dalek` `"batch"` ONLY in `caplock-token`; `intentseal-verify` `#![no_std]` untouched; only `merlin` MIT and `keccak` Apache-2.0/MIT added to `Cargo.lock`) with canonical `y < 2^255 - 19`, `!vk.is_weak()`, and 8-torsion `E[8]` small-order `R` guards plus deterministic per-item `verify_strict` fallback.
+  - Added atomic all-or-nothing `verify_ebdp_batch` (**`33.3 µs/permit`** on 32-permit batches, `29.1k permits/s`, `1.84x` faster than single) with intra-batch duplicate rejection and zero-leak multi-stripe rollback.
+- **Enhanced `caplock bench --json` (`9 -> 12` Benchmarks) & Test Expansion (`254 -> 360` Workspace Tests):**
+  - Extended `caplock.bench/v1` with `ebdp_batch_32_verify`, `receipt_chain_1k_verify`, and `velocity_limiter_check` (`12/12` SLAs PASS).
+  - Added **+106 new tests** across all 6 crates (`intentseal-verify`: 41 [27 `#![no_std]`], `caplock-token`: 58, `caplock-taint`: 41, `caplock-epoch`: 83, `caplock-proxy`: 111, `caplock-cli`: 26), including stack-vs-heap JCS, batch Ed25519 malleability, Stride-16 `CHeaT`, compact `EpochTree`, 4-sidecar sync, receipt hash-chain tamper, GCRA velocity, HTTP header-smuggling, and SSE random `1–1024B` chunk-split `proptest` fuzz suites.
+
+### Performance
+- **Live L7 Proxy Fast Path (`caplock-proxy`):** Offloaded `ALLOW` dual Ed25519 receipt signing off the request critical path into `caplock-receipt-signer`, routed non-SSE `http://` upstreams over pooled `hyper-util` HTTP/1.1 (`TCP_NODELAY`, `http1_writev`, zero-copy single-frame body collection), eliminated `HeaderMap`/`Uri`/MCP-`arguments`/`CompiledCapToken` clones, switched `mcp_pins` & `allowed_agent_checksums` to wait-free `ArcSwapOption`, and replaced `2x Uuid::new_v4()` trace syscalls with thread-local CSPRNG + stack `traceparent`/`baggage` — **`live_loopback_proxy_api`: `369.7 µs -> 260.2 µs` p50 (`175 µs` min)** and **`live_loopback_proxy_mcp`: `522.2 µs -> 303.9 µs` p50 (`222 µs` min)**.
+- **`CapToken` L1 Front-Cache & Strict Batch Multi-Hop (`caplock-token`):** 4-lane `OsRng`-seeded universal `u64` block hash + 16-slot wait-free `ArcSwapOption` L1 cache + hybrid inline/Fx `CompiledStringSet` + strict batch multi-hop verification — **`captoken_hot_verify`: `864 ns -> 275 ns` p50 (`3.49M ops/s`, `3.14x` faster)** and **`captoken_cold_verify`: `115.6 µs -> 95.7 µs` p50 (`1.21x` faster)**.
+- **Adaptive Stride-16 `CHeaT` & Compact `EpochTree` (`caplock-epoch`):** Dynamic Stride-16/8/4/1 2-bit blocked Bloom + autovectorized `%` detection + 8 KiB `/16` direct bitset + dense 2 KiB Bloom `CompactLevel` + stack `EpochPrefixHex` — **`cheat_8kib_scan`: `3.65 µs -> 1.37 µs` (`5,669 MB/s`, `2.66x` faster than `v0.2.0` / `50.7x` faster than `v0.1.0`)** and **`epoch_tree_10k_lookup`: `61 ns -> 32 ns` p50 (`30.48M ops/s`, `1.91x` faster)**.
+- **First-Byte-Bucketed `TaintPdp`, LUT `LineageHex` & Stack-Sorted JCS (`caplock-taint`, `intentseal-verify`):** O(1) first-byte prefix buckets + specialized 15-byte pure-safe SipHash-2-4 + 256B/512B hex LUTs + zero-alloc `<=16`-key JCS stack sort & streaming `write_jcs_value_to` — **`taint_pdp_evaluate`: `83 ns -> 54 ns` p50 (`17.52M ops/s`, `1.54x` faster)** and **`lineage_16b_encode_decode`: `96 ns -> 88 ns` p50**.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
@@ -41,5 +66,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **`caplock-cli`**: Unified `caplock` binary (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault styling and global `--json` mode on every subcommand.
 - Realistic fixtures (`examples/vulnerable_mcp_config.json`, `examples/sample_intent_seal.json`), coding-agent index (`llms.txt`), comprehensive documentation (`README.md`, `ARCHITECTURE.md`, `THREAT_MODEL.md`, `docs/GETTING_STARTED.md`, `docs/protocols/EBDP_AND_TAINT.md`), cross-OS CI matrix (`no_std`, `fmt`, `clippy -D warnings`, `rustdoc -D warnings`, `test` — 175/175 workspace tests & 24/24 `#![no_std]` tests), security audit workflow, multi-stage distroless `Dockerfile`, and `docker-compose.yml`.
 
+[0.3.0]: https://github.com/xonoxitron/caplock/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xonoxitron/caplock/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xonoxitron/caplock/releases/tag/v0.1.0

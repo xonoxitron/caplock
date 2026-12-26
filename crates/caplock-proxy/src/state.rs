@@ -1,7 +1,7 @@
 //! Shared proxy configuration, operational modes (`Observe` / `Enforce`), in-memory `KeylessVault`,
 //! shadow findings ledger, and thread-safe [`ProxyState`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
+use bytes::Bytes;
 use caplock_epoch::{
     format_epoch_prefix, CapLeaseEnforcer, CapLeasePolicy, CheatTripwire, ContainmentTriggerV1,
-    EpochGossipHub, EpochRevocationFrameV1, EpochTree, KillSignalReplayGuard,
+    EpochGossipHub, EpochRevocationFrameV1, EpochSyncLog, EpochTree, KillSignalReplayGuard,
     DEFAULT_BULKHEAD_TRIGGER_SOCK, DEFAULT_CAPLOCK_CONTROL_SOCK, DEFAULT_GOSSIP_CHANNEL_CAPACITY,
     DEFAULT_SIGNAL_FRESHNESS_MS,
 };
@@ -24,6 +25,10 @@ use caplock_token::{
     CapTokenVerifier, EbdpReplayGuard, McpManifestPinRegistry, VerifiedTrustBundle,
 };
 use dashmap::DashMap;
+use http_body_util::Full;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::rt::TokioExecutor;
 use intentseal_verify::{ed25519_verifying_key_from_seed, IntentSealV1};
 use parking_lot::{Mutex, RwLock};
 use reqwest::Client;
@@ -42,6 +47,7 @@ use crate::receipts::{
     generate_trace_id, ActionReceiptLogger, ActionReceiptV1, ReceiptDecision,
     ACTION_RECEIPT_SCHEMA_V1, OCSF_CLASS_AUTHENTICATION, OCSF_VERSION,
 };
+use crate::velocity::{VelocityLimiter, VelocityPolicy};
 
 /// Environment variable overriding the inbound `KillSignal/v1` UDS socket path.
 pub const ENV_CAPLOCK_CONTROL_SOCK: &str = "CAPLOCK_CONTROL_SOCK";
@@ -138,6 +144,9 @@ pub enum ShadowFindingKind {
     /// Inference request would exceed hard per-lineage USD/token spend ceiling.
     #[serde(rename = "SPEND_CAP_EXCEEDED")]
     SpendCapExceeded,
+    /// Per-agent or per-tenant sliding-window velocity circuit breaker would trip.
+    #[serde(rename = "VELOCITY_LIMIT_EXCEEDED")]
+    VelocityLimitExceeded,
 }
 
 /// Shadow finding recorded in [`ProxyMode::Observe`] for `<5 min` wedge visibility.
@@ -356,6 +365,15 @@ pub struct ProxyConfig {
     pub reload_relying_party_origin: Option<String>,
     /// Optional dedicated admin bearer token authenticating `POST /_caplock/reload` (never accepts agent `CapToken`s).
     pub reload_admin_token: Option<Zeroizing<String>>,
+    /// Declarative per-agent and per-tenant sliding-window velocity circuit-breaker policy.
+    pub velocity_policy: VelocityPolicy,
+    /// Enables authenticated `GET /_caplock/epochs/root` and `POST /_caplock/epochs/sync` endpoints (disabled by default, fail-closed).
+    pub enable_epoch_sync_endpoints: bool,
+    /// Dedicated constant-time verified bearer token authenticating `/_caplock/epochs/*` sync endpoints.
+    pub epoch_sync_bearer_token: Option<Zeroizing<String>>,
+    /// Additional trusted 32-byte Ed25519 peer verifying keys for multi-sidecar Epoch gossip sync
+    /// (the proxy's own verifying key is always trusted in addition to these).
+    pub trusted_gossip_pubkeys: Vec<[u8; 32]>,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -417,6 +435,10 @@ impl ProxyConfig {
             reload_seal_pubkey: None,
             reload_relying_party_origin: None,
             reload_admin_token: None,
+            velocity_policy: VelocityPolicy::default(),
+            enable_epoch_sync_endpoints: false,
+            epoch_sync_bearer_token: None,
+            trusted_gossip_pubkeys: Vec::new(),
         }
     }
 
@@ -583,6 +605,47 @@ impl ProxyConfig {
     #[must_use]
     pub fn with_reload_admin_token(mut self, token: impl Into<String>) -> Self {
         self.reload_admin_token = Some(Zeroizing::new(token.into()));
+        self
+    }
+
+    /// Configures the sliding-window per-agent / per-tenant [`VelocityPolicy`].
+    #[must_use]
+    pub const fn with_velocity_policy(mut self, policy: VelocityPolicy) -> Self {
+        self.velocity_policy = policy;
+        self
+    }
+
+    /// Enables or disables authenticated `/_caplock/epochs/root` and `/_caplock/epochs/sync` endpoints.
+    #[must_use]
+    pub const fn with_epoch_sync_endpoints(mut self, enabled: bool) -> Self {
+        self.enable_epoch_sync_endpoints = enabled;
+        self
+    }
+
+    /// Configures a dedicated constant-time verified bearer token for `/_caplock/epochs/*` endpoints.
+    #[must_use]
+    pub fn with_epoch_sync_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.epoch_sync_bearer_token = Some(Zeroizing::new(token.into()));
+        self
+    }
+
+    /// Appends a single trusted 32-byte Ed25519 peer verifying key for multi-sidecar Epoch gossip sync.
+    #[must_use]
+    pub fn with_trusted_gossip_pubkey(mut self, pubkey: [u8; 32]) -> Self {
+        if !self.trusted_gossip_pubkeys.contains(&pubkey) {
+            self.trusted_gossip_pubkeys.push(pubkey);
+        }
+        self
+    }
+
+    /// Appends multiple trusted 32-byte Ed25519 peer verifying keys for multi-sidecar Epoch gossip sync.
+    #[must_use]
+    pub fn with_trusted_gossip_pubkeys(mut self, pubkeys: Vec<[u8; 32]>) -> Self {
+        for pk in pubkeys {
+            if !self.trusted_gossip_pubkeys.contains(&pk) {
+                self.trusted_gossip_pubkeys.push(pk);
+            }
+        }
         self
     }
 }
@@ -779,8 +842,12 @@ pub struct ProxyState {
     pub config: ProxyConfig,
     /// Pure-Rust `rustls` async HTTP upstream forwarding client with connection pooling & `TCP_NODELAY`.
     pub http_client: Client,
+    /// Direct pooled HTTP/1.1 `hyper-util` client for zero-overhead non-SSE `http://` upstreams.
+    pub(crate) hyper_http_client: HyperClient<HttpConnector, Full<Bytes>>,
     /// `<5 µs` wait-free Sparse Epoch-Tree revocation engine shared between L7 HTTP and UDS control plane.
     pub epoch_tree: Arc<EpochTree>,
+    /// Bounded, deduplicated monotonic journal of verified 92-byte `EpochRevocationFrame/v1` frames.
+    pub epoch_sync_log: Arc<EpochSyncLog>,
     /// Async broadcast hub for 92-byte signed `EpochRevocationFrame/v1` gossip frames.
     pub gossip_hub: Arc<EpochGossipHub>,
     /// Lock-free Tiered CAP Lease heartbeat enforcer (`Tier0 <= 2s`, `Tier1 <= 10s`, `Tier2 <= 60s`).
@@ -797,15 +864,17 @@ pub struct ProxyState {
     pub taint_counters: Arc<DashMapSessionCounters>,
     /// Passive zero-fake-state `CHeaT` honeytoken tripwire engine with L1 4B-prefix bitset.
     pub cheat_tripwire: Arc<CheatTripwire>,
-    /// Pinned MCP `tools/list` manifest registry loaded from verified `BuildTrustBundle/v1`.
-    pub mcp_pins: Arc<RwLock<Option<McpManifestPinRegistry>>>,
-    /// Allowlist of `BuildTrustBundle/v1`-verified `agent_checksum` digests (empty = accept any token checksum).
-    pub allowed_agent_checksums: Arc<RwLock<BTreeSet<String>>>,
+    /// Wait-free pinned MCP `tools/list` manifest registry loaded from verified `BuildTrustBundle/v1`.
+    pub mcp_pins: Arc<ArcSwapOption<McpManifestPinRegistry>>,
+    /// Wait-free allowlist of `BuildTrustBundle/v1`-verified `agent_checksum` digests (`None` = accept any token checksum).
+    pub allowed_agent_checksums: Arc<ArcSwapOption<HashSet<String>>>,
     /// Zeroizing in-memory upstream provider credential vault.
     pub vault: Arc<KeylessVault>,
     /// Atomic per-lineage USD/token/request spend circuit breaker with O(1) global metrics.
     pub spend_ledger: Arc<SpendLedger>,
-    /// Signed `in-toto` / OCSF `ActionReceipt/v1` forensic audit logger with cached signing key.
+    /// Lock-free atomic GCRA sliding-window per-agent / per-tenant velocity circuit breaker.
+    pub velocity_limiter: Arc<VelocityLimiter>,
+    /// Signed `in-toto` / OCSF `ActionReceipt/v1` forensic audit logger with async signing worker.
     pub receipt_logger: Arc<ActionReceiptLogger>,
     /// Lock-free Prometheus exposition metrics registry.
     pub metrics: Arc<ProxyMetrics>,
@@ -817,6 +886,8 @@ pub struct ProxyState {
     require_signed_reload: AtomicBool,
     reload_seal_pubkey: ArcSwap<Option<[u8; 32]>>,
     reload_relying_party_origin: ArcSwap<Option<String>>,
+    enable_epoch_sync_endpoints: AtomicBool,
+    trusted_gossip_pubkeys: ArcSwap<Vec<[u8; 32]>>,
     proxy_verifying_key: [u8; 32],
     policy_write_lock: Mutex<()>,
     shadow_findings: RwLock<VecDeque<ShadowFinding>>,
@@ -847,8 +918,11 @@ impl ProxyState {
     /// Initializes a new [`ProxyState`] wrapped in `Arc`.
     ///
     /// # Errors
-    /// Returns [`ProxyError::Io`] if building the pure-Rust HTTP client fails.
+    /// Returns [`ProxyError::BadRequest`] if the configured `velocity_policy` is invalid, or
+    /// [`ProxyError::Io`] if building the pure-Rust HTTP client fails.
     pub fn new(config: ProxyConfig) -> Result<Arc<Self>, ProxyError> {
+        config.velocity_policy.validate()?;
+
         let http_client = Client::builder()
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(60))
@@ -862,7 +936,18 @@ impl ProxyState {
                 ProxyError::Io(format!("failed to initialize reqwest rustls client: {e}"))
             })?;
 
+        let mut hyper_connector = HttpConnector::new();
+        hyper_connector.set_nodelay(true);
+        hyper_connector.set_keepalive(Some(Duration::from_secs(60)));
+        hyper_connector.set_connect_timeout(Some(Duration::from_secs(5)));
+        let hyper_http_client = HyperClient::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .http1_writev(true)
+            .build(hyper_connector);
+
         let epoch_tree = Arc::new(EpochTree::new());
+        let epoch_sync_log = Arc::new(EpochSyncLog::new());
         let gossip_hub = Arc::new(EpochGossipHub::new(DEFAULT_GOSSIP_CHANNEL_CAPACITY));
         let cap_lease = Arc::new(CapLeaseEnforcer::with_policy(config.lease_policy));
         let receipt_logger = Arc::new(ActionReceiptLogger::new(
@@ -871,8 +956,17 @@ impl ProxyState {
             config.receipt_log_path.clone(),
         ));
         let spend_ledger = Arc::new(SpendLedger::new(config.default_spend_limit));
+        let velocity_limiter = Arc::new(VelocityLimiter::new(config.velocity_policy));
         let cheat_tripwire = Arc::new(CheatTripwire::new(config.cheat_master_key));
         let proxy_verifying_key = ed25519_verifying_key_from_seed(&config.proxy_signing_seed);
+
+        let mut initial_gossip_keys = Vec::with_capacity(1 + config.trusted_gossip_pubkeys.len());
+        initial_gossip_keys.push(proxy_verifying_key);
+        for &pk in &config.trusted_gossip_pubkeys {
+            if !initial_gossip_keys.contains(&pk) {
+                initial_gossip_keys.push(pk);
+            }
+        }
 
         let initial_mode = encode_mode(config.mode);
         let initial_upstreams = config.upstream_targets.clone();
@@ -880,11 +974,14 @@ impl ProxyState {
         let initial_req_signed = config.require_signed_reload;
         let initial_seal_pk = config.reload_seal_pubkey;
         let initial_rp_origin = config.reload_relying_party_origin.clone();
+        let initial_epoch_sync = config.enable_epoch_sync_endpoints;
 
         let state = Arc::new(Self {
             config,
             http_client,
+            hyper_http_client,
             epoch_tree,
+            epoch_sync_log,
             gossip_hub,
             cap_lease,
             captoken_verifier: Arc::new(CapTokenVerifier::new()),
@@ -893,10 +990,11 @@ impl ProxyState {
             taint_pdp: Arc::new(ArcSwap::from_pointee(TaintPdp::with_secure_defaults())),
             taint_counters: Arc::new(DashMapSessionCounters::new()),
             cheat_tripwire,
-            mcp_pins: Arc::new(RwLock::new(None)),
-            allowed_agent_checksums: Arc::new(RwLock::new(BTreeSet::new())),
+            mcp_pins: Arc::new(ArcSwapOption::empty()),
+            allowed_agent_checksums: Arc::new(ArcSwapOption::empty()),
             vault: Arc::new(KeylessVault::new()),
             spend_ledger,
+            velocity_limiter,
             receipt_logger,
             metrics: Arc::new(ProxyMetrics::new()),
             policy_replay_guard: Arc::new(PolicySealReplayGuard::new()),
@@ -906,6 +1004,8 @@ impl ProxyState {
             require_signed_reload: AtomicBool::new(initial_req_signed),
             reload_seal_pubkey: ArcSwap::from_pointee(initial_seal_pk),
             reload_relying_party_origin: ArcSwap::from_pointee(initial_rp_origin),
+            enable_epoch_sync_endpoints: AtomicBool::new(initial_epoch_sync),
+            trusted_gossip_pubkeys: ArcSwap::from_pointee(initial_gossip_keys),
             proxy_verifying_key,
             policy_write_lock: Mutex::new(()),
             shadow_findings: RwLock::new(VecDeque::new()),
@@ -931,6 +1031,52 @@ impl ProxyState {
     #[must_use]
     pub fn active_upstreams(&self) -> Arc<UpstreamTargets> {
         self.active_upstreams.load_full()
+    }
+
+    /// Returns a zero-RMW wait-free guard over the active [`UpstreamTargets`] for hot request paths.
+    #[must_use]
+    pub(crate) fn active_upstreams_guard(&self) -> arc_swap::Guard<Arc<UpstreamTargets>> {
+        self.active_upstreams.load()
+    }
+
+    /// Returns whether `/_caplock/epochs/root` and `/_caplock/epochs/sync` endpoints are enabled.
+    #[must_use]
+    pub fn epoch_sync_endpoints_enabled(&self) -> bool {
+        self.enable_epoch_sync_endpoints.load(Ordering::Acquire)
+    }
+
+    /// Returns the configured dedicated bearer token authenticating `/_caplock/epochs/*`, if any.
+    #[must_use]
+    pub(crate) fn epoch_sync_bearer_token(&self) -> Option<&str> {
+        self.config
+            .epoch_sync_bearer_token
+            .as_deref()
+            .map(String::as_str)
+    }
+
+    /// Returns the active list of trusted 32-byte Ed25519 verifying keys for Epoch gossip sync.
+    #[must_use]
+    pub fn trusted_gossip_pubkeys(&self) -> Arc<Vec<[u8; 32]>> {
+        self.trusted_gossip_pubkeys.load_full()
+    }
+
+    /// Returns this proxy's own 32-byte Ed25519 verifying key.
+    #[must_use]
+    pub const fn proxy_verifying_key(&self) -> [u8; 32] {
+        self.proxy_verifying_key
+    }
+
+    /// Atomically adds a trusted peer 32-byte Ed25519 verifying key for Epoch gossip sync.
+    pub fn add_trusted_gossip_pubkey(&self, pubkey: [u8; 32]) {
+        let _guard = self.policy_write_lock.lock();
+        let current = self.trusted_gossip_pubkeys.load();
+        if current.contains(&pubkey) {
+            return;
+        }
+        let mut next = Vec::with_capacity(current.len() + 1);
+        next.extend_from_slice(current.as_slice());
+        next.push(pubkey);
+        self.trusted_gossip_pubkeys.store(Arc::new(next));
     }
 
     /// Returns whether structured LLM/tool JSON payloads are currently JCS-canonicalized.
@@ -1042,6 +1188,18 @@ impl ProxyState {
             }
         };
 
+        // Validate velocity policy fail-closed BEFORE mutating any live state.
+        if let Some(ref vp) = compiled.velocity_policy {
+            if let Err(err) = vp.validate() {
+                self.record_policy_reload_receipt(
+                    ReceiptDecision::Deny,
+                    "POLICY_RELOAD_DENIED",
+                    400,
+                );
+                return Err(err);
+            }
+        }
+
         // Build fresh CheatTripwire staging copy BEFORE committing any fields (fail-closed!).
         let staged_cheat = if compiled.canaries.is_empty() {
             None
@@ -1106,6 +1264,36 @@ impl ProxyState {
             self.reload_relying_party_origin
                 .store(Arc::new(Some(origin)));
         }
+        if let Some(vp) = compiled.velocity_policy {
+            self.velocity_limiter.update_policy(vp);
+        }
+        if let Some(ref gossip) = compiled.gossip_policy {
+            if !gossip.trusted_peer_pubkeys.is_empty() {
+                let mut next_keys = Vec::with_capacity(1 + gossip.trusted_peer_pubkeys.len());
+                next_keys.push(self.proxy_verifying_key);
+                for &pk in &gossip.trusted_peer_pubkeys {
+                    if !next_keys.contains(&pk) {
+                        next_keys.push(pk);
+                    }
+                }
+                self.trusted_gossip_pubkeys.store(Arc::new(next_keys));
+            }
+            if let Some(enable) = gossip.enable_sync_endpoints {
+                if enable {
+                    // Fail-closed invariant: never enable sync endpoints without a configured bearer token.
+                    if self
+                        .epoch_sync_bearer_token()
+                        .is_some_and(|tok| !tok.is_empty())
+                    {
+                        self.enable_epoch_sync_endpoints
+                            .store(true, Ordering::Release);
+                    }
+                } else {
+                    self.enable_epoch_sync_endpoints
+                        .store(false, Ordering::Release);
+                }
+            }
+        }
 
         let reload_epoch = self.metrics.bump_policy_reload_epoch();
         self.record_policy_reload_receipt(ReceiptDecision::Allow, "POLICY_RELOADED", 200);
@@ -1153,6 +1341,8 @@ impl ProxyState {
             http_status,
             spend_microusd: None,
             lineage_hex: None,
+            chain_seq: None,
+            prev_receipt_digest: None,
             sig: String::new(),
         };
         let _ = self.receipt_logger.record(receipt);
@@ -1171,14 +1361,20 @@ impl ProxyState {
     /// Returns [`ProxyError::BadRequest`] if the bundle contains no allowed model digests.
     pub fn load_trust_bundle(&self, bundle: &VerifiedTrustBundle) -> Result<String, ProxyError> {
         let registry = bundle.to_mcp_pin_registry();
-        *self.mcp_pins.write() = Some(registry);
+        self.mcp_pins.store(Some(Arc::new(registry)));
 
         let default_checksum = bundle
             .default_agent_checksum()
             .map_err(|e| ProxyError::BadRequest(e.to_string()))?;
 
         {
-            let mut allowed = self.allowed_agent_checksums.write();
+            let _guard = self.policy_write_lock.lock();
+            let mut next_allowed = self
+                .allowed_agent_checksums
+                .load()
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
             for model in &bundle
                 .statement
                 .predicate
@@ -1186,13 +1382,14 @@ impl ProxyState {
                 .allowed_model_digests
             {
                 if let Ok(chk) = bundle.agent_checksum_for_model(model) {
-                    allowed.insert(chk);
+                    next_allowed.insert(chk);
                 }
             }
-        }
+            if !next_allowed.is_empty() {
+                self.allowed_agent_checksums
+                    .store(Some(Arc::new(next_allowed)));
+            }
 
-        {
-            let _guard = self.policy_write_lock.lock();
             let mut pdp = (**self.taint_pdp.load()).clone();
             for sink in bundle.tier0_ebdp_sinks() {
                 pdp.register_rule(ProgentRule {
@@ -1211,22 +1408,32 @@ impl ProxyState {
         Ok(default_checksum)
     }
 
-    /// Installs an explicit [`McpManifestPinRegistry`].
+    /// Installs an explicit [`McpManifestPinRegistry`] wait-free.
     pub fn set_mcp_pin_registry(&self, registry: McpManifestPinRegistry) {
-        *self.mcp_pins.write() = Some(registry);
+        self.mcp_pins.store(Some(Arc::new(registry)));
     }
 
-    /// Adds a verified `agent_checksum` to the active allowlist.
+    /// Adds a verified `agent_checksum` to the active wait-free allowlist.
     pub fn allow_agent_checksum(&self, checksum: impl Into<String>) {
-        self.allowed_agent_checksums.write().insert(checksum.into());
+        let _guard = self.policy_write_lock.lock();
+        let mut next = self
+            .allowed_agent_checksums
+            .load()
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        next.insert(checksum.into());
+        self.allowed_agent_checksums.store(Some(Arc::new(next)));
     }
 
     /// Returns `true` if `checksum` is permitted by the loaded `BuildTrustBundle/v1` allowlist
-    /// (or if no allowlist has been loaded).
+    /// (or if no allowlist has been loaded), completely wait-free.
     #[must_use]
     pub fn is_agent_checksum_allowed(&self, checksum: &str) -> bool {
-        let guard = self.allowed_agent_checksums.read();
-        guard.is_empty() || guard.contains(checksum)
+        let guard = self.allowed_agent_checksums.load();
+        guard
+            .as_deref()
+            .is_none_or(|allowed| allowed.is_empty() || allowed.contains(checksum))
     }
 
     /// Registers a `Progent` taint rule on the proxy's wait-free [`TaintPdp`] snapshot.

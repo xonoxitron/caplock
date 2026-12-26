@@ -4,9 +4,21 @@
 //! `trace_id`, `span_id`, and `parent_span_id` into signed OCSF `ActionReceipt/v1` records.
 
 use axum::http::HeaderMap;
+use rand::RngCore as _;
 
-use crate::receipts::generate_trace_id;
-use crate::server::HEADER_TRACE_ID;
+use crate::headers::{H_TRACEPARENT, H_TRACESTATE, H_TRACE_ID};
+
+const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
+
+const HEX_PAIRS: [[u8; 2]; 256] = {
+    let mut table = [[0_u8; 2]; 256];
+    let mut i = 0_usize;
+    while i < 256 {
+        table[i] = [HEX_DIGITS[i >> 4], HEX_DIGITS[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
 
 /// Standard W3C Trace Context `traceparent` HTTP header name.
 pub const HEADER_TRACEPARENT: &str = "traceparent";
@@ -36,13 +48,14 @@ impl TraceContext {
     /// Extracts W3C Trace Context from incoming HTTP headers with deterministic fallback:
     /// 1. Valid W3C `traceparent` header (`ver != ff`, non-zero `trace-id` and `parent-id`),
     /// 2. Legacy `X-Caplock-Trace-Id` header (32 lowercase hex chars),
-    /// 3. Fresh 128-bit CSPRNG `trace-id`.
+    /// 3. Fresh 128-bit thread-local CSPRNG `trace-id`.
     ///
-    /// Always mints a fresh non-zero 64-bit `span_id` for the current CAPLOCK proxy hop.
+    /// Always mints a fresh non-zero 64-bit `span_id` for the current CAPLOCK proxy hop with
+    /// zero per-request `getrandom()` syscalls.
     #[must_use]
     pub fn from_headers(headers: &HeaderMap) -> Self {
         let tracestate = headers
-            .get(HEADER_TRACESTATE)
+            .get(&H_TRACESTATE)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| {
@@ -52,16 +65,11 @@ impl TraceContext {
             })
             .map(ToString::to_string);
 
-        let span_id = generate_span_id();
-
-        if let Some(raw_tp) = headers
-            .get(HEADER_TRACEPARENT)
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(raw_tp) = headers.get(&H_TRACEPARENT).and_then(|v| v.to_str().ok()) {
             if let Some((trace_id, parent_span_id, trace_flags)) = parse_traceparent(raw_tp) {
                 return Self {
                     trace_id,
-                    span_id,
+                    span_id: generate_span_id(),
                     parent_span_id: Some(parent_span_id),
                     trace_flags,
                     tracestate,
@@ -70,7 +78,7 @@ impl TraceContext {
         }
 
         if let Some(raw_legacy) = headers
-            .get(HEADER_TRACE_ID)
+            .get(&H_TRACE_ID)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
         {
@@ -80,7 +88,7 @@ impl TraceContext {
             {
                 return Self {
                     trace_id: raw_legacy.to_string(),
-                    span_id,
+                    span_id: generate_span_id(),
                     parent_span_id: None,
                     trace_flags: "01".to_string(),
                     tracestate,
@@ -88,20 +96,62 @@ impl TraceContext {
             }
         }
 
+        // Single 24-byte thread-local CSPRNG fill for both trace-id (16B) and span-id (8B).
+        let mut rnd = [0_u8; 24];
+        rand::thread_rng().fill_bytes(&mut rnd);
+        let mut tid_bytes = [0_u8; 16];
+        tid_bytes.copy_from_slice(&rnd[..16]);
+        if tid_bytes == [0_u8; 16] {
+            tid_bytes[15] = 1;
+        }
+        let mut span_bytes = [0_u8; 8];
+        span_bytes.copy_from_slice(&rnd[16..24]);
+        if span_bytes == [0_u8; 8] {
+            span_bytes[7] = 1;
+        }
+
         Self {
-            trace_id: generate_nonzero_trace_id(),
-            span_id,
+            trace_id: encode_hex_16(&tid_bytes),
+            span_id: encode_hex_8(span_bytes),
             parent_span_id: None,
             trace_flags: "01".to_string(),
             tracestate,
         }
     }
 
+    /// Formats the outbound W3C Level 1 `traceparent` header value into a stack-allocated
+    /// 55-byte ASCII buffer (`00-<32-hex>-<16-hex>-<2-hex>`), avoiding heap allocations on hot paths.
+    #[must_use]
+    pub fn outbound_traceparent_stack(&self) -> [u8; 55] {
+        let mut out = [b'0'; 55];
+        out[2] = b'-';
+        out[35] = b'-';
+        out[52] = b'-';
+
+        let tid = self.trace_id.as_bytes();
+        let tid_len = tid.len().min(32);
+        out[3..3 + tid_len].copy_from_slice(&tid[..tid_len]);
+
+        let sid = self.span_id.as_bytes();
+        let sid_len = sid.len().min(16);
+        out[36..36 + sid_len].copy_from_slice(&sid[..sid_len]);
+
+        let flg = self.trace_flags.as_bytes();
+        let flg_len = flg.len().min(2);
+        out[53..53 + flg_len].copy_from_slice(&flg[..flg_len]);
+
+        out
+    }
+
     /// Formats the outbound W3C Level 1 `traceparent` header value for this proxy hop:
     /// `00-<trace_id>-<span_id>-<trace_flags>`.
     #[must_use]
     pub fn outbound_traceparent(&self) -> String {
-        format!("00-{}-{}-{}", self.trace_id, self.span_id, self.trace_flags)
+        let buf = self.outbound_traceparent_stack();
+        core::str::from_utf8(&buf).map_or_else(
+            |_| format!("00-{}-{}-{}", self.trace_id, self.span_id, self.trace_flags),
+            ToString::to_string,
+        )
     }
 }
 
@@ -158,26 +208,46 @@ pub fn parse_traceparent(raw: &str) -> Option<(String, String, String)> {
     ))
 }
 
-/// Generates a non-zero 16-character lowercase hex 64-bit W3C `span-id`.
+/// Generates a non-zero 16-character lowercase hex 64-bit W3C `span-id` using the thread-local
+/// CSPRNG and a 512-byte LUT (zero `getrandom()` syscalls per request).
 #[must_use]
 pub fn generate_span_id() -> String {
-    let bytes = uuid::Uuid::new_v4();
-    let raw = bytes.as_bytes();
     let mut span = [0_u8; 8];
-    span.copy_from_slice(&raw[..8]);
+    rand::thread_rng().fill_bytes(&mut span);
     if span == [0_u8; 8] {
         span[7] = 1;
     }
-    hex::encode(span)
+    encode_hex_8(span)
 }
 
-fn generate_nonzero_trace_id() -> String {
-    let tid = generate_trace_id();
-    if tid.bytes().all(|b| b == b'0') {
-        "00000000000000000000000000000001".to_string()
-    } else {
-        tid
+#[inline]
+pub(crate) fn encode_hex_8(bytes: [u8; 8]) -> String {
+    let mut buf = [0_u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        let pair = HEX_PAIRS[usize::from(bytes[i])];
+        buf[i * 2] = pair[0];
+        buf[i * 2 + 1] = pair[1];
+        i += 1;
     }
+    core::str::from_utf8(&buf)
+        .unwrap_or("0000000000000001")
+        .to_string()
+}
+
+#[inline]
+pub(crate) fn encode_hex_16(bytes: &[u8; 16]) -> String {
+    let mut buf = [0_u8; 32];
+    let mut i = 0;
+    while i < 16 {
+        let pair = HEX_PAIRS[usize::from(bytes[i])];
+        buf[i * 2] = pair[0];
+        buf[i * 2 + 1] = pair[1];
+        i += 1;
+    }
+    core::str::from_utf8(&buf)
+        .unwrap_or("00000000000000000000000000000001")
+        .to_string()
 }
 
 #[inline]
@@ -190,6 +260,7 @@ fn is_lower_hex(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::HEADER_TRACE_ID;
     use axum::http::HeaderValue;
 
     #[test]
@@ -278,5 +349,21 @@ mod tests {
             parse_traceparent(&ctx.outbound_traceparent()).is_some(),
             "outbound traceparent must always be W3C-valid"
         );
+    }
+
+    #[test]
+    fn outbound_traceparent_stack_matches_string_and_fresh_headers_mint_valid_ids() {
+        let hm = HeaderMap::new();
+        let ctx = TraceContext::from_headers(&hm);
+        assert_eq!(ctx.trace_id.len(), 32);
+        assert_eq!(ctx.span_id.len(), 16);
+        assert_ne!(ctx.trace_id, "00000000000000000000000000000000");
+        assert_ne!(ctx.span_id, "0000000000000000");
+        assert!(ctx.parent_span_id.is_none());
+
+        let stack = ctx.outbound_traceparent_stack();
+        let heap = ctx.outbound_traceparent();
+        assert_eq!(stack.as_slice(), heap.as_bytes());
+        assert!(parse_traceparent(&heap).is_some());
     }
 }

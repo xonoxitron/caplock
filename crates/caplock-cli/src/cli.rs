@@ -83,6 +83,13 @@ pub enum Command {
         #[command(subcommand)]
         action: PolicyCommand,
     },
+
+    /// Forensically verify hash-chained `ActionReceipt/v1` NDJSON audit ledgers offline.
+    Receipt {
+        /// `receipt` action (`verify`).
+        #[command(subcommand)]
+        action: ReceiptCommand,
+    },
 }
 
 /// Arguments for `caplock wrap`.
@@ -196,6 +203,22 @@ pub struct WrapArgs {
     /// Optional dedicated admin bearer token authenticating `POST /_caplock/reload` (never accepts agent `CapToken`s).
     #[arg(long, env = "CAPLOCK_RELOAD_TOKEN")]
     pub reload_admin_token: Option<String>,
+
+    /// Enable the opt-in distributed Epoch-Tree sync endpoints (`GET /_caplock/epochs/root`, `POST /_caplock/epochs/sync`).
+    #[arg(long)]
+    pub enable_epoch_sync: bool,
+
+    /// Dedicated bearer token authenticating multi-sidecar Epoch-Tree sync endpoints (fail-closed if omitted).
+    #[arg(long, env = "CAPLOCK_EPOCH_SYNC_TOKEN")]
+    pub epoch_sync_token: Option<String>,
+
+    /// Additional 32-byte Ed25519 peer verifying keys (64-hex or file path) trusted for Epoch-Tree gossip sync (repeatable).
+    #[arg(long)]
+    pub trusted_gossip_pubkey: Vec<String>,
+
+    /// Optional per-agent sustained requests/sec velocity limit override (enables GCRA velocity circuit breaker, HTTP 429).
+    #[arg(long)]
+    pub agent_max_rps: Option<u64>,
 }
 
 /// Cryptographic signing schemes supported by `caplock seal init`.
@@ -863,15 +886,15 @@ pub struct DemoArgs {
 /// Benchmark suite selector for `caplock bench --suite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BenchSuiteArg {
-    /// Run all 9 benchmarks (`crypto`, `taint`, `epoch`, and live loopback `proxy`).
+    /// Run all 12 benchmarks (`crypto`, `taint`, `epoch`, and `proxy`).
     All,
-    /// Run `CapToken` cold/hot and `EBDP/v1` verification benchmarks.
+    /// Run `CapToken` cold/hot, `EBDP/v1` single & batch-32, and 1k receipt-chain benchmarks.
     Crypto,
     /// Run 16-byte `X-Caplock-Lineage` and `TaintPdp` evaluation benchmarks.
     Taint,
     /// Run 10k-node `EpochTree` lookup and 8 KiB `CHeaT` 1,000-canary scan benchmarks.
     Epoch,
-    /// Run live loopback HTTP/1.1 API and MCP proxy benchmarks.
+    /// Run atomic `VelocityLimiter` and live loopback HTTP/1.1 API and MCP proxy benchmarks.
     Proxy,
 }
 
@@ -943,4 +966,42 @@ pub struct PolicyValidateArgs {
     /// Skip wall-clock expiry check when verifying `--seal` (useful for archived fixtures).
     #[arg(long)]
     pub skip_expiry: bool,
+}
+
+/// Subcommands under `caplock receipt`.
+#[derive(Debug, Subcommand)]
+pub enum ReceiptCommand {
+    /// Verify Ed25519 signatures and BLAKE3 hash-chain continuity of an `ActionReceipt/v1` NDJSON log.
+    Verify(ReceiptVerifyArgs),
+}
+
+/// Arguments for `caplock receipt verify`.
+#[derive(Debug, Args)]
+pub struct ReceiptVerifyArgs {
+    /// Path to the `ActionReceipt/v1` NDJSON audit log file (`<LOG_NDJSON>`).
+    pub path: PathBuf,
+
+    /// 32-byte Ed25519 verifying key (64-hex or file path) authenticating receipt signatures.
+    #[arg(long)]
+    pub pubkey: String,
+
+    /// Optional expected final tail digest (`blake3:<64-hex>`) to detect silent tail truncation.
+    #[arg(long)]
+    pub expected_tail_digest: Option<String>,
+
+    /// Optional expected `chain_seq` of the first chained record (defaults to `0`).
+    #[arg(long)]
+    pub start_seq: Option<u64>,
+
+    /// Optional expected `prev_receipt_digest` (`blake3:<64-hex>`) of the first chained record.
+    #[arg(long)]
+    pub start_prev_digest: Option<String>,
+
+    /// Allow legacy v0.1/v0.2 unchained receipts before any chained sequence begins (signatures still verified).
+    #[arg(long)]
+    pub allow_unchained: bool,
+
+    /// Enable strict `in-toto` DSSE v1.0 envelope payload, `ocsf_sha256`, and DSSE signature verification.
+    #[arg(long)]
+    pub verify_dsse: bool,
 }

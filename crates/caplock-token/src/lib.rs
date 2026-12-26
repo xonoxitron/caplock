@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attenuation;
+pub mod batch_verify;
 pub mod bundle;
 pub mod ebdp;
 pub mod error;
@@ -15,6 +16,7 @@ pub use attenuation::{
     CapTokenVerifier, Caveat, CompiledCapToken, ContextClass, EffectiveCaveats,
     MintAuthorityParams, CAPTOKEN_AUTHORITY_DOMAIN, CAPTOKEN_BLOCK_DOMAIN,
 };
+pub use batch_verify::verify_ed25519_batch_strict;
 pub use bundle::{
     compute_agent_checksum, compute_bundle_digest, compute_keyid, compute_mcp_root, dsse_pae,
     sign_build_trust_bundle, verify_build_trust_bundle, BuildTrustBundlePredicate,
@@ -25,9 +27,10 @@ pub use bundle::{
     IN_TOTO_STATEMENT_V1,
 };
 pub use ebdp::{
-    compute_ebdp_call_digest, ebdp_signing_payload, sign_ebdp_permit, verify_ebdp_permit,
-    EbdpCallBinding, EbdpPermit, EbdpReplayGuard, EbdpTaintState, EpochWatermark, VerifiedEbdp,
-    DEFAULT_REPLAY_CACHE_CAPACITY, EBDP_DOMAIN_SEP, EBDP_SCHEMA_V1,
+    compute_ebdp_call_digest, compute_ebdp_call_digest_raw, ebdp_signing_payload, sign_ebdp_permit,
+    verify_ebdp_batch, verify_ebdp_permit, EbdpCallBinding, EbdpPermit, EbdpReplayGuard,
+    EbdpTaintState, EpochWatermark, VerifiedEbdp, DEFAULT_REPLAY_CACHE_CAPACITY, EBDP_DOMAIN_SEP,
+    EBDP_SCHEMA_V1,
 };
 pub use error::TokenError;
 pub use spiffe::{

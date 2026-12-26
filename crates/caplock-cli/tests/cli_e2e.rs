@@ -1271,10 +1271,12 @@ fn cli_bench_suite_crypto_json_and_text() {
     assert_eq!(parsed["schema"], "caplock.bench/v1");
     assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
     let benches = parsed["benchmarks"].as_array().expect("benchmarks array");
-    assert_eq!(benches.len(), 3);
+    assert_eq!(benches.len(), 5);
     assert_eq!(benches[0]["id"], "captoken_cold_verify");
     assert_eq!(benches[1]["id"], "captoken_hot_verify");
     assert_eq!(benches[2]["id"], "ebdp_verify_and_replay");
+    assert_eq!(benches[3]["id"], "ebdp_batch_32_verify");
+    assert_eq!(benches[4]["id"], "receipt_chain_1k_verify");
 
     let text_out = run_caplock(&[
         "bench",
@@ -1453,5 +1455,531 @@ fn cli_wrap_invalid_policy_fails_closed() {
             "--json",
         ],
         "wrap invalid --policy URL",
+    );
+}
+
+fn make_sample_receipt(seq: u64) -> caplock_proxy::ActionReceiptV1 {
+    caplock_proxy::ActionReceiptV1 {
+        schema: caplock_proxy::ACTION_RECEIPT_SCHEMA_V1.to_string(),
+        receipt_id: format!("e2e-rcpt-{seq:06}"),
+        ocsf_version: caplock_proxy::OCSF_VERSION.to_string(),
+        class_uid: caplock_proxy::OCSF_CLASS_API_ACTIVITY,
+        trace_id: format!("0194b8f27c417e200000000000{seq:06x}"),
+        span_id: Some(format!("0000000000{seq:06x}")),
+        parent_span_id: None,
+        timestamp_ms: 1_798_234_810_000 + seq,
+        proxy_mode: "enforce".to_string(),
+        decision: caplock_proxy::ReceiptDecision::Allow,
+        reason_code: "ALLOW".to_string(),
+        proxy_spiffe_id: caplock_proxy::DEFAULT_PROXY_SPIFFE_ID.to_string(),
+        actor_spiffe_id: Some("spiffe://acme.prod/ns/agents/sa/triage".to_string()),
+        epoch_prefix: "0194b8f27c417e20".to_string(),
+        agent_checksum: Some(
+            "blake3:9ced235689a6ca753f0e85bf45103e244bdd2080ad6537e987bfa200713916fe".to_string(),
+        ),
+        route_kind: "mcp".to_string(),
+        method: "POST".to_string(),
+        target_uri: "mcp://github-readonly".to_string(),
+        tool_name: Some("mcp://github-readonly/issues:read".to_string()),
+        taint_c: 0,
+        taint_i: caplock_taint::TAINT_I_ROOT,
+        decision_latency_us: 120,
+        http_status: 200,
+        spend_microusd: None,
+        lineage_hex: Some("0194b8f27c417e200000000b0009b74b".to_string()),
+        chain_seq: None,
+        prev_receipt_digest: None,
+        sig: String::new(),
+    }
+}
+
+fn generate_chained_receipt_log(seed: [u8; 32], count: usize) -> (String, String) {
+    let logger = caplock_proxy::ActionReceiptLogger::new(seed, [0x01; 16], None);
+    for i in 0..count {
+        let _ = logger
+            .record(make_sample_receipt(i as u64))
+            .expect("record receipt");
+    }
+    let tail_digest = logger.last_chain_digest();
+    let ndjson = logger.export_ndjson().expect("export ndjson");
+    (ndjson, tail_digest)
+}
+
+#[test]
+fn cli_receipt_verify_valid_chained_log_json_and_text() {
+    let seed = [0x55_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let (ndjson, tail_digest) = generate_chained_receipt_log(seed, 5);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("valid_chain.ndjson");
+    std::fs::write(&log_path, &ndjson).expect("write log");
+
+    // 1. JSON mode -> exit 0, valid: true, exact counts & tail_digest
+    let json_out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--expected-tail-digest",
+        &tail_digest,
+        "--start-seq",
+        "0",
+        "--verify-dsse",
+        "--json",
+    ]);
+    assert!(
+        json_out.status.success(),
+        "receipt verify --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).expect("valid receipt JSON");
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["total_records"], 5);
+    assert_eq!(parsed["chained_records"], 5);
+    assert_eq!(parsed["first_seq"], 0);
+    assert_eq!(parsed["last_seq"], 4);
+    assert_eq!(parsed["tail_digest"], tail_digest);
+    assert!(parsed["failure"].is_null());
+
+    // 2. Human-readable text mode -> exit 0 with Obsidian-Cyan summary
+    let text_out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--no-color",
+    ]);
+    assert!(
+        text_out.status.success(),
+        "receipt verify text mode failed: stderr={}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("ACTION RECEIPT HASH-CHAIN VERIFIER"));
+    assert!(text.contains("[PASS]"));
+    assert!(text.contains(&tail_digest));
+}
+
+#[test]
+fn cli_receipt_verify_detects_deleted_middle_record() {
+    let seed = [0x55_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let (ndjson, _) = generate_chained_receipt_log(seed, 5);
+    let lines: Vec<&str> = ndjson.lines().collect();
+    let mut tampered = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == 2 {
+            continue;
+        }
+        tampered.push_str(line);
+        tampered.push('\n');
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("deleted_mid.ndjson");
+    std::fs::write(&log_path, &tampered).expect("write log");
+
+    let out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--json",
+    ]);
+    assert!(
+        !out.status.success(),
+        "deleted middle record must fail verification"
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("single valid JSON error doc");
+    assert_eq!(parsed["valid"], false);
+    assert_eq!(parsed["failure"]["line_number"], 3);
+    assert_eq!(parsed["failure"]["kind"]["SequenceGap"]["expected"], 2);
+    assert_eq!(parsed["failure"]["kind"]["SequenceGap"]["actual"], 3);
+
+    // Human mode also prints TAMPERED + SequenceGap and exits non-zero
+    let text_out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--no-color",
+    ]);
+    assert!(!text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("[TAMPERED]"));
+    assert!(text.contains("SequenceGap"));
+}
+
+#[test]
+fn cli_receipt_verify_detects_reordered_records() {
+    let seed = [0x55_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let (ndjson, _) = generate_chained_receipt_log(seed, 5);
+    let mut lines: Vec<&str> = ndjson.lines().collect();
+    lines.swap(1, 2);
+    let reordered = format!("{}\n", lines.join("\n"));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("reordered.ndjson");
+    std::fs::write(&log_path, &reordered).expect("write log");
+
+    let out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--json",
+    ]);
+    assert!(!out.status.success(), "reordered records must fail");
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("single valid JSON doc");
+    assert_eq!(parsed["valid"], false);
+    assert_eq!(parsed["failure"]["line_number"], 2);
+    assert!(parsed["failure"]["kind"]["SequenceGap"].is_object());
+}
+
+#[test]
+fn cli_receipt_verify_detects_forged_signature_and_tampered_field() {
+    let seed = [0x55_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let (ndjson, _) = generate_chained_receipt_log(seed, 4);
+    let lines: Vec<String> = ndjson.lines().map(ToOwned::to_owned).collect();
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Case 1: Tampered field on line 2 (without re-signing)
+    let mut mutated_lines = lines.clone();
+    let mut obj: Value = serde_json::from_str(&mutated_lines[1]).expect("parse line 2");
+    obj["receipt"]["reason_code"] = Value::String("FORGED_ALLOW".to_string());
+    mutated_lines[1] = serde_json::to_string(&obj).expect("serialize mutated line");
+    let field_path = tmp.path().join("tampered_field.ndjson");
+    std::fs::write(&field_path, format!("{}\n", mutated_lines.join("\n"))).expect("write");
+
+    let out1 = run_caplock(&[
+        "receipt",
+        "verify",
+        field_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--json",
+    ]);
+    assert!(!out1.status.success(), "tampered field must fail");
+    let parsed1: Value = serde_json::from_slice(&out1.stdout).expect("single valid JSON doc");
+    assert_eq!(parsed1["valid"], false);
+    assert_eq!(parsed1["failure"]["line_number"], 2);
+    assert_eq!(parsed1["failure"]["kind"], "InvalidSignature");
+
+    // Case 2: Forged signature bytes on final line 4
+    let mut forged_lines = lines;
+    let mut last_obj: Value = serde_json::from_str(&forged_lines[3]).expect("parse line 4");
+    let orig_sig = last_obj["receipt"]["sig"]
+        .as_str()
+        .expect("sig string")
+        .to_string();
+    let flipped = if orig_sig.ends_with('A') {
+        format!("{}B", &orig_sig[..orig_sig.len() - 1])
+    } else {
+        format!("{}A", &orig_sig[..orig_sig.len() - 1])
+    };
+    last_obj["receipt"]["sig"] = Value::String(flipped);
+    forged_lines[3] = serde_json::to_string(&last_obj).expect("serialize forged line");
+    let sig_path = tmp.path().join("forged_sig.ndjson");
+    std::fs::write(&sig_path, format!("{}\n", forged_lines.join("\n"))).expect("write");
+
+    let out2 = run_caplock(&[
+        "receipt",
+        "verify",
+        sig_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--json",
+    ]);
+    assert!(!out2.status.success(), "forged signature must fail");
+    let parsed2: Value = serde_json::from_slice(&out2.stdout).expect("single valid JSON doc");
+    assert_eq!(parsed2["valid"], false);
+    assert_eq!(parsed2["failure"]["line_number"], 4);
+    assert_eq!(parsed2["failure"]["kind"], "InvalidSignature");
+}
+
+#[test]
+fn cli_receipt_verify_detects_tail_truncation_via_expected_tail_digest() {
+    let seed = [0x55_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let (ndjson, full_tail_digest) = generate_chained_receipt_log(seed, 5);
+    let truncated = format!(
+        "{}\n",
+        ndjson.lines().take(3).collect::<Vec<&str>>().join("\n")
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("truncated_tail.ndjson");
+    std::fs::write(&log_path, &truncated).expect("write truncated log");
+
+    let out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--expected-tail-digest",
+        &full_tail_digest,
+        "--json",
+    ]);
+    assert!(
+        !out.status.success(),
+        "tail truncation must fail when --expected-tail-digest is supplied"
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("single valid JSON doc");
+    assert_eq!(parsed["valid"], false);
+    assert_eq!(parsed["total_records"], 3);
+    assert_eq!(
+        parsed["failure"]["kind"]["TailDigestMismatch"]["expected"],
+        full_tail_digest
+    );
+    assert_ne!(
+        parsed["failure"]["kind"]["TailDigestMismatch"]["actual"],
+        full_tail_digest
+    );
+}
+
+#[test]
+fn cli_receipt_verify_legacy_v02_unchained_requires_allow_unchained_flag() {
+    let seed = [0x55_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let mut legacy_ndjson = String::new();
+    for i in 0..3_u64 {
+        let signed = caplock_proxy::sign_action_receipt(make_sample_receipt(i), &seed, &[0x01; 16])
+            .expect("sign legacy receipt");
+        assert!(signed.receipt.chain_seq.is_none());
+        assert!(signed.receipt.prev_receipt_digest.is_none());
+        legacy_ndjson.push_str(&serde_json::to_string(&signed).expect("json"));
+        legacy_ndjson.push('\n');
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("legacy_v02.ndjson");
+    std::fs::write(&log_path, &legacy_ndjson).expect("write legacy log");
+
+    // 1. Fails without --allow-unchained
+    let strict_out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--json",
+    ]);
+    assert!(
+        !strict_out.status.success(),
+        "legacy unchained log must fail without --allow-unchained"
+    );
+    let strict_json: Value =
+        serde_json::from_slice(&strict_out.stdout).expect("single valid JSON doc");
+    assert_eq!(strict_json["valid"], false);
+    assert_eq!(strict_json["failure"]["kind"], "MissingChainFields");
+
+    // 2. Passes with --allow-unchained (and --verify-dsse)
+    let compat_out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--allow-unchained",
+        "--verify-dsse",
+        "--json",
+    ]);
+    assert!(
+        compat_out.status.success(),
+        "legacy unchained log must pass with --allow-unchained: stdout={}",
+        String::from_utf8_lossy(&compat_out.stdout)
+    );
+    let compat_json: Value = serde_json::from_slice(&compat_out.stdout).expect("valid JSON");
+    assert_eq!(compat_json["valid"], true);
+    assert_eq!(compat_json["total_records"], 3);
+    assert_eq!(compat_json["chained_records"], 0);
+}
+
+#[test]
+fn cli_bench_all_12_benchmarks_json_schema_v1() {
+    let out = run_caplock(&["bench", "--json", "--iters", "20", "--proxy-iters", "5"]);
+    assert!(
+        out.status.success(),
+        "caplock bench --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid bench JSON");
+    assert_eq!(parsed["schema"], "caplock.bench/v1");
+    assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+
+    let benches = parsed["benchmarks"].as_array().expect("benchmarks array");
+    assert_eq!(benches.len(), 12, "expected exact 12 v0.3.0 benchmarks");
+
+    let ids: Vec<&str> = benches
+        .iter()
+        .map(|b| b["id"].as_str().expect("benchmark id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "captoken_cold_verify",
+            "captoken_hot_verify",
+            "ebdp_verify_and_replay",
+            "ebdp_batch_32_verify",
+            "receipt_chain_1k_verify",
+            "lineage_16b_encode_decode",
+            "taint_pdp_evaluate",
+            "epoch_tree_10k_lookup",
+            "cheat_8kib_scan",
+            "velocity_limiter_check",
+            "live_loopback_proxy_api",
+            "live_loopback_proxy_mcp",
+        ]
+    );
+    for b in benches {
+        assert!(b["samples"].as_u64().expect("samples") > 0);
+        assert!(b["ops_per_sec"].as_f64().expect("ops_per_sec") > 0.0);
+    }
+}
+
+#[test]
+fn cli_policy_validate_velocity_and_gossip_valid_json_and_text() {
+    let peer_pk_hex = hex::encode(ed25519_verifying_key_from_seed(&[0x77; 32]));
+    let policy_toml = format!(
+        r#"
+schema = "caplock.policy/v1"
+
+[proxy]
+mode = "enforce"
+proxy_spiffe_id = "spiffe://acme.prod/ns/sec/sa/caplock-proxy"
+
+[velocity]
+enabled = true
+agent_max_requests_per_sec = 50
+agent_burst_requests = 100
+agent_max_spend_usd_per_sec = 0.50
+tenant_max_requests_per_sec = 500
+tenant_max_spend_microusd_per_sec = 5000000
+
+[gossip]
+enable_sync_endpoints = true
+trusted_peer_pubkeys = ["{peer_pk_hex}"]
+peer_urls = ["http://127.0.0.1:9091"]
+"#
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let policy_path = tmp.path().join("v03_policy.toml");
+    std::fs::write(&policy_path, &policy_toml).expect("write v03 policy");
+
+    let json_out = run_caplock(&[
+        "policy",
+        "validate",
+        policy_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(
+        json_out.status.success(),
+        "policy validate v03 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).expect("valid policy JSON");
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["velocity_enabled"], true);
+    assert_eq!(parsed["gossip_sync_enabled"], true);
+    assert_eq!(parsed["trusted_gossip_peers"], 1);
+
+    let text_out = run_caplock(&[
+        "policy",
+        "validate",
+        policy_path.to_str().expect("utf8"),
+        "--no-color",
+    ]);
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("Velocity Limiter"));
+    assert!(text.contains("Gossip Sync"));
+    assert!(text.contains("1 trusted peer"));
+}
+
+#[test]
+fn cli_policy_validate_velocity_and_gossip_fail_closed_invalid_configs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Invalid [velocity]: zero rate rejected fail-closed
+    let bad_vel_rate = tmp.path().join("bad_vel_rate.toml");
+    std::fs::write(
+        &bad_vel_rate,
+        r#"
+schema = "caplock.policy/v1"
+
+[velocity]
+enabled = true
+agent_max_requests_per_sec = 0
+"#,
+    )
+    .expect("write bad_vel_rate");
+    let _ = assert_json_failure(
+        &[
+            "policy",
+            "validate",
+            bad_vel_rate.to_str().expect("utf8"),
+            "--json",
+        ],
+        "velocity zero rate",
+    );
+
+    // 2. Invalid [gossip]: malformed pubkey rejected fail-closed
+    let bad_gossip_pk = tmp.path().join("bad_gossip_pk.toml");
+    std::fs::write(
+        &bad_gossip_pk,
+        r#"
+schema = "caplock.policy/v1"
+
+[gossip]
+enable_sync_endpoints = true
+trusted_peer_pubkeys = ["not-a-valid-64-hex-pubkey"]
+"#,
+    )
+    .expect("write bad_gossip_pk");
+    let _ = assert_json_failure(
+        &[
+            "policy",
+            "validate",
+            bad_gossip_pk.to_str().expect("utf8"),
+            "--json",
+        ],
+        "gossip malformed pubkey",
+    );
+
+    // 3. Invalid [gossip]: non-HTTP SSRF URL rejected fail-closed
+    let bad_gossip_url = tmp.path().join("bad_gossip_url.toml");
+    std::fs::write(
+        &bad_gossip_url,
+        r#"
+schema = "caplock.policy/v1"
+
+[gossip]
+enable_sync_endpoints = true
+peer_urls = ["file:///etc/passwd"]
+"#,
+    )
+    .expect("write bad_gossip_url");
+    let _ = assert_json_failure(
+        &[
+            "policy",
+            "validate",
+            bad_gossip_url.to_str().expect("utf8"),
+            "--json",
+        ],
+        "gossip non-HTTP URL",
     );
 }

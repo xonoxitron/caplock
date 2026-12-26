@@ -11,12 +11,12 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use caplock_epoch::{format_epoch_prefix, CanarySurface, CheatEnforcementContext};
-use caplock_taint::LINEAGE_HEADER_NAME;
 use http_body::{Body as HttpBody, Frame};
+use http_body_util::BodyExt as _;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
@@ -25,14 +25,17 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::budget::{ModelPricing, SpendReservation};
-use crate::headers::find_subslice;
+use crate::headers::{
+    find_subslice, H_CONTENT_TYPE, H_LINEAGE, H_MCP_SESSION_ID, H_RECEIPT_REF, H_TRACEPARENT,
+    H_TRACE_ID,
+};
 use crate::metrics::SseStreamGuard;
 use crate::receipts::{
     ActionReceiptV1, ReceiptDecision, ACTION_RECEIPT_SCHEMA_V1, OCSF_CLASS_API_ACTIVITY,
-    OCSF_VERSION, RECEIPT_REF_HEADER_NAME,
+    OCSF_VERSION,
 };
 use crate::state::{ProxyMode, ProxyState, ShadowFinding, ShadowFindingKind};
-use crate::trace::{TraceContext, HEADER_TRACEPARENT};
+use crate::trace::TraceContext;
 use crate::uds::{emit_containment_trigger, emit_signed_containment_trigger};
 
 /// Bounded channel capacity between upstream SSE pump task and downstream Axum response stream.
@@ -44,8 +47,14 @@ const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 /// Returns `true` if `headers` declares a `text/event-stream` `Content-Type`.
 #[must_use]
 pub fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    is_http_event_stream(headers)
+}
+
+/// Returns `true` if an `http::HeaderMap` declares a `text/event-stream` `Content-Type`.
+#[must_use]
+pub(crate) fn is_http_event_stream(headers: &HeaderMap) -> bool {
     headers
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(&H_CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| {
             let mime = ct.split(';').next().unwrap_or(ct).trim();
@@ -517,6 +526,8 @@ impl Drop for StreamSpendGuard {
             http_status: status_code,
             spend_microusd: billed_microusd,
             lineage_hex: Some(self.lineage_hex.clone()),
+            chain_seq: None,
+            prev_receipt_digest: None,
             sig: String::new(),
         };
         let signed = self.state.receipt_logger.record(receipt).ok();
@@ -567,7 +578,7 @@ pub fn stream_llm_sse_response(state: Arc<ProxyState>, cfg: LlmSseStreamConfig) 
 
     let status = cfg.status;
     let lineage_hex = cfg.lineage_hex.clone();
-    let outbound_tp = cfg.trace_ctx.outbound_traceparent();
+    let outbound_tp = cfg.trace_ctx.outbound_traceparent_stack();
     let trace_id = cfg.trace_ctx.trace_id.clone();
 
     let mut upstream_resp = cfg.upstream_resp;
@@ -721,9 +732,11 @@ pub fn stream_llm_sse_response(state: Arc<ProxyState>, cfg: LlmSseStreamConfig) 
         "text/event-stream",
     );
     set_header(&mut response, axum::http::header::CACHE_CONTROL, "no-cache");
-    set_static_header(&mut response, LINEAGE_HEADER_NAME, &lineage_hex);
-    set_static_header(&mut response, HEADER_TRACEPARENT, &outbound_tp);
-    set_static_header(&mut response, crate::server::HEADER_TRACE_ID, &trace_id);
+    set_header_ref(&mut response, &H_LINEAGE, &lineage_hex);
+    if let Ok(hv) = HeaderValue::from_bytes(&outbound_tp) {
+        response.headers_mut().insert(H_TRACEPARENT, hv);
+    }
+    set_header_ref(&mut response, &H_TRACE_ID, &trace_id);
     response
 }
 
@@ -759,7 +772,7 @@ pub fn stream_mcp_sse_response(state: Arc<ProxyState>, cfg: McpSseStreamConfig) 
     let sse_gauge = state.metrics.track_sse_stream();
 
     let status = cfg.status;
-    let outbound_tp = cfg.trace_ctx.outbound_traceparent();
+    let outbound_tp = cfg.trace_ctx.outbound_traceparent_stack();
     let trace_id = cfg.trace_ctx.trace_id.clone();
     let lineage_hex = cfg.lineage_hex;
     let receipt_ref = cfg.receipt_ref;
@@ -839,16 +852,144 @@ pub fn stream_mcp_sse_response(state: Arc<ProxyState>, cfg: McpSseStreamConfig) 
     );
     set_header(&mut response, axum::http::header::CACHE_CONTROL, "no-cache");
     if let Some(ref sid) = mcp_session_id {
-        set_static_header(&mut response, "mcp-session-id", sid);
+        set_header_ref(&mut response, &H_MCP_SESSION_ID, sid);
     }
     if let Some(ref lineage) = lineage_hex {
-        set_static_header(&mut response, LINEAGE_HEADER_NAME, lineage);
+        set_header_ref(&mut response, &H_LINEAGE, lineage);
     }
     if let Some(ref rcpt) = receipt_ref {
-        set_static_header(&mut response, RECEIPT_REF_HEADER_NAME, rcpt);
+        set_header_ref(&mut response, &H_RECEIPT_REF, rcpt);
     }
-    set_static_header(&mut response, HEADER_TRACEPARENT, &outbound_tp);
-    set_static_header(&mut response, crate::server::HEADER_TRACE_ID, &trace_id);
+    if let Ok(hv) = HeaderValue::from_bytes(&outbound_tp) {
+        response.headers_mut().insert(H_TRACEPARENT, hv);
+    }
+    set_header_ref(&mut response, &H_TRACE_ID, &trace_id);
+    response
+}
+
+/// Configuration for streaming an unexpected `text/event-stream` response received from the direct
+/// `hyper-util` HTTP/1.1 upstream client on an MCP route.
+pub(crate) struct McpHyperSseStreamConfig {
+    pub status: StatusCode,
+    pub upstream_body: hyper::body::Incoming,
+    pub mcp_session_id: Option<String>,
+    pub epoch_prefix: u64,
+    pub authority_epoch_prefix: u64,
+    pub actor_spiffe_id: Option<String>,
+    pub target_uri: String,
+    pub lineage_hex: Option<String>,
+    pub receipt_ref: Option<String>,
+    pub trace_ctx: TraceContext,
+}
+
+/// Streams a `hyper::body::Incoming` MCP `text/event-stream` response with cross-chunk `CHeaT`
+/// canary inspection and mid-stream wait-free `EpochTree` revocation abort.
+pub(crate) fn stream_mcp_sse_hyper_response(
+    state: Arc<ProxyState>,
+    cfg: McpHyperSseStreamConfig,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_CHANNEL_CAPACITY);
+    let sse_gauge = state.metrics.track_sse_stream();
+
+    let status = cfg.status;
+    let outbound_tp = cfg.trace_ctx.outbound_traceparent_stack();
+    let trace_id = cfg.trace_ctx.trace_id.clone();
+    let lineage_hex = cfg.lineage_hex;
+    let receipt_ref = cfg.receipt_ref;
+    let mcp_session_id = cfg.mcp_session_id;
+
+    let mut upstream_body = cfg.upstream_body;
+    let epoch_prefix = cfg.epoch_prefix;
+    let auth_ep = cfg.authority_epoch_prefix;
+    let actor_spiffe = cfg.actor_spiffe_id;
+    let target_uri = cfg.target_uri;
+
+    let task_trace_id = trace_id.clone();
+    tokio::spawn(async move {
+        let _gauge = sse_gauge;
+        let mut cheat_tail: Vec<u8> = Vec::new();
+        while let Some(Ok(frame)) = upstream_body.frame().await {
+            let Ok(chunk) = frame.into_data() else {
+                continue;
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            if is_stream_revoked(&state, auth_ep, epoch_prefix) {
+                if state.active_mode() == ProxyMode::Enforce {
+                    let _ = tx
+                        .send(Ok(Bytes::from_static(
+                            b"event: caplock_error\ndata: {\"error\":\"REVOKED_EPOCH\"}\n\n",
+                        )))
+                        .await;
+                    break;
+                }
+                state.record_shadow_finding(ShadowFinding {
+                    timestamp_ms: state.now_unix_ms(),
+                    trace_id: task_trace_id.clone(),
+                    kind: ShadowFindingKind::RevokedEpoch,
+                    route_kind: "mcp".to_string(),
+                    target_uri: target_uri.clone(),
+                    detail: "mid-stream MCP SSE epoch revocation observed".to_string(),
+                });
+            }
+
+            if let Some(hit) = state.cheat_tripwire.scan_chunk_with_overlap(
+                &mut cheat_tail,
+                &chunk,
+                CanarySurface::McpResponse,
+            ) {
+                if state.active_mode() == ProxyMode::Enforce {
+                    trigger_stream_cheat_containment(
+                        &state,
+                        hit,
+                        epoch_prefix,
+                        actor_spiffe.as_deref().unwrap_or(&target_uri),
+                    )
+                    .await;
+                    let _ = tx
+                        .send(Ok(Bytes::from_static(
+                            b"event: caplock_error\ndata: {\"error\":\"CHEAT_CANARY_HIT\"}\n\n",
+                        )))
+                        .await;
+                    break;
+                }
+                state.record_shadow_finding(ShadowFinding {
+                    timestamp_ms: state.now_unix_ms(),
+                    trace_id: task_trace_id.clone(),
+                    kind: ShadowFindingKind::CheatCanaryHit,
+                    route_kind: "mcp".to_string(),
+                    target_uri: target_uri.clone(),
+                    detail: format!("mid-stream MCP CHeaT canary `{}` hit", hit.canary.canary_id),
+                });
+            }
+
+            if tx.send(Ok(chunk)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut response = (status, Body::new(ChannelBody::new(rx))).into_response();
+    set_header(
+        &mut response,
+        axum::http::header::CONTENT_TYPE,
+        "text/event-stream",
+    );
+    set_header(&mut response, axum::http::header::CACHE_CONTROL, "no-cache");
+    if let Some(ref sid) = mcp_session_id {
+        set_header_ref(&mut response, &H_MCP_SESSION_ID, sid);
+    }
+    if let Some(ref lineage) = lineage_hex {
+        set_header_ref(&mut response, &H_LINEAGE, lineage);
+    }
+    if let Some(ref rcpt) = receipt_ref {
+        set_header_ref(&mut response, &H_RECEIPT_REF, rcpt);
+    }
+    if let Ok(hv) = HeaderValue::from_bytes(&outbound_tp) {
+        response.headers_mut().insert(H_TRACEPARENT, hv);
+    }
+    set_header_ref(&mut response, &H_TRACE_ID, &trace_id);
     response
 }
 
@@ -879,6 +1020,9 @@ async fn trigger_stream_cheat_containment(
         &state.config.proxy_signing_seed,
     ) {
         Ok(trip) => {
+            if let Ok(wire) = trip.revocation_frame.encode() {
+                let _ = state.epoch_sync_log.record_frame(wire);
+            }
             let _ = emit_signed_containment_trigger(state, trip.containment_trigger).await;
         }
         Err(err) => {
@@ -893,12 +1037,9 @@ fn set_header(response: &mut Response, name: HeaderName, val: &str) {
     }
 }
 
-fn set_static_header(response: &mut Response, name: &'static str, val: &str) {
-    if let (Ok(hn), Ok(hv)) = (
-        HeaderName::from_bytes(name.as_bytes()),
-        HeaderValue::from_str(val),
-    ) {
-        response.headers_mut().insert(hn, hv);
+fn set_header_ref(response: &mut Response, name: &HeaderName, val: &str) {
+    if let Ok(hv) = HeaderValue::from_str(val) {
+        response.headers_mut().insert(name.clone(), hv);
     }
 }
 

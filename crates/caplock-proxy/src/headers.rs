@@ -60,6 +60,18 @@ pub const H_AUTHORIZATION: HeaderName = HeaderName::from_static("authorization")
 pub const H_PROXY_AUTHORIZATION: HeaderName = HeaderName::from_static("proxy-authorization");
 /// Standard W3C `baggage` header name.
 pub const H_BAGGAGE: HeaderName = HeaderName::from_static("baggage");
+/// Authenticated `ActionReceipt/v1` HMAC reference response header name.
+pub const H_RECEIPT_REF: HeaderName = HeaderName::from_static("x-caplock-receipt-ref");
+/// Verified MCP `tools/list` BLAKE3 manifest digest header name.
+pub const H_MANIFEST_DIGEST: HeaderName = HeaderName::from_static("x-caplock-manifest-digest");
+/// Reconciled LLM spend in micro-USD response header name.
+pub const H_SPEND_MICROUSD: HeaderName = HeaderName::from_static("x-caplock-spend-microusd");
+/// Standard W3C Trace Context `tracestate` header name.
+pub const H_TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
+/// Standard `Content-Type` header name.
+pub const H_CONTENT_TYPE: HeaderName = HeaderName::from_static("content-type");
+/// Standard `Retry-After` HTTP rate-limit response header name.
+pub const H_RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
 
 /// Validates all incoming HTTP headers in a single `O(header_count)` pass.
 ///

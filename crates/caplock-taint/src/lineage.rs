@@ -2,14 +2,153 @@
 //! SipHash-2-4 MAC authentication, and HTTP / W3C `baggage` / `CAPLOCK_LINEAGE` env parsers.
 
 use core::fmt;
-use core::hash::Hasher;
-use siphasher::sip::SipHasher24;
 
 use crate::error::LineageError;
 use crate::lattice::TaintLabel;
 
-/// Lowercase ASCII hexadecimal lookup table for zero-allocation stack encoding.
+/// Lowercase ASCII hexadecimal digits used to construct compile-time lookup tables.
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// 512-byte compile-time lookup table mapping every byte `0x00..=0xFF` to its two lowercase ASCII
+/// hex bytes for single-lookup stack encoding.
+const HEX_PAIRS: [[u8; 2]; 256] = {
+    let mut table = [[0_u8; 2]; 256];
+    let mut i = 0_usize;
+    while i < 256 {
+        table[i] = [HEX_LOWER[i >> 4], HEX_LOWER[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
+
+/// Sentinel value in [`HEX_DECODE_LOWER`] marking any byte outside `'0'..='9'` and `'a'..='f'`.
+const HEX_INVALID: u8 = 0xFF;
+
+/// 256-byte compile-time lookup table for branchless strict lowercase ASCII hex decoding.
+///
+/// Maps `'0'..='9'` to `0..=9`, `'a'..='f'` to `10..=15`, and all other byte values (including
+/// uppercase `'A'..='F'`, whitespace, control characters, and non-ASCII bytes) to `0xFF`.
+const HEX_DECODE_LOWER: [u8; 256] = {
+    let mut table = [HEX_INVALID; 256];
+    let mut digit: u8 = 0;
+    while digit < 10 {
+        table[(b'0' + digit) as usize] = digit;
+        digit += 1;
+    }
+    let mut alpha: u8 = 0;
+    while alpha < 6 {
+        table[(b'a' + alpha) as usize] = 10 + alpha;
+        alpha += 1;
+    }
+    table
+};
+
+/// Single Aumasson-Bernstein `SipRound` permutation step.
+#[inline]
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+/// Computes the exact 12-bit truncated Aumasson-Bernstein SipHash-2-4 MAC (`0..=4095`) over a
+/// fixed 15-byte big-endian input `epoch_prefix[8] || taint_c[4] || taint_i[2] || (cap_bits & 0x0F)[1]`.
+///
+/// Specializing for the exact 15-byte wire length (1 full 8-byte block + 7-byte final block with
+/// length byte `15` in bits `56..64`) eliminates streaming tail state machines while remaining
+/// bit-identical to `siphasher::sip::SipHasher24::write(&mac_input)` and C/eBPF.
+#[inline]
+fn siphash_mac12_from_input(mac_input: &[u8; 15], session_key: &[u8; 16]) -> u16 {
+    let k0 = u64::from_le_bytes([
+        session_key[0],
+        session_key[1],
+        session_key[2],
+        session_key[3],
+        session_key[4],
+        session_key[5],
+        session_key[6],
+        session_key[7],
+    ]);
+    let k1 = u64::from_le_bytes([
+        session_key[8],
+        session_key[9],
+        session_key[10],
+        session_key[11],
+        session_key[12],
+        session_key[13],
+        session_key[14],
+        session_key[15],
+    ]);
+
+    let mut v0 = 0x736f_6d65_7073_6575_u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6d_u64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261_u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573_u64 ^ k1;
+
+    let m0 = u64::from_le_bytes([
+        mac_input[0],
+        mac_input[1],
+        mac_input[2],
+        mac_input[3],
+        mac_input[4],
+        mac_input[5],
+        mac_input[6],
+        mac_input[7],
+    ]);
+    v3 ^= m0;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= m0;
+
+    let m1 = u64::from_le_bytes([
+        mac_input[8],
+        mac_input[9],
+        mac_input[10],
+        mac_input[11],
+        mac_input[12],
+        mac_input[13],
+        mac_input[14],
+        15,
+    ]);
+    v3 ^= m1;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= m1;
+
+    v2 ^= 0xFF;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+
+    ((v0 ^ v1 ^ v2 ^ v3) & 0x0FFF) as u16
+}
+
+/// Cold error constructor so LLVM keeps nibble packing in registers instead of sinking shifts
+/// past the branchless hex-validation check.
+#[cold]
+#[inline(never)]
+const fn invalid_hex_format() -> LineageError {
+    LineageError::InvalidHexFormat
+}
+
+/// Cold error constructor for MAC verification failures.
+#[cold]
+#[inline(never)]
+const fn invalid_mac() -> LineageError {
+    LineageError::InvalidMac
+}
 
 /// Zero-allocation stack-resident 32-byte lowercase ASCII hex wire tag (`X-Caplock-Lineage`).
 ///
@@ -26,9 +165,10 @@ impl LineageHex {
     }
 
     /// Returns the 32-character lowercase ASCII hex wire string slice.
+    #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
-        // Pure safe Rust (#![forbid(unsafe_code)]): all bytes originate from HEX_LOWER (ASCII).
+        // Pure safe Rust (#![forbid(unsafe_code)]): all bytes originate from HEX_PAIRS (ASCII).
         core::str::from_utf8(&self.0).unwrap_or_default()
     }
 }
@@ -136,44 +276,49 @@ impl LineageTaint {
     ///
     /// Uses `Hasher::write(&mut h, &mac_input)` directly (never `Hash::hash`, which appends a
     /// slice length/delimiter byte) to stay bit-identical to Aumasson-Bernstein SipHash-2-4 and C/eBPF.
+    #[inline]
     #[must_use]
     pub fn compute_mac12(&self, session_key: &[u8; 16]) -> u16 {
         let cap = self.cap_bits & 0x0F;
-        let mut mac_input = [0u8; 15];
+        let mut mac_input = [0_u8; 15];
+        mac_input[0..8].copy_from_slice(&self.epoch_prefix.to_be_bytes());
+        mac_input[8..12].copy_from_slice(&self.taint_c.to_be_bytes());
+        mac_input[12..14].copy_from_slice(&self.taint_i.to_be_bytes());
+        mac_input[14] = cap;
+        siphash_mac12_from_input(&mac_input, session_key)
+    }
+
+    /// Encodes this lineage tag and its 12-bit SipHash-2-4 MAC into exact 16 big-endian bytes.
+    #[inline]
+    #[must_use]
+    pub fn encode_bytes(&self, session_key: &[u8; 16]) -> [u8; LINEAGE_BYTE_LEN] {
+        let cap = self.cap_bits & 0x0F;
+        let mut mac_input = [0_u8; 15];
         mac_input[0..8].copy_from_slice(&self.epoch_prefix.to_be_bytes());
         mac_input[8..12].copy_from_slice(&self.taint_c.to_be_bytes());
         mac_input[12..14].copy_from_slice(&self.taint_i.to_be_bytes());
         mac_input[14] = cap;
 
-        let mut h = SipHasher24::new_with_key(session_key);
-        h.write(&mac_input);
-        (h.finish() & 0x0FFF) as u16
-    }
-
-    /// Encodes this lineage tag and its 12-bit SipHash-2-4 MAC into exact 16 big-endian bytes.
-    #[must_use]
-    pub fn encode_bytes(&self, session_key: &[u8; 16]) -> [u8; LINEAGE_BYTE_LEN] {
-        let cap = self.cap_bits & 0x0F;
-        let mac12 = self.compute_mac12(session_key);
+        let mac12 = siphash_mac12_from_input(&mac_input, session_key);
         let flags: u16 = (mac12 << 4) | u16::from(cap);
 
-        let mut out = [0u8; LINEAGE_BYTE_LEN];
-        out[0..8].copy_from_slice(&self.epoch_prefix.to_be_bytes());
-        out[8..12].copy_from_slice(&self.taint_c.to_be_bytes());
-        out[12..14].copy_from_slice(&self.taint_i.to_be_bytes());
+        let mut out = [0_u8; LINEAGE_BYTE_LEN];
+        out[0..14].copy_from_slice(&mac_input[0..14]);
         out[14..16].copy_from_slice(&flags.to_be_bytes());
         out
     }
 
     /// Encodes this lineage tag into a stack-allocated 32-byte lowercase ASCII hex wire tag
     /// with zero heap allocations.
+    #[inline]
     #[must_use]
     pub fn encode_hex_stack(&self, session_key: &[u8; 16]) -> LineageHex {
         let raw = self.encode_bytes(session_key);
         let mut out = [0_u8; LINEAGE_HEX_LEN];
         for (i, &b) in raw.iter().enumerate() {
-            out[i * 2] = HEX_LOWER[usize::from(b >> 4)];
-            out[i * 2 + 1] = HEX_LOWER[usize::from(b & 0x0F)];
+            let pair = HEX_PAIRS[usize::from(b)];
+            out[i * 2] = pair[0];
+            out[i * 2 + 1] = pair[1];
         }
         LineageHex(out)
     }
@@ -215,30 +360,41 @@ impl LineageTaint {
     ///
     /// # Errors
     /// Returns [`LineageError::InvalidMac`] if the MAC does not match `session_key`.
+    #[inline]
     pub fn decode_and_verify_bytes(
         raw: &[u8; LINEAGE_BYTE_LEN],
         session_key: &[u8; 16],
     ) -> Result<(Self, u16), LineageError> {
+        let flags = u16::from_be_bytes([raw[14], raw[15]]);
+        let cap_bits = raw[15] & 0x0F;
+        let received_mac12 = flags >> 4;
+
+        // Zero-repack MAC input: bytes 0..14 are already big-endian (epoch_prefix || taint_c || taint_i),
+        // and byte 15 low nibble holds `cap_bits & 0x0F`.
+        let mut mac_input = [0_u8; 15];
+        mac_input[0..14].copy_from_slice(&raw[0..14]);
+        mac_input[14] = cap_bits;
+
+        let expected_mac12 = siphash_mac12_from_input(&mac_input, session_key);
+        if (received_mac12 ^ expected_mac12) != 0 {
+            return Err(invalid_mac());
+        }
+
         let epoch_prefix = u64::from_be_bytes([
             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
         ]);
         let taint_c = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
         let taint_i = u16::from_be_bytes([raw[12], raw[13]]);
-        let flags = u16::from_be_bytes([raw[14], raw[15]]);
-        let cap_bits = (flags & 0x000F) as u8;
-        let received_mac12 = flags >> 4;
 
-        let parsed = Self {
-            epoch_prefix,
-            taint_c,
-            taint_i,
-            cap_bits,
-        };
-        let expected_mac12 = parsed.compute_mac12(session_key);
-        if (received_mac12 ^ expected_mac12) != 0 {
-            return Err(LineageError::InvalidMac);
-        }
-        Ok((parsed, flags))
+        Ok((
+            Self {
+                epoch_prefix,
+                taint_c,
+                taint_i,
+                cap_bits,
+            },
+            flags,
+        ))
     }
 
     /// Decodes and strictly verifies a 32-character lowercase ASCII hex wire value.
@@ -247,31 +403,29 @@ impl LineageTaint {
     ///
     /// # Errors
     /// Returns [`LineageError::InvalidHexFormat`] or [`LineageError::InvalidMac`].
+    #[inline]
     pub fn decode_and_verify_hex(
         s: &str,
         session_key: &[u8; 16],
     ) -> Result<(Self, u16), LineageError> {
-        let bytes = s.as_bytes();
-        if bytes.len() != LINEAGE_HEX_LEN {
-            return Err(LineageError::InvalidHexFormat);
-        }
+        let Ok(bytes): Result<&[u8; LINEAGE_HEX_LEN], _> = s.as_bytes().try_into() else {
+            return Err(invalid_hex_format());
+        };
         let mut raw = [0_u8; LINEAGE_BYTE_LEN];
-        for (i, slot) in raw.iter_mut().enumerate() {
-            let hi = decode_lower_nibble(bytes[i * 2]).ok_or(LineageError::InvalidHexFormat)?;
-            let lo = decode_lower_nibble(bytes[i * 2 + 1]).ok_or(LineageError::InvalidHexFormat)?;
-            *slot = (hi << 4) | lo;
+        let mut err = 0_u8;
+        let mut i = 0_usize;
+        while i < LINEAGE_BYTE_LEN {
+            let hi = HEX_DECODE_LOWER[usize::from(bytes[i * 2])];
+            let lo = HEX_DECODE_LOWER[usize::from(bytes[i * 2 + 1])];
+            err |= hi | lo;
+            raw[i] = (hi << 4) | lo;
+            i += 1;
         }
-        Self::decode_and_verify_bytes(&raw, session_key)
-    }
-}
-
-/// Decodes a single strict lowercase ASCII hexadecimal nibble (`'0'..='9' | 'a'..='f'`).
-#[inline]
-const fn decode_lower_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
+        let verified = Self::decode_and_verify_bytes(&raw, session_key);
+        if (err & 0xF0) != 0 {
+            return Err(invalid_hex_format());
+        }
+        verified
     }
 }
 

@@ -6,7 +6,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 use serde::ser::{
     self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
     SerializeTupleStruct, SerializeTupleVariant,
@@ -57,39 +57,61 @@ pub fn canonicalize_jcs_value(val: &Value) -> Result<String, JcsError> {
 /// Returns [`JcsError::NonFiniteNumber`], [`JcsError::UnsupportedNumber`], or
 /// [`JcsError::MaxDepthExceeded`] if `val` violates RFC 8785 constraints.
 pub fn write_jcs_value_into(val: &Value, out: &mut String) -> Result<(), JcsError> {
-    write_jcs_value(val, 0, out)
+    write_jcs_value_generic(val, 0, out)
+}
+
+/// Streams the canonical RFC 8785 JCS encoding of `val` directly into any [`core::fmt::Write`]
+/// sink (e.g. a stack buffer or streaming cryptographic hasher) without intermediate allocations.
+///
+/// # Errors
+/// Returns [`JcsError::NonFiniteNumber`], [`JcsError::UnsupportedNumber`],
+/// [`JcsError::MaxDepthExceeded`], or [`JcsError::Serialize`] if the sink returns [`fmt::Error`].
+pub fn write_jcs_value_to<W: fmt::Write>(val: &Value, out: &mut W) -> Result<(), JcsError> {
+    write_jcs_value_generic(val, 0, out)
 }
 
 /// Appends `s` encoded as an RFC 8785 JCS JSON string literal (including surrounding quotes)
 /// directly into `out`.
 pub fn write_jcs_string_into(s: &str, out: &mut String) {
-    out.push('"');
+    let _ = write_jcs_string_to(s, out);
+}
+
+/// Streams `s` encoded as an RFC 8785 JCS JSON string literal (including surrounding quotes)
+/// directly into any [`core::fmt::Write`] sink.
+///
+/// # Errors
+/// Returns [`JcsError::Serialize`] if `out` returns [`fmt::Error`].
+pub fn write_jcs_string_to<W: fmt::Write>(s: &str, out: &mut W) -> Result<(), JcsError> {
+    out.write_char('"').map_err(|_| JcsError::Serialize)?;
     let bytes = s.as_bytes();
     let mut run_start = 0;
     for (i, &b) in bytes.iter().enumerate() {
         if b < 0x20 || b == b'"' || b == b'\\' {
             if run_start < i {
-                out.push_str(&s[run_start..i]);
+                out.write_str(&s[run_start..i])
+                    .map_err(|_| JcsError::Serialize)?;
             }
             match b {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                0x08 => out.push_str("\\b"),
-                0x0C => out.push_str("\\f"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
+                b'"' => out.write_str("\\\"").map_err(|_| JcsError::Serialize)?,
+                b'\\' => out.write_str("\\\\").map_err(|_| JcsError::Serialize)?,
+                0x08 => out.write_str("\\b").map_err(|_| JcsError::Serialize)?,
+                0x0C => out.write_str("\\f").map_err(|_| JcsError::Serialize)?,
+                b'\n' => out.write_str("\\n").map_err(|_| JcsError::Serialize)?,
+                b'\r' => out.write_str("\\r").map_err(|_| JcsError::Serialize)?,
+                b'\t' => out.write_str("\\t").map_err(|_| JcsError::Serialize)?,
                 ctrl => {
-                    let _ = write!(out, "\\u{:04x}", u32::from(ctrl));
+                    write!(out, "\\u{:04x}", u32::from(ctrl)).map_err(|_| JcsError::Serialize)?;
                 }
             }
             run_start = i + 1;
         }
     }
     if run_start < bytes.len() {
-        out.push_str(&s[run_start..]);
+        out.write_str(&s[run_start..])
+            .map_err(|_| JcsError::Serialize)?;
     }
-    out.push('"');
+    out.write_char('"').map_err(|_| JcsError::Serialize)?;
+    Ok(())
 }
 
 #[inline]
@@ -109,34 +131,41 @@ pub(crate) fn to_jcs_value<T: Serialize>(value: &T) -> Result<Value, JcsError> {
         .map_err(|e| e.0)
 }
 
-fn write_jcs_string(s: &str, out: &mut String) {
-    write_jcs_string_into(s, out);
+fn write_jcs_value(val: &Value, depth: usize, out: &mut String) -> Result<(), JcsError> {
+    write_jcs_value_generic(val, depth, out)
 }
 
-fn write_jcs_value(val: &Value, depth: usize, out: &mut String) -> Result<(), JcsError> {
+fn write_jcs_value_generic<W: fmt::Write>(
+    val: &Value,
+    depth: usize,
+    out: &mut W,
+) -> Result<(), JcsError> {
     match val {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Null => out.write_str("null").map_err(|_| JcsError::Serialize)?,
+        Value::Bool(b) => out
+            .write_str(if *b { "true" } else { "false" })
+            .map_err(|_| JcsError::Serialize)?,
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                let _ = write!(out, "{i}");
+                write!(out, "{i}").map_err(|_| JcsError::Serialize)?;
             } else if let Some(u) = n.as_u64() {
-                let _ = write!(out, "{u}");
+                write!(out, "{u}").map_err(|_| JcsError::Serialize)?;
             } else if let Some(f) = n.as_f64() {
                 if !f.is_finite() {
                     return Err(JcsError::NonFiniteNumber);
                 }
                 if f == 0.0 {
-                    out.push('0');
+                    out.write_char('0').map_err(|_| JcsError::Serialize)?;
                 } else {
                     let mut buf = ryu_js::Buffer::new();
-                    out.push_str(buf.format_finite(f));
+                    out.write_str(buf.format_finite(f))
+                        .map_err(|_| JcsError::Serialize)?;
                 }
             } else {
                 return Err(JcsError::UnsupportedNumber);
             }
         }
-        Value::String(s) => write_jcs_string(s, out),
+        Value::String(s) => write_jcs_string_to(s, out)?,
         Value::Array(arr) => {
             let next_depth = depth
                 .checked_add(1)
@@ -144,14 +173,14 @@ fn write_jcs_value(val: &Value, depth: usize, out: &mut String) -> Result<(), Jc
             if next_depth > MAX_JCS_DEPTH {
                 return Err(JcsError::MaxDepthExceeded(MAX_JCS_DEPTH));
             }
-            out.push('[');
+            out.write_char('[').map_err(|_| JcsError::Serialize)?;
             for (idx, item) in arr.iter().enumerate() {
                 if idx > 0 {
-                    out.push(',');
+                    out.write_char(',').map_err(|_| JcsError::Serialize)?;
                 }
-                write_jcs_value(item, next_depth, out)?;
+                write_jcs_value_generic(item, next_depth, out)?;
             }
-            out.push(']');
+            out.write_char(']').map_err(|_| JcsError::Serialize)?;
         }
         Value::Object(map) => {
             let next_depth = depth
@@ -160,21 +189,91 @@ fn write_jcs_value(val: &Value, depth: usize, out: &mut String) -> Result<(), Jc
             if next_depth > MAX_JCS_DEPTH {
                 return Err(JcsError::MaxDepthExceeded(MAX_JCS_DEPTH));
             }
-            out.push('{');
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            // RFC 8785 §3.2.3: sort object property names by UTF-16 code units.
-            entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
-            for (idx, (k, v)) in entries.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_jcs_string(k, out);
-                out.push(':');
-                write_jcs_value(v, next_depth, out)?;
-            }
-            out.push('}');
+            write_jcs_object_generic(map, next_depth, out)?;
         }
     }
+    Ok(())
+}
+
+fn write_jcs_object_generic<W: fmt::Write>(
+    map: &Map<String, Value>,
+    next_depth: usize,
+    out: &mut W,
+) -> Result<(), JcsError> {
+    out.write_char('{').map_err(|_| JcsError::Serialize)?;
+    let len = map.len();
+    if len == 0 {
+        // Empty object fast path: zero stack init and zero allocation.
+    } else if len <= 16 {
+        // Stack-resident zero-allocation path for <= 16 keys (common MCP/EBDP objects).
+        let mut stack_entries: [(&str, &Value); 16] = [("", &Value::Null); 16];
+        let mut count = 0_usize;
+        let mut already_sorted = true;
+        let mut prev_key: Option<&str> = None;
+        for (k, v) in map {
+            let ks = k.as_str();
+            if let Some(prev) = prev_key {
+                if cmp_utf16_code_units(prev, ks) == core::cmp::Ordering::Greater {
+                    already_sorted = false;
+                }
+            }
+            prev_key = Some(ks);
+            stack_entries[count] = (ks, v);
+            count += 1;
+        }
+        let slice = &mut stack_entries[..count];
+        if !already_sorted {
+            // RFC 8785 §3.2.3: sort object property names by UTF-16 code units.
+            slice.sort_unstable_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
+        }
+        for (idx, &(k, v)) in slice.iter().enumerate() {
+            if idx > 0 {
+                out.write_char(',').map_err(|_| JcsError::Serialize)?;
+            }
+            write_jcs_string_to(k, out)?;
+            out.write_char(':').map_err(|_| JcsError::Serialize)?;
+            write_jcs_value_generic(v, next_depth, out)?;
+        }
+    } else {
+        // Check if map iteration order already matches RFC 8785 UTF-16 ordering
+        // (avoids allocating a Vec for all ASCII BTreeMap objects of any size).
+        let mut already_sorted = true;
+        let mut prev_key: Option<&str> = None;
+        for k in map.keys() {
+            let ks = k.as_str();
+            if let Some(prev) = prev_key {
+                if cmp_utf16_code_units(prev, ks) == core::cmp::Ordering::Greater {
+                    already_sorted = false;
+                    break;
+                }
+            }
+            prev_key = Some(ks);
+        }
+        if already_sorted {
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.write_char(',').map_err(|_| JcsError::Serialize)?;
+                }
+                write_jcs_string_to(k, out)?;
+                out.write_char(':').map_err(|_| JcsError::Serialize)?;
+                write_jcs_value_generic(v, next_depth, out)?;
+            }
+        } else {
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            // RFC 8785 §3.2.3: sort object property names by UTF-16 code units.
+            entries.sort_unstable_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.write_char(',').map_err(|_| JcsError::Serialize)?;
+                }
+                write_jcs_string_to(k, out)?;
+                out.write_char(':').map_err(|_| JcsError::Serialize)?;
+                write_jcs_value_generic(v, next_depth, out)?;
+            }
+        }
+    }
+    out.write_char('}').map_err(|_| JcsError::Serialize)?;
     Ok(())
 }
 

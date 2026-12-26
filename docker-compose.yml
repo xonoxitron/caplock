@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: caplock-proxy:local
+    image: caplock-proxy:0.3.0
     container_name: caplock-proxy
     command: ["wrap"]
     read_only: true
@@ -17,8 +17,10 @@ services:
       CAPLOCK_PROXY_ADDR: 0.0.0.0:8787
       CAPLOCK_UPSTREAM: ${CAPLOCK_UPSTREAM:-http://host.docker.internal:9000}
       CAPLOCK_CONTROL_SOCK: /run/caplock/control.sock
+      # Optional v0.3.0 multi-sidecar Epoch-Tree sync bearer token (enable with `--enable-epoch-sync`):
+      # CAPLOCK_EPOCH_SYNC_TOKEN: ${CAPLOCK_EPOCH_SYNC_TOKEN}
     ports:
-      - "8787:8787" # L7 proxy + /healthz + Prometheus /_caplock/metrics
+      - "8787:8787" # L7 proxy + /healthz + Prometheus /_caplock/metrics + opt-in /_caplock/epochs/{root,sync}
     volumes:
       - caplock_run:/run/caplock
       # Optional declarative Policy-as-Code mount (enable with `--policy /etc/caplock/caplock.toml`):

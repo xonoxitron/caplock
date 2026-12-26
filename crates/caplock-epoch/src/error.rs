@@ -144,4 +144,13 @@ pub enum EpochError {
     /// Gossip channel receive error (closed or lagged).
     #[error("epoch gossip receive error: {0}")]
     GossipReceive(String),
+
+    /// Epoch sync batch exceeded the maximum permitted frame count.
+    #[error("epoch sync batch size {size} exceeds maximum {max} frames")]
+    SyncBatchTooLarge {
+        /// Observed number of frames in the sync batch.
+        size: usize,
+        /// Maximum permitted frames per sync batch.
+        max: usize,
+    },
 }

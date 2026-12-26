@@ -294,9 +294,16 @@ struct PolicyState {
     rules: Vec<ProgentRule>,
     /// Exact non-wildcard `tool_pattern -> index into rules` for `O(1)` lookup.
     exact_rules: HashMap<String, usize>,
-    /// Wildcard `(prefix_without_star, index into rules)` sorted by descending prefix length so
-    /// the first `.starts_with(prefix)` hit is guaranteed to be the longest match.
-    prefix_rules: Vec<(String, usize)>,
+    /// Non-empty wildcard `(first_byte, last_byte, prefix_without_star, index into rules)` grouped
+    /// by `first_byte` and sorted by descending prefix length within each bucket so the first match
+    /// in a candidate's bucket is guaranteed to be the longest match.
+    prefix_rules: Vec<(u8, u8, Box<str>, usize)>,
+    /// Optional 256-entry `(start, end)` range table indexing contiguous `first_byte` buckets in
+    /// `prefix_rules` for `O(1)` bucket selection and zero-loop rejection of absent first bytes.
+    prefix_buckets: Option<Box<[(u32, u32); 256]>>,
+    /// Optional index of the bare catch-all `"*"` rule (empty prefix `""`), applied only when no
+    /// exact or non-empty prefix rule matches.
+    wildcard_star_idx: Option<usize>,
     declassifiers: BTreeMap<String, DeclassifierRule>,
 }
 
@@ -335,6 +342,8 @@ impl TaintPdp {
                 rules: Vec::new(),
                 exact_rules: HashMap::new(),
                 prefix_rules: Vec::new(),
+                prefix_buckets: None,
+                wildcard_star_idx: None,
                 declassifiers: BTreeMap::new(),
             },
             rule_call_counts: HashMap::new(),
@@ -594,11 +603,49 @@ impl<C: SessionCounterStore + ?Sized> CounterBackend for SharedCounterAdapter<'_
 }
 
 impl PolicyState {
+    fn rebuild_prefix_buckets(&mut self) {
+        if self.prefix_rules.is_empty() {
+            self.prefix_buckets = None;
+            return;
+        }
+        let mut buckets = Box::new([(0_u32, 0_u32); 256]);
+        let mut i = 0_usize;
+        while i < self.prefix_rules.len() {
+            let fb = self.prefix_rules[i].0;
+            let start = i;
+            while i < self.prefix_rules.len() && self.prefix_rules[i].0 == fb {
+                i += 1;
+            }
+            if let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(i)) {
+                buckets[usize::from(fb)] = (s, e);
+            } else {
+                // Unreachable in practice (>4B prefix rules); fail safe by disabling bucket index.
+                self.prefix_buckets = None;
+                return;
+            }
+        }
+        self.prefix_buckets = Some(buckets);
+    }
+
     fn find_rule_index(&self, tool_pattern: &str) -> Option<usize> {
         if let Some(prefix) = tool_pattern.strip_suffix('*') {
-            self.prefix_rules
-                .iter()
-                .find_map(|(p, idx)| (p == prefix).then_some(*idx))
+            if let Some(&first) = prefix.as_bytes().first() {
+                if let Some(buckets) = self.prefix_buckets.as_deref() {
+                    let (start, end) = buckets[usize::from(first)];
+                    if let Some(slice) = self.prefix_rules.get(start as usize..end as usize) {
+                        return slice
+                            .iter()
+                            .find_map(|(_, _, p, idx)| (p.as_ref() == prefix).then_some(*idx));
+                    }
+                }
+                self.prefix_rules.iter().find_map(|(fb, _, p, idx)| {
+                    (*fb == first && p.as_ref() == prefix).then_some(*idx)
+                })
+            } else {
+                self.wildcard_star_idx
+            }
+        } else if self.exact_rules.is_empty() {
+            None
         } else {
             self.exact_rules.get(tool_pattern).copied()
         }
@@ -613,9 +660,18 @@ impl PolicyState {
         }
         let idx = self.rules.len();
         if let Some(prefix) = rule.tool_pattern.strip_suffix('*') {
-            self.prefix_rules.push((prefix.to_owned(), idx));
-            self.prefix_rules
-                .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+            let p_bytes = prefix.as_bytes();
+            if let (Some(&first), Some(&last)) = (p_bytes.first(), p_bytes.last()) {
+                self.prefix_rules.push((first, last, prefix.into(), idx));
+                self.prefix_rules.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| b.2.len().cmp(&a.2.len()))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                self.rebuild_prefix_buckets();
+            } else {
+                self.wildcard_star_idx = Some(idx);
+            }
         } else {
             self.exact_rules.insert(rule.tool_pattern.clone(), idx);
         }
@@ -779,12 +835,14 @@ impl PolicyState {
 
         // 8. All static invariants passed — commit declassifier and rule call counters atomically,
         //    rolling back prior increments if a sibling rule cap fails in a multi-rule intersection.
-        self.commit_counters(
-            req.session_id,
-            declassifier_commit,
-            &matched.call_caps[..matched.call_caps_len],
-            counters,
-        )?;
+        if declassifier_commit.is_some() || matched.call_caps_len > 0 {
+            self.commit_counters(
+                req.session_id,
+                declassifier_commit,
+                &matched.call_caps[..matched.call_caps_len],
+                counters,
+            )?;
+        }
 
         Ok(TaintDecision {
             effective_label: effective,
@@ -795,6 +853,7 @@ impl PolicyState {
         })
     }
 
+    #[inline(never)]
     fn commit_counters<B: CounterBackend>(
         &self,
         session_id: &str,
@@ -848,6 +907,7 @@ impl PolicyState {
         Ok(())
     }
 
+    #[inline(never)]
     fn validate_declassifier<'a, B: CounterBackend>(
         &'a self,
         decl_id: &str,
@@ -920,8 +980,12 @@ impl PolicyState {
         ))
     }
 
+    #[inline]
     fn match_rules(&self, tool_name: &str, sink_uri: &str) -> Option<MatchedRuleRefs<'_>> {
         let tool_idx = self.match_single_index(tool_name);
+        if tool_name == sink_uri {
+            return tool_idx.and_then(|idx| self.rules.get(idx).map(MatchedRuleRefs::from_single));
+        }
         let sink_idx = self.match_single_index(sink_uri);
 
         match (tool_idx, sink_idx) {
@@ -940,18 +1004,53 @@ impl PolicyState {
         }
     }
 
+    #[inline(never)]
+    fn lookup_exact_rule(&self, candidate: &str) -> Option<usize> {
+        self.exact_rules.get(candidate).copied()
+    }
+
+    #[inline]
     fn match_single_index(&self, candidate: &str) -> Option<usize> {
         // O(1) exact non-wildcard match takes priority over wildcard prefixes.
-        if let Some(&idx) = self.exact_rules.get(candidate) {
-            return Some(idx);
-        }
-        // prefix_rules is pre-sorted by descending prefix length, so the first hit is longest match.
-        for (prefix, idx) in &self.prefix_rules {
-            if candidate.starts_with(prefix.as_str()) {
-                return Some(*idx);
+        // Guarded by `!is_empty()` with out-of-line lookup so wildcard-only policies pay zero
+        // SipHash stack-frame or hashing overhead.
+        if !self.exact_rules.is_empty() {
+            if let Some(idx) = self.lookup_exact_rule(candidate) {
+                return Some(idx);
             }
         }
-        None
+        let c_bytes = candidate.as_bytes();
+        if let Some(&first) = c_bytes.first() {
+            if let Some(buckets) = self.prefix_buckets.as_deref() {
+                let (start, end) = buckets[usize::from(first)];
+                if start < end {
+                    if let Some(slice) = self.prefix_rules.get(start as usize..end as usize) {
+                        // Bucket is pre-sorted by descending prefix length, so the first hit is
+                        // guaranteed to be the longest match.
+                        for (_, last_byte, prefix, idx) in slice {
+                            let p_bytes = prefix.as_bytes();
+                            if let Some(head) = c_bytes.get(..p_bytes.len()) {
+                                if head.last() == Some(last_byte) && head == p_bytes {
+                                    return Some(*idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (first_byte, last_byte, prefix, idx) in &self.prefix_rules {
+                    if *first_byte == first {
+                        let p_bytes = prefix.as_bytes();
+                        if let Some(head) = c_bytes.get(..p_bytes.len()) {
+                            if head.last() == Some(last_byte) && head == p_bytes {
+                                return Some(*idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.wildcard_star_idx
     }
 }
 
@@ -983,6 +1082,7 @@ struct MatchedRuleRefs<'a> {
 }
 
 impl<'a> MatchedRuleRefs<'a> {
+    #[inline]
     fn from_single(rule: &'a ProgentRule) -> Self {
         let mut call_caps = [("", 0_u32); 2];
         let mut call_caps_len = 0_usize;

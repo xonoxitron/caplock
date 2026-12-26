@@ -1,4 +1,4 @@
-# CAPLOCK v0.2.0 Declarative Policy-as-Code Golden Example
+# CAPLOCK v0.3.0 Declarative Policy-as-Code Golden Example
 # Validate offline:  caplock policy validate examples/caplock.toml
 # Run live proxy:    caplock wrap --policy examples/caplock.toml --listen 127.0.0.1:8787
 # Hot-reload live:   kill -HUP <pid>  (Unix) or POST /_caplock/reload (when enabled)
@@ -84,3 +84,25 @@ kind = "AwsAccessKey"
 tenant_id = 42
 bound_epoch_prefix = "002a000000000000"
 revoke_prefix_bit_len = 48
+
+# Optional v0.3.0 per-agent / per-tenant atomic GCRA velocity circuit breaker (HTTP 429 VELOCITY_LIMIT_EXCEEDED)
+[velocity]
+enabled = true
+agent_max_requests_per_sec = 50
+agent_burst_requests = 100
+agent_max_spend_usd_per_sec = 1.0
+agent_burst_spend_usd = 5.0
+tenant_max_requests_per_sec = 500
+tenant_burst_requests = 1000
+tenant_max_spend_usd_per_sec = 10.0
+tenant_burst_spend_usd = 25.0
+
+# Optional v0.3.0 multi-sidecar signed Epoch-Tree gossip sync (opt-in, fail-closed bearer + Ed25519 verified)
+[gossip]
+enable_sync_endpoints = false
+trusted_peer_pubkeys = [
+    "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+]
+peer_urls = [
+    "http://127.0.0.1:8788",
+]

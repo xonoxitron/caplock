@@ -13,6 +13,7 @@ use caplock_taint::{
     TAINT_C_PROD_DB, TAINT_C_PROPRIETARY_SRC, TAINT_C_SSH_KEYS,
 };
 use caplock_token::SpiffeId;
+use ed25519_dalek::VerifyingKey;
 use intentseal_verify::{
     verify_intent_seal_with_origin, ActionType, IntentSealV1, StaticKeyResolver, VerifiedSeal,
     DEFAULT_MAX_CLOCK_SKEW_SECS,
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::budget::{ModelPricing, SpendLimit};
 use crate::error::ProxyError;
 use crate::state::{ProxyMode, UpstreamTargets};
+use crate::velocity::VelocityPolicy;
 
 /// Canonical schema version string required at the top of `caplock.toml`.
 pub const POLICY_SCHEMA_V1: &str = "caplock.policy/v1";
@@ -53,6 +55,12 @@ pub struct PolicyDocument {
     /// Optional `[cheat]` passive honeytoken canary declarations.
     #[serde(default)]
     pub cheat: PolicyCheatSection,
+    /// Optional `[velocity]` sliding-window per-agent/per-tenant rate & spend-rate limits.
+    #[serde(default)]
+    pub velocity: Option<PolicyVelocitySection>,
+    /// Optional `[gossip]` multi-sidecar signed Epoch-Tree synchronization configuration.
+    #[serde(default)]
+    pub gossip: Option<PolicyGossipSection>,
 }
 
 /// `[proxy]` section of `caplock.toml`.
@@ -272,6 +280,75 @@ const fn default_kill_bits() -> u8 {
     48
 }
 
+/// `[velocity]` section of `caplock.toml` (additive in v0.3.0).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PolicyVelocitySection {
+    /// Enables per-agent and per-tenant sliding-window velocity enforcement when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Sustained requests/sec limit per 48-bit agent mandate root.
+    #[serde(default)]
+    pub agent_max_requests_per_sec: Option<u64>,
+    /// Maximum burst requests per 48-bit agent mandate root.
+    #[serde(default)]
+    pub agent_burst_requests: Option<u64>,
+    /// Sustained spend velocity in USD/sec per 48-bit agent mandate root.
+    #[serde(default)]
+    pub agent_max_spend_usd_per_sec: Option<f64>,
+    /// Sustained spend velocity in integer micro-USD/sec per 48-bit agent mandate root.
+    #[serde(default)]
+    pub agent_max_spend_microusd_per_sec: Option<u64>,
+    /// Maximum burst spend in USD per 48-bit agent mandate root.
+    #[serde(default)]
+    pub agent_burst_spend_usd: Option<f64>,
+    /// Maximum burst spend in integer micro-USD per 48-bit agent mandate root.
+    #[serde(default)]
+    pub agent_burst_spend_microusd: Option<u64>,
+    /// Sustained requests/sec limit per 16-bit tenant ID.
+    #[serde(default)]
+    pub tenant_max_requests_per_sec: Option<u64>,
+    /// Maximum burst requests per 16-bit tenant ID.
+    #[serde(default)]
+    pub tenant_burst_requests: Option<u64>,
+    /// Sustained spend velocity in USD/sec per 16-bit tenant ID.
+    #[serde(default)]
+    pub tenant_max_spend_usd_per_sec: Option<f64>,
+    /// Sustained spend velocity in integer micro-USD/sec per 16-bit tenant ID.
+    #[serde(default)]
+    pub tenant_max_spend_microusd_per_sec: Option<u64>,
+    /// Maximum burst spend in USD per 16-bit tenant ID.
+    #[serde(default)]
+    pub tenant_burst_spend_usd: Option<f64>,
+    /// Maximum burst spend in integer micro-USD per 16-bit tenant ID.
+    #[serde(default)]
+    pub tenant_burst_spend_microusd: Option<u64>,
+}
+
+/// `[gossip]` section of `caplock.toml` for multi-sidecar Epoch-Tree sync (additive in v0.3.0).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PolicyGossipSection {
+    /// Enables authenticated `/_caplock/epochs/root` and `/_caplock/epochs/sync` endpoints.
+    #[serde(default)]
+    pub enable_sync_endpoints: Option<bool>,
+    /// List of 64-hex Ed25519 verifying keys trusted to sign peer `EpochRevocationFrame/v1` frames.
+    #[serde(default)]
+    pub trusted_peer_pubkeys: Vec<String>,
+    /// List of peer sidecar base URLs (validated SSRF-safe `http://`/`https://`, no credentials).
+    #[serde(default)]
+    pub peer_urls: Vec<String>,
+}
+
+/// Validated `[gossip]` multi-sidecar synchronization policy compiled from `caplock.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledGossipPolicy {
+    /// Optional toggle enabling authenticated `/_caplock/epochs/*` control-plane sync endpoints.
+    pub enable_sync_endpoints: Option<bool>,
+    /// Validated 32-byte Ed25519 verifying keys of trusted cluster peers.
+    pub trusted_peer_pubkeys: Vec<[u8; 32]>,
+    /// Validated SSRF-safe peer base URLs.
+    pub peer_urls: Vec<String>,
+}
+
 /// Validated `CHeaT` canary ready to plant into a fresh `CheatTripwire`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledPolicyCanary {
@@ -324,6 +401,10 @@ pub struct CompiledPolicy {
     pub custom_declassifiers_count: usize,
     /// Validated passive `CHeaT` canaries ready to arm.
     pub canaries: Vec<CompiledPolicyCanary>,
+    /// Optional validated sliding-window velocity circuit-breaker policy (`[velocity]`).
+    pub velocity_policy: Option<VelocityPolicy>,
+    /// Optional validated multi-sidecar Epoch gossip sync policy (`[gossip]`).
+    pub gossip_policy: Option<CompiledGossipPolicy>,
 }
 
 /// HTTP JSON request body accepted by `POST /_caplock/reload`.
@@ -620,6 +701,16 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
         });
     }
 
+    let velocity_policy = match doc.velocity {
+        Some(ref v) => Some(compile_velocity_section(v)?),
+        None => None,
+    };
+
+    let gossip_policy = match doc.gossip {
+        Some(ref g) => Some(compile_gossip_section(g)?),
+        None => None,
+    };
+
     Ok(CompiledPolicy {
         raw_digest: compute_policy_digest(raw_toml),
         mode: doc.proxy.mode,
@@ -638,6 +729,136 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
         custom_rules_count: doc.taint.rules.len(),
         custom_declassifiers_count: doc.taint.declassifiers.len(),
         canaries,
+        velocity_policy,
+        gossip_policy,
+    })
+}
+
+fn compile_velocity_section(v: &PolicyVelocitySection) -> Result<VelocityPolicy, ProxyError> {
+    let check_pos_u64 = |field: &str, val: Option<u64>| -> Result<Option<u64>, ProxyError> {
+        if val == Some(0) {
+            return Err(ProxyError::BadRequest(format!(
+                "velocity.{field} must be >= 1"
+            )));
+        }
+        Ok(val)
+    };
+
+    let agent_max_requests_per_sec =
+        check_pos_u64("agent_max_requests_per_sec", v.agent_max_requests_per_sec)?;
+    let agent_burst_requests = check_pos_u64("agent_burst_requests", v.agent_burst_requests)?;
+    let tenant_max_requests_per_sec =
+        check_pos_u64("tenant_max_requests_per_sec", v.tenant_max_requests_per_sec)?;
+    let tenant_burst_requests = check_pos_u64("tenant_burst_requests", v.tenant_burst_requests)?;
+
+    let agent_max_spend_microusd_per_sec = resolve_velocity_spend_field(
+        "agent_max_spend_usd_per_sec",
+        v.agent_max_spend_usd_per_sec,
+        "agent_max_spend_microusd_per_sec",
+        v.agent_max_spend_microusd_per_sec,
+    )?;
+    let agent_burst_spend_microusd = resolve_velocity_spend_field(
+        "agent_burst_spend_usd",
+        v.agent_burst_spend_usd,
+        "agent_burst_spend_microusd",
+        v.agent_burst_spend_microusd,
+    )?;
+    let tenant_max_spend_microusd_per_sec = resolve_velocity_spend_field(
+        "tenant_max_spend_usd_per_sec",
+        v.tenant_max_spend_usd_per_sec,
+        "tenant_max_spend_microusd_per_sec",
+        v.tenant_max_spend_microusd_per_sec,
+    )?;
+    let tenant_burst_spend_microusd = resolve_velocity_spend_field(
+        "tenant_burst_spend_usd",
+        v.tenant_burst_spend_usd,
+        "tenant_burst_spend_microusd",
+        v.tenant_burst_spend_microusd,
+    )?;
+
+    let policy = VelocityPolicy {
+        enabled: v.enabled,
+        agent_max_requests_per_sec,
+        agent_burst_requests,
+        agent_max_spend_microusd_per_sec,
+        agent_burst_spend_microusd,
+        tenant_max_requests_per_sec,
+        tenant_burst_requests,
+        tenant_max_spend_microusd_per_sec,
+        tenant_burst_spend_microusd,
+    };
+    policy.validate()?;
+    Ok(policy)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn resolve_velocity_spend_field(
+    usd_field: &str,
+    usd_val: Option<f64>,
+    micro_field: &str,
+    micro_val: Option<u64>,
+) -> Result<Option<u64>, ProxyError> {
+    match (usd_val, micro_val) {
+        (Some(_), Some(_)) => Err(ProxyError::BadRequest(format!(
+            "velocity.{usd_field} and velocity.{micro_field} are mutually exclusive"
+        ))),
+        (Some(usd), None) => {
+            if !usd.is_finite() || usd <= 0.0 {
+                return Err(ProxyError::BadRequest(format!(
+                    "velocity.{usd_field} must be finite and strictly positive"
+                )));
+            }
+            let scaled = (usd * 1_000_000.0).round();
+            if !scaled.is_finite() || scaled < 1.0 || scaled >= (u64::MAX as f64) {
+                return Err(ProxyError::BadRequest(format!(
+                    "velocity.{usd_field} out of valid micro-USD range"
+                )));
+            }
+            Ok(Some(scaled as u64))
+        }
+        (None, Some(micro)) => {
+            if micro == 0 {
+                return Err(ProxyError::BadRequest(format!(
+                    "velocity.{micro_field} must be >= 1"
+                )));
+            }
+            Ok(Some(micro))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn compile_gossip_section(g: &PolicyGossipSection) -> Result<CompiledGossipPolicy, ProxyError> {
+    let mut trusted_peer_pubkeys = Vec::with_capacity(g.trusted_peer_pubkeys.len());
+    for hex_key in &g.trusted_peer_pubkeys {
+        let bytes = decode_hex_32("gossip.trusted_peer_pubkeys", hex_key)?;
+        let vk = VerifyingKey::from_bytes(&bytes).map_err(|e| {
+            ProxyError::BadRequest(format!(
+                "invalid Ed25519 key in gossip.trusted_peer_pubkeys: {e}"
+            ))
+        })?;
+        if vk.is_weak() {
+            return Err(ProxyError::BadRequest(
+                "small-order/weak Ed25519 key rejected in gossip.trusted_peer_pubkeys".to_string(),
+            ));
+        }
+        trusted_peer_pubkeys.push(bytes);
+    }
+
+    let mut peer_urls = Vec::with_capacity(g.peer_urls.len());
+    for url in &g.peer_urls {
+        validate_policy_url("gossip.peer_urls", url)?;
+        peer_urls.push(url.trim().to_string());
+    }
+
+    Ok(CompiledGossipPolicy {
+        enable_sync_endpoints: g.enable_sync_endpoints,
+        trusted_peer_pubkeys,
+        peer_urls,
     })
 }
 
@@ -987,5 +1208,143 @@ revoke_prefix_bit_len = 48
             parse_integrity_level("internal_db").expect("internal_db"),
             IntegrityLevel::InternalDb
         );
+    }
+
+    #[test]
+    fn policy_toml_v03_velocity_and_gossip_sections_compile_and_preserve_v02_compat() {
+        // v0.2.0 policy without [velocity] or [gossip] continues compiling cleanly
+        let v02 = parse_and_compile_policy_toml(SAMPLE_TOML).expect("v0.2 compat");
+        assert!(v02.velocity_policy.is_none());
+        assert!(v02.gossip_policy.is_none());
+
+        let peer_pk_hex = hex::encode(ed25519_verifying_key_from_seed(&[0x71_u8; 32]));
+        let v03_toml = format!(
+            r#"
+schema = "caplock.policy/v1"
+
+[velocity]
+enabled = true
+agent_max_requests_per_sec = 25
+agent_burst_requests = 50
+agent_max_spend_usd_per_sec = 0.25
+agent_burst_spend_usd = 1.5
+tenant_max_requests_per_sec = 200
+tenant_burst_requests = 400
+tenant_max_spend_microusd_per_sec = 5000000
+tenant_burst_spend_microusd = 20000000
+
+[gossip]
+enable_sync_endpoints = true
+trusted_peer_pubkeys = ["{peer_pk_hex}"]
+peer_urls = ["https://caplock-peer-a.internal:9091", "http://127.0.0.1:9092"]
+"#
+        );
+
+        let compiled = parse_and_compile_policy_toml(&v03_toml).expect("compile v0.3 toml");
+        let vp = compiled.velocity_policy.expect("velocity policy");
+        assert!(vp.enabled);
+        assert_eq!(vp.agent_max_requests_per_sec, Some(25));
+        assert_eq!(vp.agent_burst_requests, Some(50));
+        assert_eq!(vp.agent_max_spend_microusd_per_sec, Some(250_000));
+        assert_eq!(vp.agent_burst_spend_microusd, Some(1_500_000));
+        assert_eq!(vp.tenant_max_requests_per_sec, Some(200));
+        assert_eq!(vp.tenant_burst_requests, Some(400));
+        assert_eq!(vp.tenant_max_spend_microusd_per_sec, Some(5_000_000));
+        assert_eq!(vp.tenant_burst_spend_microusd, Some(20_000_000));
+
+        let gp = compiled.gossip_policy.expect("gossip policy");
+        assert_eq!(gp.enable_sync_endpoints, Some(true));
+        assert_eq!(gp.trusted_peer_pubkeys.len(), 1);
+        assert_eq!(
+            gp.trusted_peer_pubkeys[0],
+            ed25519_verifying_key_from_seed(&[0x71_u8; 32])
+        );
+        assert_eq!(
+            gp.peer_urls,
+            vec![
+                "https://caplock-peer-a.internal:9091".to_string(),
+                "http://127.0.0.1:9092".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn policy_toml_v03_velocity_and_gossip_reject_invalid_configs_fail_closed() {
+        let invalid_cases = [
+            // Zero request limit
+            r#"
+schema = "caplock.policy/v1"
+[velocity]
+enabled = true
+agent_max_requests_per_sec = 0
+"#,
+            // Negative USD spend velocity
+            r#"
+schema = "caplock.policy/v1"
+[velocity]
+enabled = true
+agent_max_spend_usd_per_sec = -0.5
+"#,
+            // Zero USD spend velocity
+            r#"
+schema = "caplock.policy/v1"
+[velocity]
+enabled = true
+tenant_burst_spend_usd = 0.0
+"#,
+            // Non-finite NaN USD
+            r#"
+schema = "caplock.policy/v1"
+[velocity]
+enabled = true
+agent_burst_spend_usd = nan
+"#,
+            // Infinite USD
+            r#"
+schema = "caplock.policy/v1"
+[velocity]
+enabled = true
+tenant_max_spend_usd_per_sec = inf
+"#,
+            // Mutually exclusive USD & microUSD fields
+            r#"
+schema = "caplock.policy/v1"
+[velocity]
+enabled = true
+agent_max_spend_usd_per_sec = 1.0
+agent_max_spend_microusd_per_sec = 1000000
+"#,
+            // Invalid hex pubkey in [gossip]
+            r#"
+schema = "caplock.policy/v1"
+[gossip]
+trusted_peer_pubkeys = ["not-hex"]
+"#,
+            // Weak/small-order Ed25519 pubkey (all-zero point) in [gossip]
+            r#"
+schema = "caplock.policy/v1"
+[gossip]
+trusted_peer_pubkeys = ["0000000000000000000000000000000000000000000000000000000000000000"]
+"#,
+            // Non-http scheme in gossip peer_urls
+            r#"
+schema = "caplock.policy/v1"
+[gossip]
+peer_urls = ["file:///etc/passwd"]
+"#,
+            // Embedded credentials in gossip peer_urls
+            r#"
+schema = "caplock.policy/v1"
+[gossip]
+peer_urls = ["https://user:pass@peer.internal:9091"]
+"#,
+        ];
+
+        for (idx, bad) in invalid_cases.iter().enumerate() {
+            assert!(
+                parse_and_compile_policy_toml(bad).is_err(),
+                "invalid v0.3 policy case #{idx} must fail closed"
+            );
+        }
     }
 }

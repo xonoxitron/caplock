@@ -95,6 +95,21 @@ pub enum ProxyError {
         limit_microusd: u64,
     },
 
+    /// Per-agent or per-tenant sliding-window velocity circuit breaker tripped.
+    #[error(
+        "velocity limit exceeded ({scope}/{kind}) for lineage `{epoch_prefix}`; retry after {retry_after_ms}ms"
+    )]
+    VelocityLimitExceeded {
+        /// Enforcement scope (`"agent"` or `"tenant"`).
+        scope: &'static str,
+        /// Limit dimension (`"requests"` or `"spend"`).
+        kind: &'static str,
+        /// 16-character lowercase hex `epoch_prefix`.
+        epoch_prefix: String,
+        /// Suggested backoff duration in milliseconds (`>= 1`).
+        retry_after_ms: u64,
+    },
+
     /// Caller leaked a static upstream LLM API key on the keyless inference route.
     #[error("static upstream LLM API key rejected in Enforce mode ({header})")]
     StaticKeyLeaked {
@@ -155,6 +170,7 @@ impl ProxyError {
             Self::TaintViolation(_) => "TAINT_VIOLATION",
             Self::CheatCanaryHit { .. } => "CHEAT_CANARY_HIT",
             Self::SpendCapExceeded { .. } => "SPEND_CAP_EXCEEDED",
+            Self::VelocityLimitExceeded { .. } => "VELOCITY_LIMIT_EXCEEDED",
             Self::StaticKeyLeaked { .. } => "STATIC_KEY_LEAKED",
             Self::MissingVaultCredential(_) => "MISSING_VAULT_CREDENTIAL",
             Self::BadRequest(_) => "BAD_REQUEST",
@@ -183,7 +199,9 @@ impl ProxyError {
             | Self::TaintViolation(_)
             | Self::CheatCanaryHit { .. }
             | Self::StaticKeyLeaked { .. } => StatusCode::FORBIDDEN,
-            Self::SpendCapExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::SpendCapExceeded { .. } | Self::VelocityLimitExceeded { .. } => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             Self::LeaseExpired(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadRequest(_) | Self::Canonicalization(_) => StatusCode::BAD_REQUEST,
             Self::UpstreamNotConfigured(_)
@@ -318,6 +336,16 @@ mod tests {
                     limit_microusd: 100,
                 },
                 "SPEND_CAP_EXCEEDED",
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                ProxyError::VelocityLimitExceeded {
+                    scope: "agent",
+                    kind: "requests",
+                    epoch_prefix: "0194b8f27c417e20".to_string(),
+                    retry_after_ms: 250,
+                },
+                "VELOCITY_LIMIT_EXCEEDED",
                 StatusCode::TOO_MANY_REQUESTS,
             ),
             (

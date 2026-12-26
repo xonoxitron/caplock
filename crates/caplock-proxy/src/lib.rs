@@ -18,6 +18,7 @@
 pub mod audit_mcp;
 pub mod budget;
 pub mod error;
+pub mod gossip_sync;
 pub mod headers;
 pub mod metrics;
 pub mod policy;
@@ -27,6 +28,7 @@ pub mod state;
 pub mod stream;
 pub mod trace;
 pub mod uds;
+pub mod velocity;
 
 pub use audit_mcp::{
     analyze_oauth_metadata, audit_mcp_endpoint, contains_unicode_tr39_trap,
@@ -39,6 +41,9 @@ pub use budget::{
     DEFAULT_MAX_SPEND_MICROUSD, DEFAULT_MAX_TRACKED_LINEAGES, MANDATE_ROOT_MASK, MICROUSD_PER_USD,
 };
 pub use error::ProxyError;
+pub use gossip_sync::{
+    sync_epoch_with_peer, EpochRootResponse, EpochSyncRequest, EpochSyncResponse,
+};
 pub use headers::{
     extract_single_baggage_lineage_member, merge_w3c_baggage, scrub_secret_bytes, scrub_secret_str,
     validate_incoming_headers,
@@ -48,17 +53,21 @@ pub use metrics::{
 };
 pub use policy::{
     compute_policy_digest, parse_and_compile_policy_toml, verify_policy_intent_seal,
-    CompiledPolicy, CompiledPolicyCanary, PolicyCanary, PolicyCheatSection, PolicyDeclassifier,
-    PolicyDocument, PolicyLeaseSection, PolicyProxySection, PolicyReloadRequest,
-    PolicyReloadSummary, PolicySealReplayGuard, PolicySpendSection, PolicyTaintRule,
-    PolicyTaintSection, PolicyUpstreamsSection, MAX_POLICY_REPLAY_ENTRIES, POLICY_SCHEMA_V1,
+    CompiledGossipPolicy, CompiledPolicy, CompiledPolicyCanary, PolicyCanary, PolicyCheatSection,
+    PolicyDeclassifier, PolicyDocument, PolicyGossipSection, PolicyLeaseSection,
+    PolicyProxySection, PolicyReloadRequest, PolicyReloadSummary, PolicySealReplayGuard,
+    PolicySpendSection, PolicyTaintRule, PolicyTaintSection, PolicyUpstreamsSection,
+    PolicyVelocitySection, MAX_POLICY_REPLAY_ENTRIES, POLICY_SCHEMA_V1,
 };
 pub use receipts::{
-    action_receipt_signing_jcs, compute_receipt_ref, generate_trace_id, sign_action_receipt,
-    verify_action_receipt, ActionReceiptLogger, ActionReceiptV1, ReceiptDecision,
+    action_receipt_signing_jcs, compute_receipt_ref, compute_signed_receipt_digest,
+    generate_trace_id, sign_action_receipt, verify_action_receipt, verify_receipt_chain,
+    verify_receipt_chain_file, ActionReceiptLogger, ActionReceiptV1, ReceiptChainFailure,
+    ReceiptChainFailureKind, ReceiptChainReport, ReceiptChainVerifyOptions, ReceiptDecision,
     SignedActionReceipt, ACTION_RECEIPT_DOMAIN_SEP, ACTION_RECEIPT_SCHEMA_V1,
-    DEFAULT_RECEIPT_RING_CAPACITY, OCSF_CLASS_API_ACTIVITY, OCSF_CLASS_AUTHENTICATION,
-    OCSF_VERSION, RECEIPT_REF_HEADER_NAME,
+    DEFAULT_RECEIPT_RING_CAPACITY, GENESIS_RECEIPT_DIGEST, MAX_RECEIPT_NDJSON_LINE_BYTES,
+    OCSF_CLASS_API_ACTIVITY, OCSF_CLASS_AUTHENTICATION, OCSF_VERSION, RECEIPT_CHAIN_DOMAIN_SEP,
+    RECEIPT_REF_HEADER_NAME,
 };
 pub use server::{
     build_router, resolve_mcp_tool_name, CaplockProxy, RunningProxy, HEADER_AGENT_CHECKSUM,
@@ -85,6 +94,10 @@ pub use uds::{
     emit_containment_trigger, emit_signed_containment_trigger, process_kill_signal_line,
     send_containment_trigger_uds, send_kill_signal_uds, spawn_kill_signal_listener,
     UdsControlHandle, DEFAULT_UDS_IDLE_TIMEOUT_SECS, MAX_CONCURRENT_UDS_CONNECTIONS,
+};
+pub use velocity::{
+    VelocityCheckResult, VelocityLimitKind, VelocityLimiter, VelocityPolicy, VelocityScope,
+    DEFAULT_MAX_VELOCITY_BUCKETS,
 };
 
 /// Default local listen address for the CAPLOCK L7 MCP and Keyless LLM proxy.
@@ -167,6 +180,8 @@ mod tests {
             http_status: 200,
             spend_microusd: None,
             lineage_hex: Some("0194b8f27c417e200000000b0009b74b".to_string()),
+            chain_seq: None,
+            prev_receipt_digest: None,
             sig: String::new(),
         };
 

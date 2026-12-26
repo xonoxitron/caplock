@@ -31,6 +31,7 @@ async fn main() -> ExitCode {
         Command::Demo(args) => commands::demo::run(args, theme).await,
         Command::Bench(args) => commands::bench::run(args, theme).await,
         Command::Policy { action } => commands::policy::run(action, theme),
+        Command::Receipt { action } => commands::receipt::run(action, theme),
     };
 
     match result {

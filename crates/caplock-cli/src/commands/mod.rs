@@ -6,6 +6,7 @@ pub mod demo;
 pub mod ebdp;
 pub mod lineage;
 pub mod policy;
+pub mod receipt;
 pub mod revoke;
 pub mod seal;
 pub mod token;

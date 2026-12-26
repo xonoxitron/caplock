@@ -8,6 +8,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use caplock_epoch::CanaryKind;
 use caplock_proxy::{
     parse_and_compile_policy_toml, CaplockProxy, ProxyConfig, ProxyMode, ProxyState, SpendLimit,
+    VelocityPolicy,
 };
 use caplock_token::SpiffeId;
 use intentseal_verify::{ed25519_verifying_key_from_seed, IntentSealV1};
@@ -29,6 +30,7 @@ struct CanaryStartupEntry {
 }
 
 #[derive(Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 struct WrapStartupInfo {
     status: &'static str,
     mode: String,
@@ -53,6 +55,8 @@ struct WrapStartupInfo {
     policy_path: Option<String>,
     policy_digest: Option<String>,
     reload_endpoint_enabled: bool,
+    epoch_sync_endpoints_enabled: bool,
+    velocity_enabled: bool,
 }
 
 /// Runs the live `CaplockProxy` HTTP/MCP/LLM reverse proxy and optional UDS control plane.
@@ -207,6 +211,32 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
     }
     if let Some(ref admin_tok) = args.reload_admin_token {
         config = config.with_reload_admin_token(admin_tok.clone());
+    }
+    if args.enable_epoch_sync {
+        if args.epoch_sync_token.is_none() {
+            bail!(
+                "fail-closed: --enable-epoch-sync requires --epoch-sync-token <token> (or CAPLOCK_EPOCH_SYNC_TOKEN)"
+            );
+        }
+        config = config.with_epoch_sync_endpoints(true);
+    }
+    if let Some(ref sync_tok) = args.epoch_sync_token {
+        config = config.with_epoch_sync_bearer_token(sync_tok.clone());
+    }
+    for peer_spec in &args.trusted_gossip_pubkey {
+        let pk = load_pubkey_32(peer_spec).context("invalid --trusted-gossip-pubkey")?;
+        config = config.with_trusted_gossip_pubkey(pk);
+    }
+    if let Some(rps) = args.agent_max_rps {
+        if rps == 0 {
+            bail!("--agent-max-rps must be >= 1");
+        }
+        config = config.with_velocity_policy(VelocityPolicy {
+            enabled: true,
+            agent_max_requests_per_sec: Some(rps),
+            agent_burst_requests: Some(rps),
+            ..VelocityPolicy::default()
+        });
     }
 
     if let Some(ref upstream) = args.upstream {
@@ -380,6 +410,8 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         policy_path: args.policy.as_ref().map(|p| p.display().to_string()),
         policy_digest: active_policy_digest,
         reload_endpoint_enabled: args.enable_reload_endpoint,
+        epoch_sync_endpoints_enabled: state.epoch_sync_endpoints_enabled(),
+        velocity_enabled: state.velocity_limiter.is_enabled(),
     };
 
     if theme.json {

@@ -257,6 +257,7 @@ pub fn process_kill_signal_line(state: &ProxyState, line: &str, started: Instant
         now_ms,
     ) {
         Ok(applied) => {
+            let _ = state.epoch_sync_log.record_frame(applied.broadcast_wire);
             state.cap_lease.record_heartbeat_ms(now_ms);
             record_uds_receipt(
                 state,
@@ -328,6 +329,8 @@ fn record_uds_receipt(
         http_status,
         spend_microusd: None,
         lineage_hex: None,
+        chain_seq: None,
+        prev_receipt_digest: None,
         sig: String::new(),
     };
     let _ = state.receipt_logger.record(receipt);
