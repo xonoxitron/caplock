@@ -2033,7 +2033,7 @@ fn epoch_prefix_hex_edge_values_and_trait_impls() {
         let br: &[u8] = h1.as_ref();
         assert_eq!(br, expected.as_bytes());
         assert_eq!(format!("{h1}"), expected);
-        assert!(!format!("{h1:?}").is_empty());
+        assert_ne!(format!("{h1:?}"), "");
         assert_eq!(format_epoch_prefix(val), expected);
         assert_eq!(parse_epoch_prefix_hex(&h1), Ok(val));
         assert!(set.insert(h1));

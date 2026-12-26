@@ -1081,7 +1081,7 @@ async fn three_sidecar_live_http_gossip_sync_a_to_b_to_c_converges_fast_and_bloc
         .expect("noop sync");
     assert!(noop_sync.converged);
     assert_eq!(noop_sync.applied_count, 0);
-    assert!(noop_sync.missing_frames_b64.is_empty());
+    assert_eq!(noop_sync.missing_frames_b64, Vec::<String>::new());
 
     // /_caplock/status and /_caplock/metrics reflect converged root, cursor, and applied frames.
     let status_c: Value = client
@@ -1352,7 +1352,7 @@ async fn epoch_sync_rejects_forged_untrusted_frames_oversized_batches_and_dedupl
     assert_eq!(resp2.applied_count, 0);
     assert_eq!(resp2.duplicate_count, 1);
     assert_eq!(resp2.rejected_count, 0);
-    assert!(resp2.missing_frames_b64.is_empty());
+    assert_eq!(resp2.missing_frames_b64, Vec::<String>::new());
 
     // Batch > MAX_EPOCH_SYNC_BATCH (257 frames) -> 400 BAD_REQUEST!
     let oversized = client
