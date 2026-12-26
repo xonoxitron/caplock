@@ -1045,6 +1045,15 @@ impl ProxyState {
         self.enable_epoch_sync_endpoints.load(Ordering::Acquire)
     }
 
+    /// Atomically toggles `/_caplock/epochs/root` and `/_caplock/epochs/sync` endpoints.
+    ///
+    /// Fail-closed: enabling is honored ONLY when a dedicated `epoch_sync_bearer_token` is configured.
+    pub fn set_epoch_sync_endpoints_enabled(&self, enabled: bool) {
+        let effective = enabled && self.config.epoch_sync_bearer_token.is_some();
+        self.enable_epoch_sync_endpoints
+            .store(effective, Ordering::Release);
+    }
+
     /// Returns the configured dedicated bearer token authenticating `/_caplock/epochs/*`, if any.
     #[must_use]
     pub(crate) fn epoch_sync_bearer_token(&self) -> Option<&str> {

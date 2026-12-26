@@ -102,8 +102,8 @@ CAPLOCK runs **100% standalone** on Linux, macOS, Windows, Docker, Kubernetes, a
 | **`caplock-token`** | [`crates/caplock-token`](crates/caplock-token) | No | 58 | `BuildTrustBundle/v1` DSSE PAE verifier, deterministic `agent_checksum`, strict cofactorless batch Ed25519, L1 `ArcSwapOption` `CompiledCapToken` (`275 ns`), and single/batch-32 `EBDP/v1` permits |
 | **`caplock-taint`** | [`crates/caplock-taint`](crates/caplock-taint) | No | 41 | `FIDES` `(C,I)` dynamic IFC lattice, Hard Context Split (`!(C=SECRET && I=UNTRUSTED)`), first-byte-indexed wait-free `TaintPdp` (`54 ns`), and LUT 16B `X-Caplock-Lineage` codec (`88 ns`) |
 | **`caplock-epoch`** | [`crates/caplock-epoch`](crates/caplock-epoch) | No | 83 | Wait-free `ArcSwap` Sparse `EpochTree` (`32 ns`, `/16` bitset + 2 KiB Bloom), 92B `EpochRevocationFrame/v1` gossip + `EpochSyncLog`, atomic Tiered CAP Lease, `KillSignal/v1` & `ContainmentTrigger/v1`, and Stride-16 `CHeaT` (`5.5 GB/s`) |
-| **`caplock-proxy`** | [`crates/caplock-proxy`](crates/caplock-proxy) | No | 111 | Direct `hyper-util` HTTP/1.1 + SSE MCP/API/LLM proxy, `140 ns` atomic GCRA velocity circuit breaker (`429`), async BLAKE3 hash-chained OCSF receipt signer + `O(N)` batch verifier, opt-in authenticated `/_caplock/epochs/{root,sync}` gossip sync, Prometheus metrics, W3C `traceparent`, and `caplock.toml` hot-reload |
-| **`caplock-cli`** | [`crates/caplock-cli`](crates/caplock-cli) | No | 26 | Enterprise `caplock` binary (`wrap`, `policy`, `receipt`, `bench`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault UI & global `--json` mode |
+| **`caplock-proxy`** | [`crates/caplock-proxy`](crates/caplock-proxy) | No | 114 | Direct `hyper-util` HTTP/1.1 + SSE MCP/API/LLM proxy, `140 ns` atomic GCRA velocity circuit breaker (`429`), async BLAKE3 hash-chained OCSF receipt signer + `O(N)` batch verifier, opt-in authenticated `/_caplock/epochs/{root,sync}` gossip sync, Prometheus metrics, W3C `traceparent`, and `caplock.toml` hot-reload |
+| **`caplock-cli`** | [`crates/caplock-cli`](crates/caplock-cli) | No | 27 | Enterprise `caplock` binary (`wrap`, `policy`, `receipt`, `bench`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault UI & global `--json` mode |
 
 ---
 
@@ -158,7 +158,7 @@ cargo build --release -p caplock-cli --bin caplock
 
 All results below were measured live on Linux (`x86_64`, `rustc 1.96.0`, `--release`, `9.5 MiB` stripped binary, zero warnings under `clippy::pedantic`, `--all-features`, `missing_docs`, `RUSTDOCFLAGS="-D warnings"`, and `#![forbid(unsafe_code)]`):
 
-- **Workspace Test Suite (`cargo test --workspace --locked`):** **360 / 360 passed, 0 failed** across all 6 crates (`intentseal-verify`: 41, `caplock-token`: 58, `caplock-taint`: 41, `caplock-epoch`: 83, `caplock-proxy`: 111, `caplock-cli`: 26) — including `proptest` fuzz suites across all 5 library crates, 3-sidecar live HTTP epoch gossip sync, 128-task velocity concurrency stress, and header-smuggling/SSE chunk-split fuzzers.
+- **Workspace Test Suite (`cargo test --workspace --locked`):** **364 / 364 passed, 0 failed** across all 6 crates (`intentseal-verify`: 41, `caplock-token`: 58, `caplock-taint`: 41, `caplock-epoch`: 83, `caplock-proxy`: 114, `caplock-cli`: 27) — including `proptest` fuzz suites across all 5 library crates, 3-sidecar live HTTP epoch gossip sync, 128-task velocity concurrency stress, and header-smuggling/SSE chunk-split fuzzers.
 - **`#![no_std]` Verification (`cargo check` & `cargo test -p intentseal-verify --no-default-features --locked`):** **PASS (27 / 27)** (pure `no_std` + `alloc`, `#![forbid(unsafe_code)]`).
 - **Zero-Panic Static Audit (`crates/*/src/**/*.rs` non-test):** **0** `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `dbg!()`, or `unsafe`.
 

@@ -2180,7 +2180,6 @@ fn stress_compact_epoch_tree_bitset16_and_bloom_64_threads_multi_level() {
 fn epoch_sync_log_cursor_monotonicity_dedup_and_bounded_eviction() {
     let log = EpochSyncLog::with_capacity(4);
     assert!(log.is_empty());
-    assert_eq!(log.len(), 0);
     assert_eq!(log.cursor(), 0);
 
     let make_wire = |i: u64| -> [u8; EPOCH_REVOCATION_FRAME_BYTES] {
@@ -2544,7 +2543,6 @@ fn epoch_sync_constants_and_default_log_invariants() {
 
     let def_log = EpochSyncLog::default();
     assert!(def_log.is_empty());
-    assert_eq!(def_log.len(), 0);
     assert_eq!(def_log.cursor(), 0);
     assert_eq!(def_log.frames_since(0, 100), (Vec::new(), 0));
 

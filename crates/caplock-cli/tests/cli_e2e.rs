@@ -1983,3 +1983,127 @@ peer_urls = ["file:///etc/passwd"]
         "gossip non-HTTP URL",
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_wrap_explicit_velocity_and_gossip_flags_override_policy_toml() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let policy_path = tmp.path().join("override_policy.toml");
+    let peer1_pk = hex::encode(ed25519_verifying_key_from_seed(&[0x11; 32]));
+    let peer2_pk = hex::encode(ed25519_verifying_key_from_seed(&[0x22; 32]));
+
+    // Policy disables gossip sync, trusts only peer1, and sets agent RPS = 500.
+    std::fs::write(
+        &policy_path,
+        format!(
+            r#"
+schema = "caplock.policy/v1"
+
+[proxy]
+mode = "observe"
+
+[upstreams]
+api_upstream = "http://127.0.0.1:1"
+
+[velocity]
+enabled = true
+agent_max_requests_per_sec = 500
+agent_burst_requests = 500
+
+[gossip]
+enable_sync_endpoints = false
+trusted_peer_pubkeys = ["{peer1_pk}"]
+"#
+        ),
+    )
+    .expect("write policy");
+
+    let mut child = Command::new(caplock_bin())
+        .args([
+            "wrap",
+            "--policy",
+            policy_path.to_str().expect("utf8"),
+            "--listen",
+            "127.0.0.1:0",
+            "--enable-epoch-sync",
+            "--epoch-sync-token",
+            "cli-override-secret-token",
+            "--trusted-gossip-pubkey",
+            &peer2_pk,
+            "--agent-max-rps",
+            "3",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn caplock wrap");
+
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+    let startup: Value = serde_json::from_str(line.trim()).expect("valid startup JSON");
+    assert_eq!(startup["status"], "listening");
+    assert_eq!(
+        startup["epoch_sync_endpoints_enabled"], true,
+        "--enable-epoch-sync CLI flag must override caplock.toml enable_sync_endpoints=false"
+    );
+    assert_eq!(startup["velocity_enabled"], true);
+
+    let addr = startup["listen"].as_str().expect("listen addr");
+    let client = reqwest::Client::new();
+
+    // 1. Epoch sync endpoint MUST be live and authenticate with CLI bearer token!
+    let root_resp = client
+        .get(format!("http://{addr}/_caplock/epochs/root"))
+        .header("authorization", "Bearer cli-override-secret-token")
+        .send()
+        .await
+        .expect("GET /_caplock/epochs/root");
+    assert_eq!(root_resp.status(), reqwest::StatusCode::OK);
+
+    // 2. Peer 2 signed frame (only added via --trusted-gossip-pubkey) MUST be accepted!
+    let mut frame = caplock_epoch::EpochRevocationFrameV1::new_revoke_prefix(
+        caplock_epoch::RevocationReasonCode::ManualOperator,
+        1,
+        1,
+        0x0001_2222_3333_0000,
+        48,
+        0,
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_millis(),
+        )
+        .unwrap_or(0),
+    )
+    .expect("frame");
+    let wire = frame.sign_and_encode(&[0x22; 32]).expect("sign peer2");
+    let frame_b64 = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, wire);
+    let sync_resp = client
+        .post(format!("http://{addr}/_caplock/epochs/sync"))
+        .header("authorization", "Bearer cli-override-secret-token")
+        .json(&serde_json::json!({
+            "schema": caplock_epoch::EPOCH_SYNC_SCHEMA_V1,
+            "peer_spiffe_id": "spiffe://acme.prod/ns/sec/sa/peer-2",
+            "peer_merkle_root": "0000000000000000000000000000000000000000000000000000000000000000",
+            "since_cursor": 0,
+            "max_frames": 16,
+            "frames_b64": [frame_b64]
+        }))
+        .send()
+        .await
+        .expect("POST /_caplock/epochs/sync");
+    assert_eq!(sync_resp.status(), reqwest::StatusCode::OK);
+    let sync_json: Value = sync_resp.json().await.expect("sync json");
+    assert_eq!(
+        sync_json["applied_count"], 1,
+        "--trusted-gossip-pubkey peer2 must survive --policy load"
+    );
+    assert_eq!(sync_json["rejected_count"], 0);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

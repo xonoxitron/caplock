@@ -836,6 +836,12 @@ fn compile_gossip_section(g: &PolicyGossipSection) -> Result<CompiledGossipPolic
     let mut trusted_peer_pubkeys = Vec::with_capacity(g.trusted_peer_pubkeys.len());
     for hex_key in &g.trusted_peer_pubkeys {
         let bytes = decode_hex_32("gossip.trusted_peer_pubkeys", hex_key)?;
+        if !caplock_token::is_canonical_non_small_order_ed25519_key(&bytes) {
+            return Err(ProxyError::BadRequest(
+                "non-canonical or small-order Ed25519 key rejected in gossip.trusted_peer_pubkeys"
+                    .to_string(),
+            ));
+        }
         let vk = VerifyingKey::from_bytes(&bytes).map_err(|e| {
             ProxyError::BadRequest(format!(
                 "invalid Ed25519 key in gossip.trusted_peer_pubkeys: {e}"
@@ -1325,6 +1331,12 @@ trusted_peer_pubkeys = ["not-hex"]
 schema = "caplock.policy/v1"
 [gossip]
 trusted_peer_pubkeys = ["0000000000000000000000000000000000000000000000000000000000000000"]
+"#,
+            // Non-canonical y = p + 3 (valid non-weak curve point, y >= 2^255 - 19) in [gossip]
+            r#"
+schema = "caplock.policy/v1"
+[gossip]
+trusted_peer_pubkeys = ["f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"]
 "#,
             // Non-http scheme in gossip peer_urls
             r#"

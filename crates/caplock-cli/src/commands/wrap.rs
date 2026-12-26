@@ -223,8 +223,10 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
     if let Some(ref sync_tok) = args.epoch_sync_token {
         config = config.with_epoch_sync_bearer_token(sync_tok.clone());
     }
+    let mut cli_gossip_pubkeys = Vec::with_capacity(args.trusted_gossip_pubkey.len());
     for peer_spec in &args.trusted_gossip_pubkey {
         let pk = load_pubkey_32(peer_spec).context("invalid --trusted-gossip-pubkey")?;
+        cli_gossip_pubkeys.push(pk);
         config = config.with_trusted_gossip_pubkey(pk);
     }
     if let Some(rps) = args.agent_max_rps {
@@ -290,6 +292,22 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
             .apply_policy_toml(&raw_toml, initial_seal.as_ref(), Some(state.now_unix_sec()))
             .map_err(|e| anyhow!("failed applying initial --policy: {e}"))?;
         active_policy_digest = Some(summary.policy_digest);
+    }
+
+    // Re-apply explicit CLI overrides AFTER `--policy` so CLI flags always take precedence
+    // over declarative `caplock.toml` `[velocity]` and `[gossip]` defaults.
+    if let Some(rps) = args.agent_max_rps {
+        let mut pol = state.velocity_limiter.policy();
+        pol.enabled = true;
+        pol.agent_max_requests_per_sec = Some(rps);
+        pol.agent_burst_requests = Some(rps);
+        state.velocity_limiter.update_policy(pol);
+    }
+    for pk in &cli_gossip_pubkeys {
+        state.add_trusted_gossip_pubkey(*pk);
+    }
+    if args.enable_epoch_sync {
+        state.set_epoch_sync_endpoints_enabled(true);
     }
 
     // Populate optional vaulted LLM keys from flag or standard provider env vars.

@@ -422,16 +422,28 @@ fn encode_frame_b64(wire: &[u8; EPOCH_REVOCATION_FRAME_BYTES]) -> String {
     URL_SAFE_NO_PAD.encode(wire)
 }
 
+/// Exact unpadded `Base64URL` character length of a 92-byte `EpochRevocationFrame/v1` (`ceil(92 * 4 / 3)`).
+const EPOCH_FRAME_B64URL_LEN: usize = 123;
+
 fn decode_frames_b64(frames_b64: &[String]) -> (Vec<[u8; EPOCH_REVOCATION_FRAME_BYTES]>, usize) {
     let mut decoded = Vec::with_capacity(frames_b64.len());
     let mut rejected = 0_usize;
+    let mut stack_buf = [0_u8; 96];
     for raw in frames_b64 {
         let trimmed = raw.trim();
-        let Ok(bytes) = URL_SAFE_NO_PAD.decode(trimmed.as_bytes()) else {
+        if trimmed.len() != EPOCH_FRAME_B64URL_LEN {
+            rejected = rejected.saturating_add(1);
+            continue;
+        }
+        let Ok(written) = URL_SAFE_NO_PAD.decode_slice(trimmed.as_bytes(), &mut stack_buf) else {
             rejected = rejected.saturating_add(1);
             continue;
         };
-        let Ok(arr) = <[u8; EPOCH_REVOCATION_FRAME_BYTES]>::try_from(bytes.as_slice()) else {
+        if written != EPOCH_REVOCATION_FRAME_BYTES {
+            rejected = rejected.saturating_add(1);
+            continue;
+        }
+        let Ok(arr) = <[u8; EPOCH_REVOCATION_FRAME_BYTES]>::try_from(&stack_buf[..written]) else {
             rejected = rejected.saturating_add(1);
             continue;
         };

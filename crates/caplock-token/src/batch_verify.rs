@@ -55,6 +55,12 @@ const EIGHT_TORSION_Y_LE: [[u8; 32]; 5] = [
 /// encodings (including negative zero `x = -0`) and 100% of small-order `R` points in O(1) time.
 #[inline]
 #[must_use]
+pub fn is_canonical_non_small_order_ed25519_key(compressed: &[u8; 32]) -> bool {
+    is_canonical_non_small_order_point(compressed)
+}
+
+#[inline]
+#[must_use]
 pub(crate) fn is_canonical_non_small_order_point(compressed: &[u8; 32]) -> bool {
     let mut y = *compressed;
     y[31] &= 0x7F;
@@ -114,9 +120,14 @@ pub fn verify_ed25519_batch_strict(
         return Ok(());
     }
     if n == 1 {
-        return verifying_keys[0]
-            .verify_strict(messages[0], &signatures[0])
-            .map_err(|_| 0);
+        let vk = &verifying_keys[0];
+        if !is_canonical_non_small_order_point(vk.as_bytes())
+            || vk.is_weak()
+            || !is_canonical_non_small_order_point(signatures[0].r_bytes())
+        {
+            return Err(0);
+        }
+        return vk.verify_strict(messages[0], &signatures[0]).map_err(|_| 0);
     }
 
     // Pre-verify strict public-key and signature-R malleability/small-order invariants
@@ -226,6 +237,29 @@ mod tests {
         assert_eq!(
             verify_ed25519_batch_strict(&msgs, &weak_r_sigs, &vks),
             Err(3)
+        );
+
+        // n == 1 fast path MUST also reject non-canonical y >= 2^255 - 19 keys
+        // (y = p + 3 decompresses to a valid non-weak curve point in dalek, so only
+        // explicit canonical-y enforcement rejects it consistently for both n=1 and n>=2!).
+        let mut non_canon_bytes = [0xFF_u8; 32];
+        non_canon_bytes[0] = 0xF0;
+        non_canon_bytes[31] = 0x7F;
+        let non_canon_vk =
+            VerifyingKey::from_bytes(&non_canon_bytes).expect("valid non-canon point");
+        assert!(!non_canon_vk.is_weak());
+        let dummy_sig = keys[0].sign(b"msg");
+        assert_eq!(
+            verify_ed25519_batch_strict(&[b"msg"], &[dummy_sig], &[non_canon_vk]),
+            Err(0)
+        );
+        assert_eq!(
+            verify_ed25519_batch_strict(
+                &[b"msg", b"msg"],
+                &[dummy_sig, dummy_sig],
+                &[vks[0], non_canon_vk]
+            ),
+            Err(1)
         );
     }
 }

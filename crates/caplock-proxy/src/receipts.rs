@@ -581,8 +581,9 @@ struct ReceiptWorkerState {
     signing_key: SigningKey,
     keyid: String,
     session_key: Zeroizing<[u8; 16]>,
-    next_chain_seq: u64,
+    next_chain_seq: Option<u64>,
     prev_receipt_digest: String,
+    needs_leading_newline: bool,
     max_entries: usize,
     ring: Arc<Mutex<VecDeque<SignedActionReceipt>>>,
     sink_path: Option<PathBuf>,
@@ -593,12 +594,13 @@ impl ReceiptWorkerState {
     fn ensure_writer(&mut self) {
         if self.writer.is_none() {
             if let Some(ref path) = self.sink_path {
-                self.writer = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .ok()
-                    .map(BufWriter::new);
+                if let Some(file) = open_regular_file_append(path) {
+                    let mut buf = BufWriter::new(file);
+                    if self.needs_leading_newline && buf.write_all(b"\n").is_ok() {
+                        self.needs_leading_newline = false;
+                    }
+                    self.writer = Some(buf);
+                }
             }
         }
     }
@@ -614,8 +616,14 @@ impl ReceiptWorkerState {
         mut receipt: ActionReceiptV1,
         precomputed_ref: Option<String>,
     ) -> SignedActionReceipt {
-        receipt.chain_seq = Some(self.next_chain_seq);
-        receipt.prev_receipt_digest = Some(self.prev_receipt_digest.clone());
+        if let Some(seq) = self.next_chain_seq {
+            receipt.chain_seq = Some(seq);
+            receipt.prev_receipt_digest = Some(self.prev_receipt_digest.clone());
+            self.next_chain_seq = seq.checked_add(1);
+        } else {
+            receipt.chain_seq = None;
+            receipt.prev_receipt_digest = None;
+        }
 
         let (signed, next_digest) = sign_action_receipt_with_cached_key_and_digest(
             receipt,
@@ -625,7 +633,6 @@ impl ReceiptWorkerState {
             precomputed_ref,
         );
 
-        self.next_chain_seq = self.next_chain_seq.saturating_add(1);
         self.prev_receipt_digest = next_digest;
 
         if self.sink_path.is_some() {
@@ -650,66 +657,168 @@ impl ReceiptWorkerState {
     }
 }
 
-/// Resumes `(next_chain_seq, prev_receipt_digest)` from the last valid non-empty line of an
-/// existing NDJSON audit log so proxy restarts continue the hash chain seamlessly without forking.
-fn resume_chain_state_from_sink(path: &Path) -> (u64, String) {
-    let Ok(mut file) = File::open(path) else {
-        return (0, GENESIS_RECEIPT_DIGEST.to_string());
+/// Opens `path` read-only ONLY if `lstat` confirms it is a regular file (never following symlinks
+/// or blocking on Unix FIFOs/named pipes) and verifies the opened file descriptor matches.
+fn open_regular_file_readonly(path: &Path) -> Result<File, std::io::Error> {
+    let lstat = std::fs::symlink_metadata(path)?;
+    if !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "receipt log path must be a regular file (symlinks and special files rejected)",
+        ));
+    }
+    let file = File::open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened receipt log descriptor is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if lstat.dev() != fd_meta.dev() || lstat.ino() != fd_meta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "receipt log path changed concurrently during open (TOCTOU rejected)",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Opens `path` for append ONLY if it is a regular file or does not yet exist (creating atomically
+/// with `create_new` so symlinks, FIFOs, sockets, directories, and devices are never opened).
+fn open_regular_file_append(path: &Path) -> Option<File> {
+    match std::fs::symlink_metadata(path) {
+        Ok(lstat) => {
+            if !lstat.file_type().is_file() {
+                return None;
+            }
+            let file = OpenOptions::new().append(true).open(path).ok()?;
+            let fd_meta = file.metadata().ok()?;
+            if !fd_meta.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if lstat.dev() != fd_meta.dev() || lstat.ino() != fd_meta.ino() {
+                    return None;
+                }
+            }
+            Some(file)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let file = OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .open(path)
+                .ok()?;
+            let fd_meta = file.metadata().ok()?;
+            if !fd_meta.is_file() {
+                return None;
+            }
+            Some(file)
+        }
+        Err(_) => None,
+    }
+}
+
+struct ResumeChainState {
+    next_seq: Option<u64>,
+    prev_digest: String,
+    needs_leading_newline: bool,
+}
+
+/// Resumes `(next_chain_seq, prev_receipt_digest, needs_leading_newline)` from the last valid
+/// non-empty line of an existing regular NDJSON audit log so proxy restarts continue the hash
+/// chain seamlessly without forking, hanging on FIFOs, following symlinks, or gluing records onto
+/// crash-truncated unterminated trailing lines.
+fn resume_chain_state_from_sink(path: &Path) -> ResumeChainState {
+    let default_state = || ResumeChainState {
+        next_seq: Some(0),
+        prev_digest: GENESIS_RECEIPT_DIGEST.to_string(),
+        needs_leading_newline: false,
+    };
+
+    let Ok(mut file) = open_regular_file_readonly(path) else {
+        return default_state();
     };
     let Ok(meta) = file.metadata() else {
-        return (0, GENESIS_RECEIPT_DIGEST.to_string());
+        return default_state();
     };
     let len = meta.len();
     if len == 0 {
-        return (0, GENESIS_RECEIPT_DIGEST.to_string());
+        return default_state();
     }
 
     // Bounded tail read: inspect at most the last `MAX_RECEIPT_NDJSON_LINE_BYTES + 64` bytes.
     let window = u64::try_from(MAX_RECEIPT_NDJSON_LINE_BYTES.saturating_add(64)).unwrap_or(262_208);
     let skipped_head = len > window;
     if skipped_head && file.seek(SeekFrom::Start(len - window)).is_err() {
-        return (0, GENESIS_RECEIPT_DIGEST.to_string());
+        return default_state();
     }
 
     let cap = usize::try_from(len.min(window)).unwrap_or(MAX_RECEIPT_NDJSON_LINE_BYTES);
     let mut buf = Vec::with_capacity(cap);
     if file.take(window).read_to_end(&mut buf).is_err() {
-        return (0, GENESIS_RECEIPT_DIGEST.to_string());
+        return default_state();
     }
+    let needs_leading_newline = !buf.is_empty() && !buf.ends_with(b"\n");
 
     let slice = if skipped_head {
         // Discard any partial leading line created by seeking into the middle of a line.
         match buf.iter().position(|&b| b == b'\n') {
             Some(pos) => &buf[pos + 1..],
-            None => return (0, GENESIS_RECEIPT_DIGEST.to_string()),
+            None => {
+                return ResumeChainState {
+                    needs_leading_newline,
+                    ..default_state()
+                };
+            }
         }
     } else {
         buf.as_slice()
     };
 
     let Ok(text) = core::str::from_utf8(slice) else {
-        return (0, GENESIS_RECEIPT_DIGEST.to_string());
+        return ResumeChainState {
+            needs_leading_newline,
+            ..default_state()
+        };
     };
 
-    let Some(last_line) = text.lines().rev().find(|l| !l.trim().is_empty()) else {
-        return (0, GENESIS_RECEIPT_DIGEST.to_string());
-    };
-
-    let receipt_opt = if let Ok(signed) = serde_json::from_str::<SignedActionReceipt>(last_line) {
-        Some(signed.receipt)
-    } else {
-        serde_json::from_str::<ActionReceiptV1>(last_line).ok()
-    };
-
-    if let Some(last_receipt) = receipt_opt {
-        if let Some(last_seq) = last_receipt.chain_seq {
-            if let Ok(digest) = compute_signed_receipt_digest(&last_receipt) {
-                return (last_seq.saturating_add(1), digest);
+    // Walk backwards to locate the last valid chained receipt so a crash-truncated trailing line
+    // does not silently reset the chain back to genesis.
+    for candidate in text.lines().rev() {
+        if candidate.trim().is_empty() {
+            continue;
+        }
+        let receipt_opt = if let Ok(signed) = serde_json::from_str::<SignedActionReceipt>(candidate)
+        {
+            Some(signed.receipt)
+        } else {
+            serde_json::from_str::<ActionReceiptV1>(candidate).ok()
+        };
+        if let Some(last_receipt) = receipt_opt {
+            if let Some(last_seq) = last_receipt.chain_seq {
+                if let Ok(digest) = compute_signed_receipt_digest(&last_receipt) {
+                    return ResumeChainState {
+                        next_seq: last_seq.checked_add(1),
+                        prev_digest: digest,
+                        needs_leading_newline,
+                    };
+                }
             }
         }
     }
 
-    (0, GENESIS_RECEIPT_DIGEST.to_string())
+    ResumeChainState {
+        needs_leading_newline,
+        ..default_state()
+    }
 }
 
 /// Thread-safe signed & hash-chained `ActionReceipt/v1` logger backed by a single-owner
@@ -771,8 +880,12 @@ impl ActionReceiptLogger {
         let clamped_max = max_entries.max(1);
         let ring = Arc::new(Mutex::new(VecDeque::new()));
 
-        let (initial_seq, initial_prev_digest) = sink_path.as_deref().map_or_else(
-            || (0_u64, GENESIS_RECEIPT_DIGEST.to_string()),
+        let resumed = sink_path.as_deref().map_or_else(
+            || ResumeChainState {
+                next_seq: Some(0),
+                prev_digest: GENESIS_RECEIPT_DIGEST.to_string(),
+                needs_leading_newline: false,
+            },
             resume_chain_state_from_sink,
         );
 
@@ -781,8 +894,9 @@ impl ActionReceiptLogger {
             signing_key,
             keyid: keyid.clone(),
             session_key: Zeroizing::new(session_key),
-            next_chain_seq: initial_seq,
-            prev_receipt_digest: initial_prev_digest,
+            next_chain_seq: resumed.next_seq,
+            prev_receipt_digest: resumed.prev_digest,
+            needs_leading_newline: resumed.needs_leading_newline,
             max_entries: clamped_max,
             ring: Arc::clone(&ring),
             sink_path: sink_path.clone(),
@@ -1278,6 +1392,13 @@ fn flush_sig_batch(
     }
 }
 
+#[derive(Clone, Copy)]
+enum NextChainSeq {
+    First,
+    Expect(u64),
+    Exhausted,
+}
+
 /// Streams and forensically verifies an NDJSON `ActionReceipt/v1` ledger in `O(N)` time using
 /// bounded line reads (`256 KiB` cap) and 64-record strict batch Ed25519 verification via
 /// [`caplock_token::verify_ed25519_batch_strict`].
@@ -1313,6 +1434,23 @@ pub fn verify_receipt_chain<R: BufRead>(
         }
     };
 
+    if !caplock_token::is_canonical_non_small_order_ed25519_key(verifying_key) {
+        return make_fail(
+            0,
+            0,
+            None,
+            None,
+            None,
+            ReceiptChainFailure {
+                line_number: 0,
+                receipt_id: None,
+                chain_seq: None,
+                kind: ReceiptChainFailureKind::InvalidSignature,
+                detail: "non-canonical or small-order Ed25519 verifying key".to_string(),
+            },
+        );
+    }
+
     let vk = match VerifyingKey::from_bytes(verifying_key) {
         Ok(k) if !k.is_weak() => k,
         _ => {
@@ -1342,7 +1480,7 @@ pub fn verify_receipt_chain<R: BufRead>(
     let mut chained_records: usize = 0;
     let mut first_seq: Option<u64> = None;
     let mut last_seq: Option<u64> = None;
-    let mut expected_next_seq: Option<u64> = None;
+    let mut expected_next_seq = NextChainSeq::First;
     let mut expected_prev_digest: Option<String> = None;
     let mut tail_digest: Option<String> = None;
 
@@ -1632,7 +1770,41 @@ pub fn verify_receipt_chain<R: BufRead>(
 
                     first_seq = Some(seq);
                 } else {
-                    let exp_seq = expected_next_seq.unwrap_or(0);
+                    let exp_seq = match expected_next_seq {
+                        NextChainSeq::Expect(expected) => expected,
+                        NextChainSeq::Exhausted => {
+                            if let Some(sig_fail) = flush_sig_batch(&mut batch, &vk) {
+                                return make_fail(
+                                    total_records,
+                                    chained_records,
+                                    first_seq,
+                                    last_seq,
+                                    tail_digest,
+                                    sig_fail,
+                                );
+                            }
+                            return make_fail(
+                                total_records,
+                                chained_records,
+                                first_seq,
+                                last_seq,
+                                tail_digest,
+                                ReceiptChainFailure {
+                                    line_number,
+                                    receipt_id: Some(receipt.receipt_id),
+                                    chain_seq: Some(seq),
+                                    kind: ReceiptChainFailureKind::SequenceGap {
+                                        expected: u64::MAX,
+                                        actual: seq,
+                                    },
+                                    detail: format!(
+                                        "chain_seq overflow past u64::MAX at line {line_number}"
+                                    ),
+                                },
+                            );
+                        }
+                        NextChainSeq::First => 0,
+                    };
                     if seq != exp_seq {
                         if let Some(sig_fail) = flush_sig_batch(&mut batch, &vk) {
                             return make_fail(
@@ -1702,7 +1874,9 @@ pub fn verify_receipt_chain<R: BufRead>(
 
                 chained_records = chained_records.saturating_add(1);
                 last_seq = Some(seq);
-                expected_next_seq = Some(seq.saturating_add(1));
+                expected_next_seq = seq
+                    .checked_add(1)
+                    .map_or(NextChainSeq::Exhausted, NextChainSeq::Expect);
             }
             (None, None) => {
                 if !opts.allow_unchained
@@ -2074,7 +2248,7 @@ pub fn verify_receipt_chain_file(
     verifying_key: &[u8; 32],
     opts: &ReceiptChainVerifyOptions,
 ) -> Result<ReceiptChainReport, ProxyError> {
-    let file = File::open(path).map_err(|e| {
+    let file = open_regular_file_readonly(path).map_err(|e| {
         ProxyError::Io(format!(
             "failed opening receipt log `{}`: {e}",
             path.display()
@@ -2782,6 +2956,166 @@ mod tests {
         assert_eq!(fail.line_number, 131);
         assert_eq!(fail.chain_seq, Some(130));
         assert_eq!(fail.kind, ReceiptChainFailureKind::InvalidSignature);
+    }
+
+    #[test]
+    fn receipt_chain_rejects_u64_max_seq_saturation_and_non_canonical_pubkey() {
+        let seed = [0x41_u8; 32];
+        let pk = ed25519_verifying_key_from_seed(&seed);
+        let session_key = [0x11_u8; 16];
+
+        // 1. Two consecutive records with chain_seq == u64::MAX MUST fail with SequenceGap!
+        let mut r1 = sample_receipt(1, OCSF_CLASS_API_ACTIVITY);
+        r1.chain_seq = Some(u64::MAX);
+        r1.prev_receipt_digest = Some(GENESIS_RECEIPT_DIGEST.to_string());
+        let s1 = sign_action_receipt(r1, &seed, &session_key).expect("sign r1");
+        let d1 = compute_signed_receipt_digest(&s1.receipt).expect("d1");
+
+        let mut r2 = sample_receipt(2, OCSF_CLASS_API_ACTIVITY);
+        r2.chain_seq = Some(u64::MAX);
+        r2.prev_receipt_digest = Some(d1);
+        let s2 = sign_action_receipt(r2, &seed, &session_key).expect("sign r2");
+
+        let ndjson = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&s1).expect("s1 json"),
+            serde_json::to_string(&s2).expect("s2 json"),
+        );
+        let opts = ReceiptChainVerifyOptions {
+            expected_start_seq: Some(u64::MAX),
+            expected_start_prev_digest: Some(GENESIS_RECEIPT_DIGEST.to_string()),
+            ..ReceiptChainVerifyOptions::default()
+        };
+        let rep = verify_receipt_chain(Cursor::new(ndjson.as_bytes()), &pk, &opts);
+        assert!(!rep.valid, "duplicate u64::MAX chain_seq must be rejected");
+        let fail = rep.failure.expect("failure");
+        assert_eq!(fail.line_number, 2);
+        assert_eq!(
+            fail.kind,
+            ReceiptChainFailureKind::SequenceGap {
+                expected: u64::MAX,
+                actual: u64::MAX,
+            }
+        );
+
+        // 2. Non-canonical y = p + 3 verifying key (valid non-weak curve point) MUST fail closed!
+        let mut non_canon_pk = [0xFF_u8; 32];
+        non_canon_pk[0] = 0xF0;
+        non_canon_pk[31] = 0x7F;
+        let single_line = format!("{}\n", serde_json::to_string(&s1).expect("s1 json"));
+        let rep_nc =
+            verify_receipt_chain(Cursor::new(single_line.as_bytes()), &non_canon_pk, &opts);
+        assert!(!rep_nc.valid);
+        assert_eq!(
+            rep_nc.failure.expect("fail").kind,
+            ReceiptChainFailureKind::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn receipt_sink_unterminated_trailing_line_inserts_newline_and_resumes_chain() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sink = tmp.path().join("crash_truncated.ndjson");
+        let seed = [0x63_u8; 32];
+        let pk = ed25519_verifying_key_from_seed(&seed);
+
+        {
+            let logger1 = ActionReceiptLogger::new(seed, [0x22; 16], Some(sink.clone()));
+            let _ = logger1
+                .record(sample_receipt(0, OCSF_CLASS_API_ACTIVITY))
+                .expect("r0");
+            logger1.flush();
+        }
+
+        // Simulate a crash leaving a partial unterminated JSON line with no trailing '\n'.
+        {
+            let mut f = OpenOptions::new().append(true).open(&sink).expect("open");
+            f.write_all(b"{\"partial_crash_line\": true")
+                .expect("write partial");
+        }
+
+        // Restarting logger MUST insert '\n' before appending AND resume chain_seq = 1 (not 0!).
+        {
+            let logger2 = ActionReceiptLogger::new(seed, [0x22; 16], Some(sink.clone()));
+            let signed_next = logger2
+                .record(sample_receipt(1, OCSF_CLASS_API_ACTIVITY))
+                .expect("r1");
+            assert_eq!(signed_next.receipt.chain_seq, Some(1));
+            logger2.flush();
+        }
+
+        let raw = std::fs::read_to_string(&sink).expect("read sink");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "new record must start on its own line after partial crash line"
+        );
+        let r0: SignedActionReceipt = serde_json::from_str(lines[0]).expect("line 0");
+        let r1: SignedActionReceipt = serde_json::from_str(lines[2]).expect("line 2 valid JSON");
+        assert_eq!(r0.receipt.chain_seq, Some(0));
+        assert_eq!(r1.receipt.chain_seq, Some(1));
+        assert_eq!(
+            r1.receipt.prev_receipt_digest.as_deref(),
+            Some(
+                compute_signed_receipt_digest(&r0.receipt)
+                    .expect("d0")
+                    .as_str()
+            )
+        );
+        assert!(verify_action_receipt(&r1.receipt, &pk).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_sink_and_verify_file_reject_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let seed = [0x74_u8; 32];
+        let pk = ed25519_verifying_key_from_seed(&seed);
+
+        // 1. Symlink target MUST NEVER be followed on resume, append, or verify_receipt_chain_file!
+        let target_file = tmp.path().join("protected_target.txt");
+        std::fs::write(&target_file, "DO_NOT_MODIFY\n").expect("write target");
+        let link_path = tmp.path().join("receipt_symlink.ndjson");
+        symlink(&target_file, &link_path).expect("create symlink");
+
+        let logger = ActionReceiptLogger::new(seed, [0x33; 16], Some(link_path.clone()));
+        let _ = logger
+            .record(sample_receipt(1, OCSF_CLASS_API_ACTIVITY))
+            .expect("in-memory record still works");
+        logger.flush();
+        assert_eq!(
+            std::fs::read_to_string(&target_file).expect("read target"),
+            "DO_NOT_MODIFY\n",
+            "symlink target must remain untouched"
+        );
+        assert!(
+            verify_receipt_chain_file(&link_path, &pk, &ReceiptChainVerifyOptions::default())
+                .is_err(),
+            "verify_receipt_chain_file must reject symlinks"
+        );
+
+        // 2. Unix FIFO (named pipe) MUST fail closed instantly without blocking!
+        let fifo_path = tmp.path().join("hang_trap.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+
+        let fifo_logger = ActionReceiptLogger::new(seed, [0x33; 16], Some(fifo_path.clone()));
+        let _ = fifo_logger
+            .record(sample_receipt(2, OCSF_CLASS_API_ACTIVITY))
+            .expect("fifo sink fails closed without blocking");
+        fifo_logger.flush();
+        assert!(
+            verify_receipt_chain_file(&fifo_path, &pk, &ReceiptChainVerifyOptions::default())
+                .is_err(),
+            "verify_receipt_chain_file must reject FIFO without blocking"
+        );
     }
 
     proptest! {

@@ -16,7 +16,7 @@ pub use attenuation::{
     CapTokenVerifier, Caveat, CompiledCapToken, ContextClass, EffectiveCaveats,
     MintAuthorityParams, CAPTOKEN_AUTHORITY_DOMAIN, CAPTOKEN_BLOCK_DOMAIN,
 };
-pub use batch_verify::verify_ed25519_batch_strict;
+pub use batch_verify::{is_canonical_non_small_order_ed25519_key, verify_ed25519_batch_strict};
 pub use bundle::{
     compute_agent_checksum, compute_bundle_digest, compute_keyid, compute_mcp_root, dsse_pae,
     sign_build_trust_bundle, verify_build_trust_bundle, BuildTrustBundlePredicate,
