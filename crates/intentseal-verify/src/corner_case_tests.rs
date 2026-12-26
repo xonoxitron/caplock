@@ -1016,7 +1016,7 @@ fn behavioral_delta_detector_empty_single_nan_inf_divzero_and_overflow() {
         max_delegation_depth: 5,
         max_external_calls: 1000,
     };
-    assert!(empty.evaluate(&obs_no_chk).is_empty());
+    assert_eq!(empty.evaluate(&obs_no_chk), Vec::new());
 
     let obs_with_chk = DeltaObservation {
         agent_checksum: Some("blake3:first"),
@@ -1050,7 +1050,7 @@ fn behavioral_delta_detector_empty_single_nan_inf_divzero_and_overflow() {
         max_delegation_depth: 2,
         max_external_calls: 100, // exact 2x -> NOT flagged
     };
-    assert!(single.evaluate(&at_boundary).is_empty());
+    assert_eq!(single.evaluate(&at_boundary), Vec::new());
 
     // 3. NaN / +Inf / -Inf / negative / -0.0 in BOTH record_approved and evaluate (no panic, no NaN/Inf ratio)
     for weird in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -50.0, -0.0] {
@@ -1063,8 +1063,9 @@ fn behavioral_delta_detector_empty_single_nan_inf_divzero_and_overflow() {
             max_external_calls: 50,
         };
         let deltas = single.evaluate(&weird_obs);
-        assert!(
-            deltas.is_empty(),
+        assert_eq!(
+            deltas,
+            Vec::new(),
             "unexpected delta for weird spend {weird:?}: {deltas:?}"
         );
     }
@@ -1108,7 +1109,7 @@ fn behavioral_delta_detector_divzero_overflow_multiplier_and_dedup() {
         max_delegation_depth: 0,
         max_external_calls: 100,
     });
-    assert!(zero_eval.is_empty());
+    assert_eq!(zero_eval, Vec::new());
 
     // 5. Overflow-safe even-count midpoint & u32::MAX external calls & invalid multiplier fallback
     for bad_mult in [f64::NAN, 0.0, -2.0, f64::INFINITY, f64::NEG_INFINITY] {

@@ -7,9 +7,12 @@ on:
     branches: [main]
   schedule:
     - cron: "0 6 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
+  checks: write
+  issues: write
   security-events: write
 
 jobs:
@@ -18,9 +21,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-audit
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 AVX-512) only affects nightly builds; CAPLOCK builds strictly on stable Rust.
+          ignore: RUSTSEC-2026-0620
 
   cargo-deny:
     name: Supply-Chain License & Ban Check

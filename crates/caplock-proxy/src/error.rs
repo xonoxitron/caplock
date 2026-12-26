@@ -372,7 +372,7 @@ mod tests {
         for (err, expected_code, expected_status) in cases {
             assert_eq!(err.error_code(), expected_code);
             assert_eq!(err.http_status(), expected_status);
-            assert!(!err.to_string().is_empty());
+            assert_ne!(err.to_string(), "");
         }
     }
 }

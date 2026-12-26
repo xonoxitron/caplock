@@ -470,7 +470,7 @@ fn captoken_depth_zero_and_spend_float_edges() {
         Caveat::AllowedTools(BTreeSet::from(["tool:read".to_string()])),
         Caveat::MaxDelegationDepth(0),
     ]);
-    assert!(tok.blocks.is_empty());
+    assert_eq!(tok.blocks, Vec::new());
 
     let query = AuthorizationQuery {
         tool_name: "tool:read",

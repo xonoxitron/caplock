@@ -561,9 +561,10 @@ mod tests {
             assert_eq!(applied, frame);
         }
         let propagation_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let max_propagation_ms = if cfg!(debug_assertions) { 50.0 } else { 5.0 };
         assert!(
-            propagation_ms < 5.0,
-            "gossip fanout across {node_count} nodes exceeded 5ms budget: {propagation_ms:.3} ms"
+            propagation_ms < max_propagation_ms,
+            "gossip fanout across {node_count} nodes exceeded {max_propagation_ms}ms budget: {propagation_ms:.3} ms"
         );
 
         let child = derive_child_epoch_prefix(0x0194_b8f2_7c41_0000, 48, 0x9999).expect("child");

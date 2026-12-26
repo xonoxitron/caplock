@@ -64,7 +64,7 @@ const SESSION_KEY: [u8; 16] = [
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordedUpstreamCall {
     path: String,
     authorization: Option<String>,
@@ -667,7 +667,7 @@ async fn scenario_1_authorized_agent_bundle_captoken_ebdp_stamps_verified_lineag
         receipts[0].receipt.agent_checksum.as_deref(),
         Some(agent_checksum.as_str())
     );
-    assert!(bulkhead.triggers().is_empty());
+    assert_eq!(bulkhead.triggers(), Vec::new());
 
     proxy.shutdown().await;
     bulkhead.stop();
@@ -930,7 +930,7 @@ async fn scenario_4_apex_tainted_agent_blocked_on_tier0_tool_with_403_taint_viol
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let body: Value = resp.json().await.expect("taint json");
     assert_eq!(body["error"], "TAINT_VIOLATION");
-    assert!(upstream.state.calls.lock().is_empty());
+    assert_eq!(*upstream.state.calls.lock(), Vec::new());
 
     // 2. Hard Context Split violation (C=IAM_CREDS && I=UNTRUSTED) blocked even on read-only tool!
     register_github_read_rule(&state, false);
@@ -2481,7 +2481,7 @@ async fn scenario_16_mcp_jsonrpc_batch_malformed_deep_nesting_and_tool_spoofing_
     assert_eq!(spoof_resp.status(), StatusCode::BAD_REQUEST);
 
     // Upstream MUST have received ZERO calls across all smuggling/malformed attempts!
-    assert!(upstream.state.calls.lock().is_empty());
+    assert_eq!(*upstream.state.calls.lock(), Vec::new());
 
     proxy.shutdown().await;
     upstream.stop();
@@ -2667,7 +2667,7 @@ async fn scenario_17_header_smuggling_duplicates_multi_baggage_and_query_secret_
         .expect("conn smuggle");
     assert_eq!(r_conn.status(), StatusCode::BAD_REQUEST);
 
-    assert!(upstream.state.calls.lock().is_empty());
+    assert_eq!(*upstream.state.calls.lock(), Vec::new());
 
     proxy.shutdown().await;
     upstream.stop();

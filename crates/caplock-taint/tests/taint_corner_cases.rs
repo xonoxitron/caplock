@@ -214,9 +214,10 @@ fn reserved_high_taint_i_bits_fail_closed_and_preserve_monotonicity() {
             "HEALTH_PHI",
         ]
     );
-    assert!(TaintLabel::new(0xFFFF_FF00, TAINT_I_ROOT)
-        .compartment_names()
-        .is_empty());
+    assert_eq!(
+        TaintLabel::new(0xFFFF_FF00, TAINT_I_ROOT).compartment_names(),
+        Vec::<&str>::new()
+    );
 }
 
 // ============================================================================

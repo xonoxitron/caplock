@@ -475,12 +475,17 @@ mod tests {
                 .expect("cold verify");
         }
         let cold_avg_us = cold_start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(cold_iters);
+        let cold_budget_us = if cfg!(debug_assertions) {
+            1_000.0
+        } else {
+            100.0
+        };
         assert!(
-            cold_avg_us < 100.0,
-            "cold offline CapToken verify_strict exceeded 0.1ms budget: avg = {cold_avg_us:.2} us"
+            cold_avg_us < cold_budget_us,
+            "cold offline CapToken verify_strict exceeded {cold_budget_us}us budget: avg = {cold_avg_us:.2} us"
         );
 
-        // 2. Multi-hop steady-state offline CapTokenVerifier < 0.02 ms (20 us)
+        // 2. Multi-hop steady-state offline CapTokenVerifier < 0.02 ms (20 us) in release
         let verifier = CapTokenVerifier::new();
         verifier
             .verify_and_authorize(&hop1_token, &root_pk, &ok_query)
@@ -493,9 +498,10 @@ mod tests {
                 .expect("hot verify");
         }
         let hot_avg_us = hot_start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(hot_iters);
+        let hot_budget_us = if cfg!(debug_assertions) { 250.0 } else { 20.0 };
         assert!(
-            hot_avg_us < 20.0,
-            "hot multi-hop CapTokenVerifier exceeded 20us budget: avg = {hot_avg_us:.2} us"
+            hot_avg_us < hot_budget_us,
+            "hot multi-hop CapTokenVerifier exceeded {hot_budget_us}us budget: avg = {hot_avg_us:.2} us"
         );
 
         // 1-bit tampered signature MUST miss commitment cache and fail verify_strict

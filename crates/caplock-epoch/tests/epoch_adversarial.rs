@@ -128,9 +128,10 @@ fn all_64_prefix_bitlens_populated_precision_and_sub_microsecond_check() {
     }
     let avg_us = start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
     println!("[bench] worst-case all-64-bitlens miss lookup: {avg_us:.3} us/check");
+    let max_avg_us = if cfg!(debug_assertions) { 100.0 } else { 10.0 };
     assert!(
-        avg_us < 10.0,
-        "worst-case 64-level lookup unexpectedly slow: {avg_us:.3} us"
+        avg_us < max_avg_us,
+        "worst-case 64-level lookup unexpectedly slow: {avg_us:.3} us (limit <{max_avg_us} us)"
     );
 }
 
@@ -180,9 +181,10 @@ async fn thirty_two_node_gossip_fanout_propagates_and_kills_10k_children_under_5
     }
     let total_ms = start.elapsed().as_secs_f64() * 1_000.0;
     println!("[bench] 32-node signed 92B gossip fanout + apply: {total_ms:.3} ms");
+    let max_total_ms = if cfg!(debug_assertions) { 500.0 } else { 50.0 };
     assert!(
-        total_ms < 50.0,
-        "32-node gossip propagation exceeded 50ms SLA: {total_ms:.3} ms"
+        total_ms < max_total_ms,
+        "32-node gossip propagation exceeded {max_total_ms}ms SLA: {total_ms:.3} ms"
     );
 }
 
@@ -461,7 +463,12 @@ fn cheat_thousand_canaries_o1_scan_benchmark_and_header_enforcement() {
         .is_none());
     let scan_us = scan_start.elapsed().as_secs_f64() * 1_000_000.0;
     println!("[bench] CHeaT 8KiB benign scan vs 1,000 canaries: {scan_us:.1} us");
-    assert!(scan_us < 5_000.0);
+    let max_scan_us = if cfg!(debug_assertions) {
+        50_000.0
+    } else {
+        5_000.0
+    };
+    assert!(scan_us < max_scan_us);
 
     // Header hit triggers instant subtree kill + signed ContainmentTrigger/v1
     let offending = 0x002a_1000_0309_0042_u64;

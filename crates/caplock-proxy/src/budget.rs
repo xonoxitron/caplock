@@ -806,7 +806,7 @@ mod tests {
                 .expect_err("over-budget probe must fail");
             assert_eq!(err.error_code(), "SPEND_CAP_EXCEEDED");
         }
-        assert!(ledger.all_snapshots().is_empty());
+        assert_eq!(ledger.all_snapshots(), Vec::new());
 
         // Fill exact 65,536 distinct mandate roots -> all 65,536 succeed!
         for i in 0..DEFAULT_MAX_TRACKED_LINEAGES {

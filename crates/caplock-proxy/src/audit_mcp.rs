@@ -839,7 +839,7 @@ mod tests {
         ] {
             let report = McpSecurityAuditor::audit_mcp_config_json("cfg", &empty_or_weird, None);
             assert_eq!(report.tool_count, 0);
-            assert!(report.findings.is_empty());
+            assert_eq!(report.findings, Vec::new());
             assert_eq!(report.risk_score, 0);
             assert!(report.passed);
         }

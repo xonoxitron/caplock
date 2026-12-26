@@ -58,6 +58,6 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps
       - name: Test Workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Build CLI Binary
         run: cargo build -p caplock-cli --bin caplock
