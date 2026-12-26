@@ -39,7 +39,12 @@ frost-ed25519 = { version = "2.2", optional = true }
 rand = { version = "0.8", optional = true }
 
 [dev-dependencies]
+proptest.workspace = true
 rand_chacha.workspace = true
+
+[[test]]
+name = "proptest_jcs_and_guards"
+required-features = ["std"]
 
 [lints]
 workspace = true

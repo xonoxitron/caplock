@@ -4,21 +4,32 @@
 //! `call_digest` over `(target_uri, tool_name, canonical_args, agent_checksum, nonce, exp)`,
 //! signed with Ed25519 and consumed atomically in [`EbdpReplayGuard`].
 
+use core::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use arc_swap::ArcSwapOption;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use caplock_taint::TaintLabel;
 use dashmap::DashMap;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use intentseal_verify::{
-    canonicalize_jcs, canonicalize_jcs_value, ED25519_B64URL_LEN, MIN_NONCE_BYTES,
-};
-use parking_lot::Mutex;
+use intentseal_verify::jcs::{write_jcs_string_into, write_jcs_value_into};
+use intentseal_verify::{ED25519_B64URL_LEN, MIN_NONCE_BYTES};
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 
+use crate::attenuation::DigestBuildHasher;
 use crate::error::TokenError;
+
+/// Number of independent lock stripes in [`EbdpReplayGuard`] (power of two).
+const REPLAY_STRIPES: usize = 64;
+
+/// Maximum unpadded `Base64URL` length decoded on stack (`<= 128` raw bytes; `(171/4 + 1) * 3 = 129 <= 132`).
+const STACK_NONCE_MAX_B64_LEN: usize = 171;
 
 /// Canonical wire schema identifier for Execution-Bound Dynamic Permits (`EBDP/v1`).
 pub const EBDP_SCHEMA_V1: &str = "caplock.ebdp/v1";
@@ -134,33 +145,89 @@ pub struct VerifiedEbdp {
 
 /// Computes the canonical `sha256:<64-hex>` call digest over RFC 8785 JCS of [`EbdpCallBinding`].
 ///
+/// Writes the 6 sorted JCS fields directly into a pre-sized buffer without deep-cloning
+/// `binding.canonical_args`.
+///
 /// # Errors
-/// Returns [`TokenError::Canonicalization`] if JCS encoding fails (e.g., non-finite floats).
+/// Returns [`TokenError::Canonicalization`] if JCS encoding fails (e.g., non-finite floats or
+/// excessive JSON nesting depth).
 pub fn compute_ebdp_call_digest(binding: &EbdpCallBinding<'_>) -> Result<String, TokenError> {
-    let jcs = canonicalize_jcs(binding)?;
+    let mut jcs = String::with_capacity(256);
+    jcs.push_str("{\"agent_checksum\":");
+    write_jcs_string_into(binding.agent_checksum, &mut jcs);
+    jcs.push_str(",\"canonical_args\":");
+    write_jcs_value_into(binding.canonical_args, &mut jcs)?;
+    jcs.push_str(",\"exp\":");
+    let _ = write!(jcs, "{}", binding.exp);
+    jcs.push_str(",\"nonce\":");
+    write_jcs_string_into(binding.nonce, &mut jcs);
+    jcs.push_str(",\"target_uri\":");
+    write_jcs_string_into(binding.target_uri, &mut jcs);
+    jcs.push_str(",\"tool_name\":");
+    write_jcs_string_into(binding.tool_name, &mut jcs);
+    jcs.push('}');
     let hash = Sha256::digest(jcs.as_bytes());
-    Ok(format!("sha256:{}", hex::encode(hash)))
+    let mut hex_buf = [0_u8; 64];
+    let _ = hex::encode_to_slice(hash, &mut hex_buf);
+    let mut out = String::with_capacity(71);
+    out.push_str("sha256:");
+    if let Ok(hex_str) = core::str::from_utf8(&hex_buf) {
+        out.push_str(hex_str);
+    }
+    Ok(out)
 }
 
 /// Computes the exact byte payload signed/verified by `EBDP/v1`:
 /// `b"caplock.ebdp/v1\0" || JCS(permit without "sig")`.
 ///
+/// Streams the domain separator and all 12 sorted RFC 8785 JCS fields directly into a single
+/// allocation without constructing an intermediate `serde_json::Value` tree.
+///
 /// # Errors
 /// Returns [`TokenError::Canonicalization`] or [`TokenError::InvalidEbdp`].
 pub fn ebdp_signing_payload(permit: &EbdpPermit) -> Result<Vec<u8>, TokenError> {
-    let mut val = serde_json::to_value(permit)
-        .map_err(|e| TokenError::Canonicalization(format!("EBDP serialize error: {e}")))?;
-    let Value::Object(ref mut map) = val else {
-        return Err(TokenError::InvalidEbdp(
-            "EBDP serialization did not produce a JSON object".to_string(),
-        ));
-    };
-    map.remove("sig");
-    let jcs = canonicalize_jcs_value(&val)?;
-    let mut out = Vec::with_capacity(EBDP_DOMAIN_SEP.len() + jcs.len());
-    out.extend_from_slice(EBDP_DOMAIN_SEP);
-    out.extend_from_slice(jcs.as_bytes());
-    Ok(out)
+    let mut out = String::with_capacity(512);
+    out.push_str("caplock.ebdp/v1\0{\"agent_checksum\":");
+    write_jcs_string_into(&permit.agent_checksum, &mut out);
+    out.push_str(",\"call_digest\":");
+    write_jcs_string_into(&permit.call_digest, &mut out);
+    out.push_str(",\"epoch_watermark\":{\"branch_prefix\":");
+    write_jcs_string_into(&permit.epoch_watermark.branch_prefix, &mut out);
+    out.push_str(",\"tenant_epoch\":");
+    let _ = write!(out, "{}", permit.epoch_watermark.tenant_epoch);
+    out.push_str("},\"exp\":");
+    let _ = write!(out, "{}", permit.exp);
+    out.push_str(",\"ibct_digest\":");
+    write_jcs_string_into(&permit.ibct_digest, &mut out);
+    out.push_str(",\"nonce\":");
+    write_jcs_string_into(&permit.nonce, &mut out);
+    out.push_str(",\"pdp_quorum_policy_hash\":");
+    write_jcs_string_into(&permit.pdp_quorum_policy_hash, &mut out);
+    out.push_str(",\"permit_id\":");
+    write_jcs_string_into(&permit.permit_id, &mut out);
+    out.push_str(",\"schema\":");
+    write_jcs_string_into(&permit.schema, &mut out);
+    out.push_str(",\"step_seq\":");
+    let _ = write!(out, "{}", permit.step_seq);
+    out.push_str(",\"taint_state\":{\"confidentiality_mask\":");
+    write_jcs_string_into(&permit.taint_state.confidentiality_mask, &mut out);
+    out.push_str(",\"context_segregation_verified\":");
+    out.push_str(if permit.taint_state.context_segregation_verified {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(",\"declassifier_id\":");
+    match &permit.taint_state.declassifier_id {
+        Some(id) => write_jcs_string_into(id, &mut out),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"integrity_level\":");
+    write_jcs_string_into(&permit.taint_state.integrity_level, &mut out);
+    out.push_str("},\"tool_manifest_hash\":");
+    write_jcs_string_into(&permit.tool_manifest_hash, &mut out);
+    out.push('}');
+    Ok(out.into_bytes())
 }
 
 /// Signs an [`EbdpPermit`] with the PDP's Ed25519 key, setting `permit.sig` to
@@ -184,14 +251,19 @@ pub fn sign_ebdp_permit(
 
 /// Thread-safe, bounded single-use anti-replay cache tracking consumed `EBDP/v1` permit IDs & nonces.
 ///
-/// Uses atomic coordination across both `permit_id` and `nonce` so concurrent threads racing the
-/// exact same permit can NEVER bypass single-use enforcement (zero TOCTOU).
+/// Keys both internal maps by 256-bit cryptographic BLAKE3 digests (`[u8; 32]`) with a fast
+/// `u64`-slice hasher (zero `String` heap allocations, zero `SipHash`) and coordinates dual-key
+/// atomicity across 64 strictly ordered lock stripes so concurrent threads racing the exact same
+/// `permit_id` or `nonce` can NEVER deadlock or bypass single-use enforcement (zero TOCTOU).
 #[derive(Debug)]
 pub struct EbdpReplayGuard {
     max_entries: usize,
-    consumed_permits: DashMap<String, u64>,
-    consumed_nonces: DashMap<String, u64>,
-    insert_gate: Mutex<()>,
+    consumed_permits: DashMap<[u8; 32], u64, DigestBuildHasher>,
+    consumed_nonces: DashMap<[u8; 32], u64, DigestBuildHasher>,
+    stripes: [Mutex<()>; REPLAY_STRIPES],
+    active_count: AtomicUsize,
+    purge_lock: Mutex<()>,
+    cached_pdp_vk: ArcSwapOption<([u8; 32], VerifyingKey)>,
 }
 
 impl Default for EbdpReplayGuard {
@@ -212,10 +284,32 @@ impl EbdpReplayGuard {
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
-            consumed_permits: DashMap::new(),
-            consumed_nonces: DashMap::new(),
-            insert_gate: Mutex::new(()),
+            consumed_permits: DashMap::with_hasher(DigestBuildHasher),
+            consumed_nonces: DashMap::with_hasher(DigestBuildHasher),
+            stripes: core::array::from_fn(|_| Mutex::new(())),
+            active_count: AtomicUsize::new(0),
+            purge_lock: Mutex::new(()),
+            cached_pdp_vk: ArcSwapOption::empty(),
         }
+    }
+
+    /// Resolves and caches the decompressed Ed25519 [`VerifyingKey`] for `pdp_verifying_key`
+    /// wait-free across threads, avoiding ~15 us of repeated Edwards point decompression per call.
+    fn resolve_verifying_key(
+        &self,
+        pdp_verifying_key: &[u8; 32],
+    ) -> Result<VerifyingKey, TokenError> {
+        if let Some(cached) = self.cached_pdp_vk.load().as_deref() {
+            if cached.0 == *pdp_verifying_key {
+                return Ok(cached.1);
+            }
+        }
+        let vk = VerifyingKey::from_bytes(pdp_verifying_key).map_err(|_| {
+            TokenError::InvalidEbdp("invalid PDP Ed25519 verifying key".to_string())
+        })?;
+        self.cached_pdp_vk
+            .store(Some(Arc::new((*pdp_verifying_key, vk))));
+        Ok(vk)
     }
 
     /// Atomically verifies that neither `permit_id` nor `nonce` has been consumed and records both.
@@ -232,58 +326,86 @@ impl EbdpReplayGuard {
         exp: u64,
         now_unix_sec: u64,
     ) -> Result<(), TokenError> {
-        // Fast-path lock-free replay rejection for already-consumed entries.
-        if self.consumed_permits.contains_key(permit_id) || self.consumed_nonces.contains_key(nonce)
-        {
-            return Err(TokenError::EbdpReplayDetected {
-                permit_id: permit_id.to_string(),
-            });
-        }
+        let permit_key = *blake3::hash(permit_id.as_bytes()).as_bytes();
+        let nonce_key = *blake3::hash(nonce.as_bytes()).as_bytes();
 
-        // Atomic dual-key check + insert under short critical section (eliminates TOCTOU races).
-        let _guard = self.insert_gate.lock();
-        if self.consumed_permits.contains_key(permit_id) || self.consumed_nonces.contains_key(nonce)
-        {
-            return Err(TokenError::EbdpReplayDetected {
-                permit_id: permit_id.to_string(),
-            });
-        }
+        let s1 = usize::from(permit_key[0] & 63);
+        let s2 = usize::from(nonce_key[0] & 63);
+        let (first, second) = (s1.min(s2), s1.max(s2));
 
-        if self.consumed_permits.len() >= self.max_entries
-            || self.consumed_nonces.len() >= self.max_entries
-        {
-            self.purge_expired_locked(now_unix_sec);
-            if self.consumed_permits.len() >= self.max_entries
-                || self.consumed_nonces.len() >= self.max_entries
+        let mut purged_once = false;
+        loop {
+            let g1 = self.stripes[first].lock();
+            let g2 = if first == second {
+                None
+            } else {
+                Some(self.stripes[second].lock())
+            };
+
+            if self.consumed_permits.contains_key(&permit_key)
+                || self.consumed_nonces.contains_key(&nonce_key)
             {
+                return Err(TokenError::EbdpReplayDetected {
+                    permit_id: permit_id.to_string(),
+                });
+            }
+
+            if self.try_reserve_slot() {
+                self.consumed_permits.insert(permit_key, exp);
+                self.consumed_nonces.insert(nonce_key, exp);
+                return Ok(());
+            }
+
+            // Capacity full: drop stripe guards BEFORE acquiring `purge_lock` so the global
+            // lock order (`purge_lock < stripes[0] < ... < stripes[63]`) is strictly acyclic.
+            drop(g2);
+            drop(g1);
+
+            if purged_once {
                 return Err(TokenError::ReplayCacheExhausted {
                     capacity: self.max_entries,
                 });
             }
+            self.purge_expired(now_unix_sec);
+            purged_once = true;
         }
-
-        self.consumed_permits.insert(permit_id.to_string(), exp);
-        self.consumed_nonces.insert(nonce.to_string(), exp);
-        Ok(())
     }
 
     /// Evicts all consumed entries whose expiration timestamp is strictly earlier than `now_unix_sec`.
     pub fn purge_expired(&self, now_unix_sec: u64) {
-        let _guard = self.insert_gate.lock();
-        self.purge_expired_locked(now_unix_sec);
+        let _purge = self.purge_lock.lock();
+        let _stripe_guards: [MutexGuard<'_, ()>; REPLAY_STRIPES] =
+            core::array::from_fn(|i| self.stripes[i].lock());
+        self.consumed_permits
+            .retain(|_, &mut exp| exp >= now_unix_sec);
+        self.consumed_nonces
+            .retain(|_, &mut exp| exp >= now_unix_sec);
+        self.active_count
+            .store(self.consumed_permits.len(), Ordering::Release);
     }
 
     /// Returns the number of currently tracked active permit IDs.
     #[must_use]
     pub fn active_count(&self) -> usize {
-        self.consumed_permits.len()
+        self.active_count.load(Ordering::Acquire)
     }
 
-    fn purge_expired_locked(&self, now_unix_sec: u64) {
-        self.consumed_permits
-            .retain(|_, &mut exp| exp >= now_unix_sec);
-        self.consumed_nonces
-            .retain(|_, &mut exp| exp >= now_unix_sec);
+    fn try_reserve_slot(&self) -> bool {
+        let mut cur = self.active_count.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_entries {
+                return false;
+            }
+            match self.active_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
     }
 }
 
@@ -380,16 +502,23 @@ pub fn verify_ebdp_permit(
             "malformed EBDP base64url signature".to_string(),
         ));
     }
-    let sig_raw = URL_SAFE_NO_PAD
-        .decode(sig_b64.as_bytes())
+    // `base64 0.22` requires `decoded_len_estimate(86) == 66` scratch bytes; use 68 on stack.
+    let mut sig_buf = [0_u8; 68];
+    let written = URL_SAFE_NO_PAD
+        .decode_slice(sig_b64.as_bytes(), &mut sig_buf)
         .map_err(|_| TokenError::InvalidEbdp("invalid EBDP signature base64url".to_string()))?;
-    let sig_arr: [u8; 64] = sig_raw
-        .try_into()
-        .map_err(|_| TokenError::InvalidEbdp("EBDP signature was not 64 bytes".to_string()))?;
+    if written != 64 {
+        return Err(TokenError::InvalidEbdp(
+            "EBDP signature was not 64 bytes".to_string(),
+        ));
+    }
+    let sig_arr: [u8; 64] = sig_buf
+        .get(..64)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| TokenError::InvalidEbdp("EBDP signature was not 64 bytes".to_string()))?;
 
     let payload = ebdp_signing_payload(permit)?;
-    let vk = VerifyingKey::from_bytes(pdp_verifying_key)
-        .map_err(|_| TokenError::InvalidEbdp("invalid PDP Ed25519 verifying key".to_string()))?;
+    let vk = replay_guard.resolve_verifying_key(pdp_verifying_key)?;
     vk.verify_strict(&payload, &Signature::from_bytes(&sig_arr))
         .map_err(|_| TokenError::InvalidEbdp("EBDP signature verify_strict failed".to_string()))?;
 
@@ -427,10 +556,18 @@ fn validate_ebdp_nonce(nonce: &str) -> Result<(), TokenError> {
             "EBDP nonce must be unpadded base64url".to_string(),
         ));
     }
-    let raw = URL_SAFE_NO_PAD
-        .decode(b64.as_bytes())
-        .map_err(|_| TokenError::InvalidEbdp("invalid EBDP nonce base64url".to_string()))?;
-    if raw.len() < MIN_NONCE_BYTES {
+    let decoded_len = if b64.len() <= STACK_NONCE_MAX_B64_LEN {
+        let mut stack_buf = [0_u8; 132];
+        URL_SAFE_NO_PAD
+            .decode_slice(b64.as_bytes(), &mut stack_buf)
+            .map_err(|_| TokenError::InvalidEbdp("invalid EBDP nonce base64url".to_string()))?
+    } else {
+        URL_SAFE_NO_PAD
+            .decode(b64.as_bytes())
+            .map_err(|_| TokenError::InvalidEbdp("invalid EBDP nonce base64url".to_string()))?
+            .len()
+    };
+    if decoded_len < MIN_NONCE_BYTES {
         return Err(TokenError::InvalidEbdp(format!(
             "EBDP nonce must decode to at least {MIN_NONCE_BYTES} bytes"
         )));

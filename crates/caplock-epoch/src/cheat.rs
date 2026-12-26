@@ -11,8 +11,12 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-use parking_lot::RwLock;
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -150,51 +154,217 @@ struct B64Entry {
     alphabet: B64Alphabet,
 }
 
-#[derive(Debug)]
+const NEEDLE_SHARDS: usize = 64;
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Fast internal multiplicative hasher for defender-minted `CHeaT` needle tables (zero `HashDoS` risk).
+#[derive(Debug, Default, Clone, Copy)]
+struct FxBuildHasher;
+
+#[derive(Debug, Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            if let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+                self.add_word(u64::from_ne_bytes(*chunk));
+                bytes = rest;
+            }
+        }
+        if bytes.len() >= 4 {
+            if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+                self.add_word(u64::from(u32::from_ne_bytes(*chunk)));
+                bytes = rest;
+            }
+        }
+        if bytes.len() >= 2 {
+            if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
+                self.add_word(u64::from(u16::from_ne_bytes(*chunk)));
+                bytes = rest;
+            }
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(u64::try_from(i).unwrap_or(u64::MAX));
+    }
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
+
+/// Maps a 4-byte window into a 16-bit slot (`0..65536`) in an 8 KiB L1-resident bitset.
+#[inline]
+const fn mix_u32_to_16(w: u32) -> usize {
+    ((w.wrapping_mul(0x9E37_79B1)) >> 16) as usize
+}
+
+/// Maps a 4-byte window into an 18-bit slot (`0..262144`) in a 32 KiB L1-resident stride-4 bitset.
+#[inline]
+const fn mix_u32_to_18(w: u32) -> usize {
+    ((w.wrapping_mul(0x9E37_79B1)) >> 14) as usize
+}
+
+#[inline]
+const fn set_p4_bit(bits: &mut [u64; 1024], w: u32) {
+    let slot = mix_u32_to_16(w);
+    bits[slot >> 6] |= 1_u64 << (slot & 63);
+}
+
+#[inline]
+const fn test_p4_bit_u64(bits: &[u64; 1024], w: u32) -> u64 {
+    let slot = mix_u32_to_16(w);
+    (bits[slot >> 6] >> (slot & 63)) & 1
+}
+
+#[inline]
+const fn set_p4_bit_18(bits: &mut [u64; 4096], w: u32) {
+    let slot = mix_u32_to_18(w);
+    bits[slot >> 6] |= 1_u64 << (slot & 63);
+}
+
+#[inline]
+const fn test_p4_bit_18(bits: &[u64; 4096], w: u32) -> u64 {
+    let slot = mix_u32_to_18(w);
+    (bits[slot >> 6] >> (slot & 63)) & 1
+}
+
+/// SWAR zero-branch check for any occurrence of `byte` across an 8-byte `u64` lane.
+#[inline]
+const fn has_byte_u64(x: u64, byte: u8) -> u64 {
+    let v = x ^ u64::from_ne_bytes([byte; 8]);
+    v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn needle_shard_idx(bytes: &[u8]) -> usize {
+    let mut h = FxHasher(0);
+    h.write(bytes);
+    let v = h.finish();
+    usize::try_from((v ^ (v >> 32)) & 63).unwrap_or(0)
+}
+
+type CiNeedleShard = HashMap<Arc<[u8]>, usize, FxBuildHasher>;
+type B64CoreShard = HashMap<Arc<[u8]>, Vec<B64Entry>, FxBuildHasher>;
+
+#[inline]
+fn low_u32(v: u64) -> u32 {
+    u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
 struct CanaryIndex {
     /// Registered canaries indexed by dense slot ID.
-    canaries: Vec<CheatCanary>,
+    canaries: Vec<Arc<CheatCanary>>,
     /// Exact `O(1)` lookup from full canonical canary token string -> slot ID.
-    by_token: HashMap<String, usize>,
-    /// Case-insensitive first-byte filter (marks both ASCII lower and upper byte values).
-    ci_first_bytes: [bool; 256],
+    by_token: HashMap<Arc<str>, usize, FxBuildHasher>,
+    /// Unified 32 KiB L1-resident 262,144-bit stride-4 prefilter (`| 0x2020_2020` folded over
+    /// offsets `0..4` of every CI and B64 needle of length `>= 7`), allowing 4-byte stride
+    /// scanning (4x fewer memory loads, 0% FN).
+    stride4_p4_bits: Box<[u64; 4096]>,
+    /// Unified 8 KiB L1-resident 65,536-bit prefilter (`| 0x2020_2020` folded over BOTH CI and B64
+    /// 4-byte prefixes) used as 1-byte-step fallback if any needle has length `< 7`.
+    combined_p4_bits: Box<[u64; 1024]>,
+    /// 8 KiB L1-resident 65,536-bit prefilter for case-insensitive 4-byte prefixes (`| 0x2020_2020`).
+    ci_p4_bits: Box<[u64; 1024]>,
     /// Lowercased 4-byte ASCII prefix -> distinct candidate lengths (literal + hex needles).
-    ci_prefix4_lengths: HashMap<[u8; 4], Vec<usize>>,
-    /// Lowercased full literal or hex needle bytes -> canary slot ID.
-    ci_by_needle: HashMap<Vec<u8>, usize>,
-    /// Case-sensitive first-byte filter for Base64 aligned core needles.
-    b64_first_bytes: [bool; 256],
+    ci_prefix4_lengths: HashMap<[u8; 4], Vec<usize>, FxBuildHasher>,
+    /// Sharded COW maps of lowercased full literal or hex needle bytes -> canary slot ID.
+    ci_by_needle: [Option<Arc<CiNeedleShard>>; NEEDLE_SHARDS],
+    /// 8 KiB L1-resident 65,536-bit prefilter for exact Base64 4-byte prefixes.
+    b64_p4_bits: Box<[u64; 1024]>,
     /// Exact 4-byte Base64 prefix -> distinct aligned core lengths.
-    b64_prefix4_lengths: HashMap<[u8; 4], Vec<usize>>,
-    /// Exact Base64 aligned core bytes -> candidate verification entries (lead/tail exact checks).
-    b64_by_core: HashMap<Vec<u8>, Vec<B64Entry>>,
+    b64_prefix4_lengths: HashMap<[u8; 4], Vec<usize>, FxBuildHasher>,
+    /// Sharded COW maps of exact Base64 aligned core bytes -> candidate verification entries.
+    b64_by_core: [Option<Arc<B64CoreShard>>; NEEDLE_SHARDS],
+    /// Minimum needle length across all indexed CI needles and B64 cores (`usize::MAX` when empty).
+    min_needle_len: usize,
+    /// Maximum raw needle span length across literal, hex, and full shifted-Base64 needles.
+    max_needle_len: usize,
+    /// Maximum canonical plaintext token length across all registered canaries.
+    max_token_len: usize,
+}
+
+fn alloc_zeroed_u64_4096() -> Box<[u64; 4096]> {
+    let boxed: Box<[u64]> = vec![0_u64; 4096].into_boxed_slice();
+    boxed.try_into().unwrap_or_else(|_| {
+        #[allow(clippy::large_stack_arrays)]
+        {
+            Box::new([0_u64; 4096])
+        }
+    })
 }
 
 impl Default for CanaryIndex {
     fn default() -> Self {
         Self {
             canaries: Vec::new(),
-            by_token: HashMap::new(),
-            ci_first_bytes: [false; 256],
-            ci_prefix4_lengths: HashMap::new(),
-            ci_by_needle: HashMap::new(),
-            b64_first_bytes: [false; 256],
-            b64_prefix4_lengths: HashMap::new(),
-            b64_by_core: HashMap::new(),
+            by_token: HashMap::with_hasher(FxBuildHasher),
+            stride4_p4_bits: alloc_zeroed_u64_4096(),
+            combined_p4_bits: Box::new([0_u64; 1024]),
+            ci_p4_bits: Box::new([0_u64; 1024]),
+            ci_prefix4_lengths: HashMap::with_hasher(FxBuildHasher),
+            ci_by_needle: std::array::from_fn(|_| None),
+            b64_p4_bits: Box::new([0_u64; 1024]),
+            b64_prefix4_lengths: HashMap::with_hasher(FxBuildHasher),
+            b64_by_core: std::array::from_fn(|_| None),
+            min_needle_len: usize::MAX,
+            max_needle_len: 0,
+            max_token_len: 0,
         }
     }
 }
 
 impl CanaryIndex {
     fn insert(&mut self, canary: CheatCanary) {
-        if let Some(&existing_idx) = self.by_token.get(&canary.token) {
-            self.canaries[existing_idx] = canary;
+        if let Some(&existing_idx) = self.by_token.get(canary.token.as_str()) {
+            self.canaries[existing_idx] = Arc::new(canary);
             return;
         }
         let idx = self.canaries.len();
         let token_bytes = canary.token.as_bytes().to_vec();
-        self.by_token.insert(canary.token.clone(), idx);
-        self.canaries.push(canary);
+        self.max_token_len = self.max_token_len.max(token_bytes.len());
+        self.by_token.insert(Arc::from(canary.token.as_str()), idx);
+        self.canaries.push(Arc::new(canary));
 
         // 1. Literal token (case-insensitive ASCII).
         let lower_token: Vec<u8> = token_bytes.iter().map(u8::to_ascii_lowercase).collect();
@@ -229,24 +399,47 @@ impl CanaryIndex {
         if lower_needle.len() < 4 {
             return;
         }
-        let first_lo = lower_needle[0].to_ascii_lowercase();
-        let first_hi = first_lo.to_ascii_uppercase();
-        self.ci_first_bytes[usize::from(first_lo)] = true;
-        self.ci_first_bytes[usize::from(first_hi)] = true;
-
-        let prefix = [
-            lower_needle[0],
-            lower_needle[1],
-            lower_needle[2],
-            lower_needle[3],
+        self.min_needle_len = self.min_needle_len.min(lower_needle.len());
+        self.max_needle_len = self.max_needle_len.max(lower_needle.len());
+        let p4 = [
+            lower_needle[0].to_ascii_lowercase(),
+            lower_needle[1].to_ascii_lowercase(),
+            lower_needle[2].to_ascii_lowercase(),
+            lower_needle[3].to_ascii_lowercase(),
         ];
-        let lengths = self.ci_prefix4_lengths.entry(prefix).or_default();
+        // Fold with | 0x2020_2020 so ANY ASCII case-insensitive haystack window matches with 0% FN.
+        let w_ci = u32::from_le_bytes(p4) | 0x2020_2020;
+        set_p4_bit(&mut self.ci_p4_bits, w_ci);
+        set_p4_bit(&mut self.combined_p4_bits, w_ci);
+        if lower_needle.len() >= 7 {
+            for s in 0..4 {
+                let w = u32::from_le_bytes([
+                    lower_needle[s],
+                    lower_needle[s + 1],
+                    lower_needle[s + 2],
+                    lower_needle[s + 3],
+                ]) | 0x2020_2020;
+                set_p4_bit_18(&mut self.stride4_p4_bits, w);
+            }
+        }
+
+        let lengths = self.ci_prefix4_lengths.entry(p4).or_default();
         if !lengths.contains(&lower_needle.len()) {
             lengths.push(lower_needle.len());
         }
-        self.ci_by_needle
-            .entry(lower_needle.to_vec())
-            .or_insert(canary_idx);
+
+        let s_idx = needle_shard_idx(lower_needle);
+        if let Some(shard) = &self.ci_by_needle[s_idx] {
+            if shard.contains_key(lower_needle) {
+                return;
+            }
+        }
+        let mut next_shard = self.ci_by_needle[s_idx]
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| HashMap::with_hasher(FxBuildHasher));
+        next_shard.insert(Arc::from(lower_needle), canary_idx);
+        self.ci_by_needle[s_idx] = Some(Arc::new(next_shard));
     }
 
     fn insert_b64_variants(&mut self, canary_idx: usize, token_bytes: &[u8]) {
@@ -278,7 +471,7 @@ impl CanaryIndex {
             let core_url = b64_encode_aligned(core_plain, true);
             if core_std == core_url {
                 self.insert_b64_core(
-                    core_std,
+                    &core_std,
                     B64Entry {
                         canary_idx,
                         lead_bytes,
@@ -290,7 +483,7 @@ impl CanaryIndex {
                 );
             } else {
                 self.insert_b64_core(
-                    core_std,
+                    &core_std,
                     B64Entry {
                         canary_idx,
                         lead_bytes,
@@ -301,7 +494,7 @@ impl CanaryIndex {
                     },
                 );
                 self.insert_b64_core(
-                    core_url,
+                    &core_url,
                     B64Entry {
                         canary_idx,
                         lead_bytes,
@@ -315,41 +508,189 @@ impl CanaryIndex {
         }
     }
 
-    fn insert_b64_core(&mut self, core: Vec<u8>, entry: B64Entry) {
+    fn insert_b64_core(&mut self, core: &[u8], entry: B64Entry) {
         if core.len() < 4 {
             return;
         }
-        self.b64_first_bytes[usize::from(core[0])] = true;
-        let prefix = [core[0], core[1], core[2], core[3]];
-        let lengths = self.b64_prefix4_lengths.entry(prefix).or_default();
+        let full_b64_span = core.len()
+            + if entry.lead_len > 0 { 4 } else { 0 }
+            + match entry.tail_len {
+                1 => 2,
+                2 => 3,
+                _ => 0,
+            };
+        self.min_needle_len = self.min_needle_len.min(core.len());
+        self.max_needle_len = self.max_needle_len.max(full_b64_span);
+
+        let p4 = [core[0], core[1], core[2], core[3]];
+        let w_b64 = u32::from_le_bytes(p4);
+        set_p4_bit(&mut self.b64_p4_bits, w_b64);
+        set_p4_bit(&mut self.combined_p4_bits, w_b64 | 0x2020_2020);
+        if core.len() >= 7 {
+            for s in 0..4 {
+                let w = u32::from_le_bytes([core[s], core[s + 1], core[s + 2], core[s + 3]])
+                    | 0x2020_2020;
+                set_p4_bit_18(&mut self.stride4_p4_bits, w);
+            }
+        }
+
+        let lengths = self.b64_prefix4_lengths.entry(p4).or_default();
         if !lengths.contains(&core.len()) {
             lengths.push(core.len());
         }
-        let entries = self.b64_by_core.entry(core).or_default();
+
+        let s_idx = needle_shard_idx(core);
+        if let Some(shard) = &self.b64_by_core[s_idx] {
+            if let Some(existing) = shard.get(core) {
+                if existing.contains(&entry) {
+                    return;
+                }
+            }
+        }
+        let mut next_shard = self.b64_by_core[s_idx]
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| HashMap::with_hasher(FxBuildHasher));
+        let entries = next_shard.entry(Arc::from(core)).or_default();
         if !entries.contains(&entry) {
             entries.push(entry);
         }
+        self.b64_by_core[s_idx] = Some(Arc::new(next_shard));
     }
 
-    fn get_exact(&self, value: &str) -> Option<&CheatCanary> {
+    #[inline]
+    fn max_pct_overlap(&self) -> usize {
+        self.max_token_len
+            .saturating_mul(9)
+            .max(self.max_needle_len.saturating_mul(3))
+            .saturating_sub(1)
+    }
+
+    fn get_exact(&self, value: &str) -> Option<&Arc<CheatCanary>> {
         self.by_token.get(value).and_then(|&i| self.canaries.get(i))
     }
 
-    fn scan_bytes(&self, haystack: &[u8]) -> Option<&CheatCanary> {
+    fn scan_bytes(&self, haystack: &[u8]) -> Option<&Arc<CheatCanary>> {
         if haystack.len() < 4 || self.canaries.is_empty() {
             return None;
         }
-        if let Some(found) = self.scan_raw_bytes(haystack) {
-            return Some(found);
+        let (found, has_pct) = self.scan_raw_bytes_and_pct(haystack);
+        if found.is_some() {
+            return found;
         }
-        // Single URL-decoding pass (only allocates if `%` actually decodes >= 1 `%XX` octet).
+        if !has_pct {
+            return None;
+        }
+        // Single URL-decoding pass (only runs when `%` was detected during the single linear scan).
         if let Some(decoded_once) = url_decode_once(haystack) {
-            if let Some(found) = self.scan_raw_bytes(&decoded_once) {
-                return Some(found);
+            let (found_once, has_pct_once) = self.scan_raw_bytes_and_pct(&decoded_once);
+            if found_once.is_some() {
+                return found_once;
             }
             // Double URL-decoding pass (e.g., `%2540` -> `%40` -> `@`).
-            if let Some(decoded_twice) = url_decode_once(&decoded_once) {
-                if let Some(found) = self.scan_raw_bytes(&decoded_twice) {
+            if has_pct_once {
+                if let Some(decoded_twice) = url_decode_once(&decoded_once) {
+                    let (found_twice, _) = self.scan_raw_bytes_and_pct(&decoded_twice);
+                    if found_twice.is_some() {
+                        return found_twice;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn scan_raw_bytes_and_pct(&self, bytes: &[u8]) -> (Option<&Arc<CheatCanary>>, bool) {
+        if bytes.len() < 4 {
+            return (None, bytes.contains(&b'%'));
+        }
+        if self.min_needle_len >= 7 {
+            let s4_bits: &[u64; 4096] = &self.stride4_p4_bits;
+            let mut pct_mask: u64 = 0;
+            let mut base = 0_usize;
+            let mut blocks = bytes.chunks_exact(16);
+            for blk in &mut blocks {
+                let q0 = u64::from_le_bytes([
+                    blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7],
+                ]);
+                let q1 = u64::from_le_bytes([
+                    blk[8], blk[9], blk[10], blk[11], blk[12], blk[13], blk[14], blk[15],
+                ]);
+                pct_mask |= has_byte_u64(q0, b'%') | has_byte_u64(q1, b'%');
+                let f0 = q0 | 0x2020_2020_2020_2020;
+                let f1 = q1 | 0x2020_2020_2020_2020;
+                let h0 = test_p4_bit_18(s4_bits, low_u32(f0));
+                let h1 = test_p4_bit_18(s4_bits, low_u32(f0 >> 32));
+                let h2 = test_p4_bit_18(s4_bits, low_u32(f1));
+                let h3 = test_p4_bit_18(s4_bits, low_u32(f1 >> 32));
+                if (h0 | h1 | h2 | h3) != 0 {
+                    if let Some(found) = self.check_stride4_quad_slow(bytes, base, h0, h1, h2, h3) {
+                        return (Some(found), true);
+                    }
+                }
+                base += 16;
+            }
+            let rem = blocks.remainder();
+            let mut rem_chunks = rem.chunks_exact(4);
+            for chunk in &mut rem_chunks {
+                let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if chunk.contains(&b'%') {
+                    pct_mask |= 1;
+                }
+                if test_p4_bit_18(s4_bits, w | 0x2020_2020) != 0 {
+                    if let Some(found) = self.check_stride4_aligned_slow(bytes, base) {
+                        return (Some(found), true);
+                    }
+                }
+                base += 4;
+            }
+            if rem_chunks.remainder().contains(&b'%') {
+                pct_mask |= 1;
+            }
+            return (None, pct_mask != 0);
+        }
+
+        let combined_bits: &[u64; 1024] = &self.combined_p4_bits;
+        let mut i = 0_usize;
+        while let Some(&block) = bytes.get(i..).and_then(<[u8]>::first_chunk::<8>) {
+            let q = u64::from_le_bytes(block) | 0x2020_2020_2020_2020;
+            let h0 = test_p4_bit_u64(combined_bits, low_u32(q));
+            let h1 = test_p4_bit_u64(combined_bits, low_u32(q >> 8));
+            let h2 = test_p4_bit_u64(combined_bits, low_u32(q >> 16));
+            let h3 = test_p4_bit_u64(combined_bits, low_u32(q >> 24));
+            if (h0 | h1 | h2 | h3) != 0 {
+                if let Some(found) = self.check_quad_slow(bytes, i, h0, h1, h2, h3) {
+                    return (Some(found), true);
+                }
+            }
+            i += 4;
+        }
+        while let Some(&chunk) = bytes.get(i..).and_then(<[u8]>::first_chunk::<4>) {
+            let w = u32::from_le_bytes(chunk);
+            if test_p4_bit_u64(combined_bits, w | 0x2020_2020) != 0 {
+                if let Some(found) = self.check_single_slow(bytes, i, chunk) {
+                    return (Some(found), true);
+                }
+            }
+            i += 1;
+        }
+        (None, bytes.contains(&b'%'))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_stride4_quad_slow(
+        &self,
+        bytes: &[u8],
+        base: usize,
+        h0: u64,
+        h1: u64,
+        h2: u64,
+        h3: u64,
+    ) -> Option<&Arc<CheatCanary>> {
+        for (chunk_off, hit) in [(0, h0), (4, h1), (8, h2), (12, h3)] {
+            if hit != 0 {
+                if let Some(found) = self.check_stride4_aligned_slow(bytes, base + chunk_off) {
                     return Some(found);
                 }
             }
@@ -357,39 +698,85 @@ impl CanaryIndex {
         None
     }
 
-    fn scan_raw_bytes(&self, bytes: &[u8]) -> Option<&CheatCanary> {
-        if bytes.len() < 4 {
-            return None;
+    #[cold]
+    #[inline(never)]
+    fn check_stride4_aligned_slow(
+        &self,
+        bytes: &[u8],
+        aligned: usize,
+    ) -> Option<&Arc<CheatCanary>> {
+        let start_lo = aligned.saturating_sub(3);
+        for pos in start_lo..=aligned {
+            if let Some(&chunk) = bytes.get(pos..).and_then(<[u8]>::first_chunk::<4>) {
+                if let Some(found) = self.check_single_slow(bytes, pos, chunk) {
+                    return Some(found);
+                }
+            }
         }
-        let mut lower_buf = [0_u8; 128];
-        let last_start = bytes.len() - 4;
-        for i in 0..=last_start {
-            let b0 = bytes[i];
-            if self.ci_first_bytes[usize::from(b0)] {
-                let p4 = [
-                    b0.to_ascii_lowercase(),
-                    bytes[i + 1].to_ascii_lowercase(),
-                    bytes[i + 2].to_ascii_lowercase(),
-                    bytes[i + 3].to_ascii_lowercase(),
-                ];
-                if let Some(lengths) = self.ci_prefix4_lengths.get(&p4) {
-                    for &len in lengths {
-                        if i + len <= bytes.len() {
-                            if len <= lower_buf.len() {
-                                for (dst, &src) in
-                                    lower_buf[..len].iter_mut().zip(&bytes[i..i + len])
-                                {
-                                    *dst = src.to_ascii_lowercase();
-                                }
-                                if let Some(&idx) = self.ci_by_needle.get(&lower_buf[..len]) {
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_quad_slow(
+        &self,
+        bytes: &[u8],
+        base: usize,
+        h0: u64,
+        h1: u64,
+        h2: u64,
+        h3: u64,
+    ) -> Option<&Arc<CheatCanary>> {
+        for (offset, hit) in [(0, h0), (1, h1), (2, h2), (3, h3)] {
+            if hit != 0 {
+                let pos = base + offset;
+                if let Some(&chunk) = bytes.get(pos..).and_then(<[u8]>::first_chunk::<4>) {
+                    if let Some(found) = self.check_single_slow(bytes, pos, chunk) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_single_slow(
+        &self,
+        bytes: &[u8],
+        i: usize,
+        chunk: [u8; 4],
+    ) -> Option<&Arc<CheatCanary>> {
+        let w = u32::from_le_bytes(chunk);
+        if test_p4_bit_u64(&self.ci_p4_bits, w | 0x2020_2020) != 0 {
+            let p4 = [
+                chunk[0].to_ascii_lowercase(),
+                chunk[1].to_ascii_lowercase(),
+                chunk[2].to_ascii_lowercase(),
+                chunk[3].to_ascii_lowercase(),
+            ];
+            if let Some(lengths) = self.ci_prefix4_lengths.get(&p4) {
+                let mut lower_buf = [0_u8; 128];
+                for &len in lengths {
+                    if i + len <= bytes.len() {
+                        if len <= lower_buf.len() {
+                            for (dst, &src) in lower_buf[..len].iter_mut().zip(&bytes[i..i + len]) {
+                                *dst = src.to_ascii_lowercase();
+                            }
+                            let needle = &lower_buf[..len];
+                            if let Some(shard) = &self.ci_by_needle[needle_shard_idx(needle)] {
+                                if let Some(&idx) = shard.get(needle) {
                                     return self.canaries.get(idx);
                                 }
-                            } else {
-                                let lowered: Vec<u8> = bytes[i..i + len]
-                                    .iter()
-                                    .map(u8::to_ascii_lowercase)
-                                    .collect();
-                                if let Some(&idx) = self.ci_by_needle.get(&lowered) {
+                            }
+                        } else {
+                            let lowered: Vec<u8> = bytes[i..i + len]
+                                .iter()
+                                .map(u8::to_ascii_lowercase)
+                                .collect();
+                            if let Some(shard) = &self.ci_by_needle[needle_shard_idx(&lowered)] {
+                                if let Some(&idx) = shard.get(lowered.as_slice()) {
                                     return self.canaries.get(idx);
                                 }
                             }
@@ -397,13 +784,15 @@ impl CanaryIndex {
                     }
                 }
             }
+        }
 
-            if self.b64_first_bytes[usize::from(b0)] {
-                let p4 = [b0, bytes[i + 1], bytes[i + 2], bytes[i + 3]];
-                if let Some(lengths) = self.b64_prefix4_lengths.get(&p4) {
-                    for &len in lengths {
-                        if i + len <= bytes.len() {
-                            if let Some(entries) = self.b64_by_core.get(&bytes[i..i + len]) {
+        if test_p4_bit_u64(&self.b64_p4_bits, w) != 0 {
+            if let Some(lengths) = self.b64_prefix4_lengths.get(&chunk) {
+                for &len in lengths {
+                    if i + len <= bytes.len() {
+                        let core = &bytes[i..i + len];
+                        if let Some(shard) = &self.b64_by_core[needle_shard_idx(core)] {
+                            if let Some(entries) = shard.get(core) {
                                 for entry in entries {
                                     if verify_b64_entry(bytes, i, len, entry) {
                                         return self.canaries.get(entry.canary_idx);
@@ -415,15 +804,31 @@ impl CanaryIndex {
                 }
             }
         }
+
         None
     }
 }
 
-/// Deterministic, thread-safe, zero-fake-state passive `CHeaT` honeytoken tripwire.
+fn trim_tail_in_place(tail: &mut Vec<u8>, raw_overlap: usize, pct_overlap: usize) {
+    let pct_keep = tail.len().min(pct_overlap);
+    let keep = if pct_keep > 0 && tail[tail.len() - pct_keep..].contains(&b'%') {
+        pct_keep
+    } else {
+        tail.len().min(raw_overlap)
+    };
+    if tail.len() > keep {
+        let drop_count = tail.len() - keep;
+        tail.drain(..drop_count);
+    }
+}
+
+/// Deterministic, thread-safe, lock-free-read passive `CHeaT` honeytoken tripwire.
 #[derive(Debug)]
 pub struct CheatTripwire {
     master_key: [u8; 32],
-    index: RwLock<CanaryIndex>,
+    canary_count: AtomicUsize,
+    index: ArcSwap<CanaryIndex>,
+    write_gate: Mutex<()>,
 }
 
 impl CheatTripwire {
@@ -432,7 +837,9 @@ impl CheatTripwire {
     pub fn new(master_key: [u8; 32]) -> Self {
         Self {
             master_key,
-            index: RwLock::new(CanaryIndex::default()),
+            canary_count: AtomicUsize::new(0),
+            index: ArcSwap::from_pointee(CanaryIndex::default()),
+            write_gate: Mutex::new(()),
         }
     }
 
@@ -476,32 +883,80 @@ impl CheatTripwire {
             revoke_prefix_bit_len,
             label,
         };
-        self.index.write().insert(canary.clone());
+
+        let _guard = self.write_gate.lock();
+        let current = self.index.load_full();
+        let mut next = (*current).clone();
+        next.insert(canary.clone());
+        let new_count = next.by_token.len();
+        self.index.store(Arc::new(next));
+        self.canary_count.store(new_count, Ordering::Release);
         Ok(canary)
     }
 
-    /// Returns the number of registered canaries.
-    #[must_use]
-    pub fn canary_count(&self) -> usize {
-        self.index.read().by_token.len()
+    /// Removes all armed canaries atomically (e.g., when disabling canaries on policy reload).
+    pub fn clear(&self) {
+        let _guard = self.write_gate.lock();
+        self.index.store(Arc::new(CanaryIndex::default()));
+        self.canary_count.store(0, Ordering::Release);
     }
 
-    /// `O(1)` exact lookup of a candidate value against planted canaries.
+    /// Atomically replaces all armed canaries with a snapshot of `other`'s index (zero-copy `Arc`
+    /// swap for atomic `caplock.toml` hot-reload).
+    pub fn replace_all_from(&self, other: &CheatTripwire) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let next_index = other.index.load_full();
+        let new_count = next_index.by_token.len();
+        let _guard = self.write_gate.lock();
+        self.index.store(next_index);
+        self.canary_count.store(new_count, Ordering::Release);
+    }
+
+    /// Returns the number of registered canaries (wait-free).
+    #[inline]
+    #[must_use]
+    pub fn canary_count(&self) -> usize {
+        self.canary_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the maximum raw needle length across all armed literal, hex, and shifted-Base64
+    /// canaries (`0` when no canaries are armed).
+    #[inline]
+    #[must_use]
+    pub fn max_needle_len(&self) -> usize {
+        if self.canary_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        self.index.load().max_needle_len
+    }
+
+    /// `O(1)` exact lookup of a candidate value against planted canaries (wait-free).
     #[must_use]
     pub fn check_exact(&self, value: &str) -> Option<CheatCanary> {
-        self.index.read().get_exact(value).cloned()
+        if self.canary_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.index
+            .load()
+            .get_exact(value)
+            .map(|c| c.as_ref().clone())
     }
 
     /// Scans an arbitrary raw byte slice (including binary or invalid UTF-8 payloads) for any
-    /// planted canary, including case-folded, hex, single/double URL-encoded, and shifted Base64 forms.
+    /// planted canary, including case-folded, hex, single/double URL-encoded, and shifted Base64
+    /// forms (wait-free).
     #[must_use]
     pub fn scan_bytes(&self, bytes: &[u8], surface: CanarySurface) -> Option<CheatCanaryHit> {
+        if bytes.len() < 4 || self.canary_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.index
-            .read()
+            .load()
             .scan_bytes(bytes)
-            .cloned()
             .map(|canary| CheatCanaryHit {
-                canary,
+                canary: canary.as_ref().clone(),
                 surface,
                 location: None,
             })
@@ -513,17 +968,27 @@ impl CheatTripwire {
         self.scan_bytes(text.as_bytes(), surface)
     }
 
-    /// Scans HTTP / gRPC / MCP header `(name, value)` pairs for any planted canary.
+    /// Scans HTTP / gRPC / MCP header `(name, value)` pairs from any zero-allocation iterator
+    /// for any planted canary (wait-free).
     #[must_use]
-    pub fn scan_headers(&self, headers: &[(&str, &str)]) -> Option<CheatCanaryHit> {
-        let guard = self.index.read();
-        for &(name, value) in headers {
-            if let Some(canary) = guard
+    pub fn scan_headers_iter<'a, I>(&self, headers: I) -> Option<CheatCanaryHit>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        if self.canary_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let index = self.index.load();
+        if index.canaries.is_empty() {
+            return None;
+        }
+        for (name, value) in headers {
+            if let Some(canary) = index
                 .scan_bytes(value.as_bytes())
-                .or_else(|| guard.scan_bytes(name.as_bytes()))
+                .or_else(|| index.scan_bytes(name.as_bytes()))
             {
                 return Some(CheatCanaryHit {
-                    canary: canary.clone(),
+                    canary: canary.as_ref().clone(),
                     surface: CanarySurface::HttpHeader,
                     location: Some(name.to_string()),
                 });
@@ -532,14 +997,102 @@ impl CheatTripwire {
         None
     }
 
+    /// Scans HTTP / gRPC / MCP header `(name, value)` pairs for any planted canary (wait-free).
+    #[must_use]
+    pub fn scan_headers(&self, headers: &[(&str, &str)]) -> Option<CheatCanaryHit> {
+        self.scan_headers_iter(headers.iter().copied())
+    }
+
+    /// Scans a streaming response `chunk` while maintaining a bounded sliding `tail` buffer across
+    /// chunk boundaries so canaries split across SSE / Streamable-HTTP frames are always detected
+    /// without stalling or copying large payloads.
+    #[must_use]
+    pub fn scan_chunk_with_overlap(
+        &self,
+        tail: &mut Vec<u8>,
+        chunk: &[u8],
+        surface: CanarySurface,
+    ) -> Option<CheatCanaryHit> {
+        if chunk.is_empty() || self.canary_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let index = self.index.load();
+        if index.canaries.is_empty() || index.max_needle_len == 0 {
+            tail.clear();
+            return None;
+        }
+
+        let raw_overlap = index.max_needle_len.saturating_sub(1);
+        let pct_overlap = index.max_pct_overlap();
+        let chunk_head_has_pct = chunk[..chunk.len().min(pct_overlap)].contains(&b'%');
+        let bridge_overlap = if tail.contains(&b'%') || chunk_head_has_pct {
+            pct_overlap
+        } else {
+            raw_overlap
+        };
+
+        let mut hit: Option<CheatCanaryHit> = None;
+
+        if chunk.len() <= bridge_overlap {
+            tail.extend_from_slice(chunk);
+            if let Some(canary) = index.scan_bytes(tail) {
+                hit = Some(CheatCanaryHit {
+                    canary: canary.as_ref().clone(),
+                    surface,
+                    location: None,
+                });
+            }
+            trim_tail_in_place(tail, raw_overlap, pct_overlap);
+        } else {
+            if !tail.is_empty() {
+                let bridge_take = chunk.len().min(bridge_overlap);
+                tail.extend_from_slice(&chunk[..bridge_take]);
+                if let Some(canary) = index.scan_bytes(tail) {
+                    hit = Some(CheatCanaryHit {
+                        canary: canary.as_ref().clone(),
+                        surface,
+                        location: None,
+                    });
+                }
+            }
+            if hit.is_none() {
+                if let Some(canary) = index.scan_bytes(chunk) {
+                    hit = Some(CheatCanaryHit {
+                        canary: canary.as_ref().clone(),
+                        surface,
+                        location: None,
+                    });
+                }
+            }
+            let keep_pct_window = chunk.len().min(pct_overlap);
+            let keep =
+                if keep_pct_window > 0 && chunk[chunk.len() - keep_pct_window..].contains(&b'%') {
+                    keep_pct_window
+                } else {
+                    chunk.len().min(raw_overlap)
+                };
+            tail.clear();
+            tail.extend_from_slice(&chunk[chunk.len() - keep..]);
+        }
+
+        hit
+    }
+
     /// Iteratively scans structured JSON tool arguments or MCP responses for any planted canary.
     ///
     /// Uses an explicit heap stack (never call-stack recursion) and constructs path strings lazily
-    /// only on an actual hit, preventing stack-overflow and quadratic-allocation `DoS` on deeply nested JSON.
+    /// only on an actual hit, preventing stack-overflow and quadratic-allocation `DoS` on deeply
+    /// nested JSON (wait-free).
     #[must_use]
     pub fn scan_json(&self, value: &Value, surface: CanarySurface) -> Option<CheatCanaryHit> {
-        let guard = self.index.read();
-        scan_json_iterative(&guard, value, surface)
+        if self.canary_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let index = self.index.load();
+        if index.canaries.is_empty() {
+            return None;
+        }
+        scan_json_iterative(&index, value, surface)
     }
 
     /// Executes immediate dual enforcement for a detected [`CheatCanaryHit`]:
@@ -916,7 +1469,7 @@ fn scan_json_iterative(
             JsonWork::CheckKey(key) => {
                 if let Some(canary) = index.scan_bytes(key.as_bytes()) {
                     return Some(CheatCanaryHit {
-                        canary: canary.clone(),
+                        canary: canary.as_ref().clone(),
                         surface,
                         location: format_json_path(&path),
                     });
@@ -926,7 +1479,7 @@ fn scan_json_iterative(
                 Value::String(s) => {
                     if let Some(canary) = index.scan_bytes(s.as_bytes()) {
                         return Some(CheatCanaryHit {
-                            canary: canary.clone(),
+                            canary: canary.as_ref().clone(),
                             surface,
                             location: format_json_path(&path),
                         });
@@ -940,13 +1493,9 @@ fn scan_json_iterative(
                     }
                 }
                 Value::Object(map) => {
-                    let mut keys: Vec<&String> = map.keys().collect();
-                    keys.sort();
-                    for key in keys.into_iter().rev() {
+                    for (key, v) in map.iter().rev() {
                         work.push(JsonWork::PopSegment);
-                        if let Some(v) = map.get(key) {
-                            work.push(JsonWork::Visit(v));
-                        }
+                        work.push(JsonWork::Visit(v));
                         work.push(JsonWork::CheckKey(key.as_str()));
                         work.push(JsonWork::PushSegment(PathSegment::Key(key.as_str())));
                     }

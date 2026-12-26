@@ -44,9 +44,61 @@ pub fn canonicalize_jcs<T: Serialize>(value: &T) -> Result<String, JcsError> {
 /// [`JcsError::UnsupportedNumber`] if a JSON number cannot be converted to `i64`/`u64`/`f64`,
 /// or [`JcsError::MaxDepthExceeded`] if container nesting exceeds [`MAX_JCS_DEPTH`].
 pub fn canonicalize_jcs_value(val: &Value) -> Result<String, JcsError> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_jcs_value(val, 0, &mut out)?;
     Ok(out)
+}
+
+/// Appends the canonical RFC 8785 JCS encoding of `val` directly into `out`.
+///
+/// Reuses the caller's buffer to avoid intermediate allocations on hot signing paths.
+///
+/// # Errors
+/// Returns [`JcsError::NonFiniteNumber`], [`JcsError::UnsupportedNumber`], or
+/// [`JcsError::MaxDepthExceeded`] if `val` violates RFC 8785 constraints.
+pub fn write_jcs_value_into(val: &Value, out: &mut String) -> Result<(), JcsError> {
+    write_jcs_value(val, 0, out)
+}
+
+/// Appends `s` encoded as an RFC 8785 JCS JSON string literal (including surrounding quotes)
+/// directly into `out`.
+pub fn write_jcs_string_into(s: &str, out: &mut String) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut run_start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if run_start < i {
+                out.push_str(&s[run_start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                0x08 => out.push_str("\\b"),
+                0x0C => out.push_str("\\f"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                ctrl => {
+                    let _ = write!(out, "\\u{:04x}", u32::from(ctrl));
+                }
+            }
+            run_start = i + 1;
+        }
+    }
+    if run_start < bytes.len() {
+        out.push_str(&s[run_start..]);
+    }
+    out.push('"');
+}
+
+#[inline]
+fn cmp_utf16_code_units(a: &str, b: &str) -> core::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.as_bytes().cmp(b.as_bytes())
+    } else {
+        a.encode_utf16().cmp(b.encode_utf16())
+    }
 }
 
 /// Strictly converts any `Serialize` value into a `serde_json::Value` while enforcing
@@ -58,23 +110,7 @@ pub(crate) fn to_jcs_value<T: Serialize>(value: &T) -> Result<Value, JcsError> {
 }
 
 fn write_jcs_string(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    write_jcs_string_into(s, out);
 }
 
 fn write_jcs_value(val: &Value, depth: usize, out: &mut String) -> Result<(), JcsError> {
@@ -127,7 +163,7 @@ fn write_jcs_value(val: &Value, depth: usize, out: &mut String) -> Result<(), Jc
             out.push('{');
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             // RFC 8785 §3.2.3: sort object property names by UTF-16 code units.
-            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
             for (idx, (k, v)) in entries.into_iter().enumerate() {
                 if idx > 0 {
                     out.push(',');

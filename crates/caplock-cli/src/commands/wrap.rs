@@ -1,13 +1,16 @@
 //! `caplock wrap` — Live cross-OS L7 HTTP/MCP/LLM reverse proxy & UDS `KillSignal/v1` listener.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use caplock_epoch::CanaryKind;
-use caplock_proxy::{CaplockProxy, ProxyConfig, ProxyMode, ProxyState, SpendLimit};
+use caplock_proxy::{
+    parse_and_compile_policy_toml, CaplockProxy, ProxyConfig, ProxyMode, ProxyState, SpendLimit,
+};
 use caplock_token::SpiffeId;
-use intentseal_verify::ed25519_verifying_key_from_seed;
+use intentseal_verify::{ed25519_verifying_key_from_seed, IntentSealV1};
 use rand::rngs::OsRng;
 use rand::RngCore as _;
 use serde::Serialize;
@@ -47,18 +50,58 @@ struct WrapStartupInfo {
     default_agent_checksum: Option<String>,
     canaries: Vec<CanaryStartupEntry>,
     local_heartbeat_enabled: bool,
+    policy_path: Option<String>,
+    policy_digest: Option<String>,
+    reload_endpoint_enabled: bool,
 }
 
 /// Runs the live `CaplockProxy` HTTP/MCP/LLM reverse proxy and optional UDS control plane.
 ///
 /// # Errors
-/// Returns an error if arguments, keys, trust bundle, TCP listener, or UDS socket fail.
+/// Returns an error if arguments, keys, policy, trust bundle, TCP listener, or UDS socket fail.
 #[allow(clippy::too_many_lines)]
 pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
+    // Load & pre-validate optional declarative `caplock.toml` policy up front (fail-closed!).
+    let initial_policy = if let Some(ref policy_path) = args.policy {
+        let raw_toml = std::fs::read_to_string(policy_path)
+            .with_context(|| format!("failed reading --policy file `{}`", policy_path.display()))?;
+        let compiled = parse_and_compile_policy_toml(&raw_toml)
+            .map_err(|e| anyhow!("invalid --policy `{}`: {e}", policy_path.display()))?;
+        let initial_seal = match args.policy_seal {
+            Some(ref seal_path) => {
+                let raw_seal = std::fs::read_to_string(seal_path).with_context(|| {
+                    format!(
+                        "failed reading --policy-seal file `{}`",
+                        seal_path.display()
+                    )
+                })?;
+                let parsed: IntentSealV1 = serde_json::from_str(&raw_seal).with_context(|| {
+                    format!("invalid IntentSeal/v1 JSON in `{}`", seal_path.display())
+                })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        Some((raw_toml, compiled, initial_seal))
+    } else {
+        if args.policy_seal.is_some() {
+            bail!("--policy-seal was supplied without --policy <path>");
+        }
+        None
+    };
+
+    let policy_has_upstream = initial_policy.as_ref().is_some_and(|(_, c, _)| {
+        c.upstream_targets.as_ref().is_some_and(|u| {
+            u.mcp_upstream.is_some() || u.llm_upstream.is_some() || u.api_upstream.is_some()
+        })
+    });
+
     let mode = if args.observe {
         ProxyMode::Observe
     } else if args.enforce {
         ProxyMode::Enforce
+    } else if let Some(m) = initial_policy.as_ref().and_then(|(_, c, _)| c.mode) {
+        m
     } else if let Ok(raw_mode) = std::env::var("CAPLOCK_MODE") {
         let trimmed = raw_mode.trim();
         if trimmed.eq_ignore_ascii_case("observe") {
@@ -72,8 +115,8 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         ProxyMode::Enforce
     };
 
-    if args.upstream.is_none() && args.llm_upstream.is_none() {
-        bail!("at least one of --upstream <url> or --llm-upstream <url> must be provided");
+    if args.upstream.is_none() && args.llm_upstream.is_none() && !policy_has_upstream {
+        bail!("at least one of --upstream <url>, --llm-upstream <url>, or --policy <caplock.toml> with [upstreams] must be provided");
     }
     if let Some(ref upstream) = args.upstream {
         validate_upstream_url("--upstream", upstream)?;
@@ -81,13 +124,22 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
     if let Some(ref llm_url) = args.llm_upstream {
         validate_upstream_url("--llm-upstream", llm_url)?;
     }
-    let _ = SpiffeId::parse(&args.proxy_spiffe_id)
-        .map_err(|e| anyhow!("invalid --proxy-spiffe-id `{}`: {e}", args.proxy_spiffe_id))?;
-    if !(1..=64).contains(&args.kill_prefix_bits) {
-        bail!(
-            "--kill-prefix-bits must be in 1..=64, got {}",
-            args.kill_prefix_bits
-        );
+    let effective_spiffe = initial_policy
+        .as_ref()
+        .and_then(|(_, c, _)| c.proxy_spiffe_id.clone())
+        .unwrap_or_else(|| args.proxy_spiffe_id.clone());
+    let _ = SpiffeId::parse(&effective_spiffe)
+        .map_err(|e| anyhow!("invalid proxy SPIFFE ID `{effective_spiffe}`: {e}"))?;
+    let effective_tenant_id = initial_policy
+        .as_ref()
+        .and_then(|(_, c, _)| c.tenant_id)
+        .unwrap_or(args.tenant_id);
+    let effective_kill_bits = initial_policy
+        .as_ref()
+        .and_then(|(_, c, _)| c.kill_prefix_bits)
+        .unwrap_or(args.kill_prefix_bits);
+    if !(1..=64).contains(&effective_kill_bits) {
+        bail!("--kill-prefix-bits must be in 1..=64, got {effective_kill_bits}");
     }
     if args.bundle.is_none() && args.bundle_pubkey.is_some() {
         bail!("--bundle-pubkey was supplied without --bundle <path>");
@@ -140,11 +192,22 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         bulkhead_pubkey,
     )
     .with_mode(mode)
-    .with_proxy_spiffe_id(args.proxy_spiffe_id.clone())
-    .with_tenant_id(args.tenant_id)
+    .with_proxy_spiffe_id(effective_spiffe)
+    .with_tenant_id(effective_tenant_id)
     .with_default_spend_limit(spend_limit)
-    .with_kill_signal_prefix_bit_len(args.kill_prefix_bits)
-    .with_bootstrap_local_heartbeat(!args.disable_local_heartbeat);
+    .with_kill_signal_prefix_bit_len(effective_kill_bits)
+    .with_bootstrap_local_heartbeat(!args.disable_local_heartbeat)
+    .with_reload_endpoint(args.enable_reload_endpoint);
+
+    if let Some(ref pubkey_spec) = args.policy_seal_pubkey {
+        let pk = load_pubkey_32(pubkey_spec).context("invalid --policy-seal-pubkey")?;
+        config = config
+            .with_reload_seal_pubkey(pk)
+            .with_require_signed_reload(true);
+    }
+    if let Some(ref admin_tok) = args.reload_admin_token {
+        config = config.with_reload_admin_token(admin_tok.clone());
+    }
 
     if let Some(ref upstream) = args.upstream {
         config = config
@@ -189,6 +252,15 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
     }
 
     let state = ProxyState::new(config).map_err(|e| anyhow::anyhow!("proxy init failed: {e}"))?;
+
+    // Apply declarative `caplock.toml` policy atomically (including optional IntentSeal/v1 check).
+    let mut active_policy_digest = None;
+    if let Some((raw_toml, _compiled, initial_seal)) = initial_policy {
+        let summary = state
+            .apply_policy_toml(&raw_toml, initial_seal.as_ref(), Some(state.now_unix_sec()))
+            .map_err(|e| anyhow!("failed applying initial --policy: {e}"))?;
+        active_policy_digest = Some(summary.policy_digest);
+    }
 
     // Populate optional vaulted LLM keys from flag or standard provider env vars.
     if let Some(ref llm_key) = args.llm_api_key {
@@ -278,16 +350,17 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         }))
     };
 
+    let active_upstreams = state.active_upstreams();
     let lineage_fp = hex::encode(&Sha256::digest(lineage_key)[..8]);
     let startup = WrapStartupInfo {
         status: "listening",
-        mode: mode.as_str().to_string(),
+        mode: state.active_mode().as_str().to_string(),
         listen: running.local_addr().to_string(),
         proxy_spiffe_id: state.config.proxy_spiffe_id.clone(),
         tenant_id: state.config.tenant_id,
-        mcp_upstream: state.config.upstream_targets.mcp_upstream.clone(),
-        api_upstream: state.config.upstream_targets.api_upstream.clone(),
-        llm_upstream: state.config.upstream_targets.llm_upstream.clone(),
+        mcp_upstream: active_upstreams.mcp_upstream.clone(),
+        api_upstream: active_upstreams.api_upstream.clone(),
+        llm_upstream: active_upstreams.llm_upstream.clone(),
         control_sock: running.control_sock_path().map(|p| p.display().to_string()),
         bulkhead_sock: state
             .config
@@ -304,6 +377,9 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         default_agent_checksum,
         canaries: planted_canaries,
         local_heartbeat_enabled: !args.disable_local_heartbeat,
+        policy_path: args.policy.as_ref().map(|p| p.display().to_string()),
+        policy_digest: active_policy_digest,
+        reload_endpoint_enabled: args.enable_reload_endpoint,
     };
 
     if theme.json {
@@ -359,7 +435,7 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         }
     }
 
-    wait_for_shutdown_signal().await;
+    wait_for_shutdown_or_sighup(Arc::clone(&state), args.policy, args.policy_seal, theme).await;
 
     let _ = hb_stop_tx.send(true);
     if let Some(task) = hb_task {
@@ -393,27 +469,110 @@ fn validate_upstream_url(flag: &str, raw: &str) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        let term = async {
-            if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-                sigterm.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
+#[cfg(unix)]
+async fn wait_for_shutdown_or_sighup(
+    state: Arc<ProxyState>,
+    policy_path: Option<PathBuf>,
+    policy_seal_path: Option<PathBuf>,
+    theme: Theme,
+) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sighup = signal(SignalKind::hangup()).ok();
+
+    loop {
         tokio::select! {
-            () = ctrl_c => {}
-            () = term => {}
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            () = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                break;
+            }
+            () = async {
+                if let Some(ref mut s) = sighup {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Some(ref path) = policy_path {
+                    reload_policy_from_disk(&state, path, policy_seal_path.as_deref(), theme);
+                }
+            }
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(unix)]
+fn reload_policy_from_disk(
+    state: &ProxyState,
+    policy_path: &std::path::Path,
+    seal_path: Option<&std::path::Path>,
+    theme: Theme,
+) {
+    let raw_toml = match std::fs::read_to_string(policy_path) {
+        Ok(s) => s,
+        Err(err) => {
+            if !theme.json {
+                theme.warn_line(
+                    "RELOAD",
+                    &format!("SIGHUP failed reading `{}`: {err}", policy_path.display()),
+                );
+            }
+            return;
+        }
+    };
+    let seal = if let Some(sp) = seal_path {
+        if let Some(parsed) = std::fs::read_to_string(sp)
+            .ok()
+            .and_then(|s| serde_json::from_str::<IntentSealV1>(&s).ok())
+        {
+            Some(parsed)
+        } else {
+            if !theme.json {
+                theme.warn_line(
+                    "RELOAD",
+                    &format!("SIGHUP failed reading/parsing seal `{}`", sp.display()),
+                );
+            }
+            return;
+        }
+    } else {
+        None
+    };
+
+    match state.apply_policy_toml(&raw_toml, seal.as_ref(), Some(state.now_unix_sec())) {
+        Ok(summary) => {
+            if !theme.json {
+                theme.pass(&format!(
+                    "SIGHUP live policy hot-reload succeeded (epoch={}, digest={})",
+                    summary.reload_epoch, summary.policy_digest
+                ));
+            }
+        }
+        Err(err) => {
+            if !theme.json {
+                theme.block(
+                    "RELOAD",
+                    &format!("SIGHUP policy reload rejected (live state preserved): {err}"),
+                );
+            }
+        }
     }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_or_sighup(
+    _state: Arc<ProxyState>,
+    _policy_path: Option<PathBuf>,
+    _policy_seal_path: Option<PathBuf>,
+    _theme: Theme,
+) {
+    let _ = tokio::signal::ctrl_c().await;
 }

@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -22,11 +22,11 @@ categories = ["cryptography", "network-programming", "authentication"]
 
 [workspace.dependencies]
 # Internal workspace crates
-intentseal-verify = { path = "crates/intentseal-verify", version = "0.1.0" }
-caplock-token = { path = "crates/caplock-token", version = "0.1.0" }
-caplock-taint = { path = "crates/caplock-taint", version = "0.1.0" }
-caplock-epoch = { path = "crates/caplock-epoch", version = "0.1.0" }
-caplock-proxy = { path = "crates/caplock-proxy", version = "0.1.0" }
+intentseal-verify = { path = "crates/intentseal-verify", version = "0.2.0" }
+caplock-token = { path = "crates/caplock-token", version = "0.2.0" }
+caplock-taint = { path = "crates/caplock-taint", version = "0.2.0" }
+caplock-epoch = { path = "crates/caplock-epoch", version = "0.2.0" }
+caplock-proxy = { path = "crates/caplock-proxy", version = "0.2.0" }
 
 # Core serialization & RFC 8785 JCS
 serde = { version = "1.0", features = ["derive"] }
@@ -57,6 +57,7 @@ hex = "0.4"
 base64 = "0.22"
 
 # Identifiers, time & data structures
+arc-swap = "1"
 uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 bitflags = "2"
 parking_lot = "0.12"
@@ -70,12 +71,14 @@ axum = "0.8"
 hyper = { version = "1.6", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util", "timeout", "limit"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
+proptest = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

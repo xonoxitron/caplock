@@ -8,7 +8,11 @@
 //!   `10,000 ms` (`10 s`).
 //! - [`LeaseTier::Tier2`] (Read-only public/non-sensitive): configurable grace window (`<= 60,000 ms`).
 
-use parking_lot::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::epoch_tree::{EpochRevocationFrameV1, DEFAULT_HEARTBEAT_FUTURE_SKEW_MS};
@@ -150,18 +154,19 @@ pub struct LeaseSnapshot {
     pub policy: CapLeasePolicy,
 }
 
-#[derive(Debug, Default)]
-struct LeaseState {
-    last_heartbeat_ms: Option<u64>,
-    last_tenant_epoch: u32,
-    heartbeats_accepted: u64,
-}
-
-/// Thread-safe Tiered CAP Lease Enforcer protecting proxy operations during control-plane partitions.
+/// Lock-free Tiered CAP Lease Enforcer protecting proxy operations during control-plane partitions.
+///
+/// Read operations (`check_lease`, `last_heartbeat_ms`, `heartbeat_age_ms`, `policy`, `snapshot`)
+/// are 100% wait-free using `Acquire`/`Release` atomics and [`ArcSwap`]. Rare heartbeat ingestion
+/// is serialized via an internal write mutex.
 #[derive(Debug)]
 pub struct CapLeaseEnforcer {
-    policy: CapLeasePolicy,
-    state: RwLock<LeaseState>,
+    policy: ArcSwap<CapLeasePolicy>,
+    has_heartbeat: AtomicBool,
+    last_heartbeat_ms: AtomicU64,
+    last_tenant_epoch: AtomicU32,
+    heartbeats_accepted: AtomicU64,
+    write_gate: Mutex<()>,
 }
 
 impl Default for CapLeaseEnforcer {
@@ -181,26 +186,42 @@ impl CapLeaseEnforcer {
     #[must_use]
     pub fn with_policy(policy: CapLeasePolicy) -> Self {
         Self {
-            policy,
-            state: RwLock::new(LeaseState::default()),
+            policy: ArcSwap::from_pointee(policy),
+            has_heartbeat: AtomicBool::new(false),
+            last_heartbeat_ms: AtomicU64::new(0),
+            last_tenant_epoch: AtomicU32::new(0),
+            heartbeats_accepted: AtomicU64::new(0),
+            write_gate: Mutex::new(()),
         }
     }
 
-    /// Returns the active [`CapLeasePolicy`].
+    /// Returns the active [`CapLeasePolicy`] via wait-free [`ArcSwap`] load.
     #[must_use]
-    pub const fn policy(&self) -> CapLeasePolicy {
-        self.policy
+    pub fn policy(&self) -> CapLeasePolicy {
+        **self.policy.load()
+    }
+
+    /// Atomically replaces the active [`CapLeasePolicy`] (e.g., on `caplock.toml` hot-reload).
+    pub fn set_policy(&self, policy: CapLeasePolicy) {
+        self.policy.store(Arc::new(policy));
     }
 
     /// Records a verified Epoch-Tree heartbeat timestamp monotonically (older replays are ignored).
     pub fn record_heartbeat_ms(&self, heartbeat_ts_ms: u64) {
-        let mut guard = self.state.write();
-        let should_advance = guard
-            .last_heartbeat_ms
-            .is_none_or(|prev| heartbeat_ts_ms >= prev);
-        if should_advance {
-            guard.last_heartbeat_ms = Some(heartbeat_ts_ms);
-            guard.heartbeats_accepted = guard.heartbeats_accepted.saturating_add(1);
+        let _guard = self.write_gate.lock();
+        let has = self.has_heartbeat.load(Ordering::Relaxed);
+        let prev = self.last_heartbeat_ms.load(Ordering::Relaxed);
+        if !has || heartbeat_ts_ms >= prev {
+            self.last_heartbeat_ms
+                .store(heartbeat_ts_ms, Ordering::Release);
+            let accepted = self
+                .heartbeats_accepted
+                .load(Ordering::Relaxed)
+                .saturating_add(1);
+            self.heartbeats_accepted.store(accepted, Ordering::Release);
+            if !has {
+                self.has_heartbeat.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -249,26 +270,34 @@ impl CapLeaseEnforcer {
             });
         }
         let effective_hb = heartbeat_ts_ms.min(now_ms);
-        let mut guard = self.state.write();
-        let should_advance = guard
-            .last_heartbeat_ms
-            .is_none_or(|prev| effective_hb >= prev);
-        if should_advance {
-            guard.last_heartbeat_ms = Some(effective_hb);
-            guard.heartbeats_accepted = guard.heartbeats_accepted.saturating_add(1);
+        let _guard = self.write_gate.lock();
+        let has = self.has_heartbeat.load(Ordering::Relaxed);
+        let mut last_hb = self.last_heartbeat_ms.load(Ordering::Relaxed);
+        let mut accepted = self.heartbeats_accepted.load(Ordering::Relaxed);
+        let mut last_epoch = self.last_tenant_epoch.load(Ordering::Relaxed);
+
+        if !has || effective_hb >= last_hb {
+            last_hb = effective_hb;
+            accepted = accepted.saturating_add(1);
+            self.last_heartbeat_ms.store(last_hb, Ordering::Release);
+            self.heartbeats_accepted.store(accepted, Ordering::Release);
         }
-        if tenant_epoch > guard.last_tenant_epoch {
-            guard.last_tenant_epoch = tenant_epoch;
+        if tenant_epoch > last_epoch {
+            last_epoch = tenant_epoch;
+            self.last_tenant_epoch.store(last_epoch, Ordering::Release);
+        }
+        if !has {
+            self.has_heartbeat.store(true, Ordering::Release);
         }
         Ok(LeaseSnapshot {
-            last_heartbeat_ms: guard.last_heartbeat_ms,
-            last_tenant_epoch: guard.last_tenant_epoch,
-            heartbeats_accepted: guard.heartbeats_accepted,
-            policy: self.policy,
+            last_heartbeat_ms: Some(last_hb),
+            last_tenant_epoch: last_epoch,
+            heartbeats_accepted: accepted,
+            policy: **self.policy.load(),
         })
     }
 
-    /// Enforces the Tiered CAP Lease Policy for `tier` at wall-clock time `now_ms`.
+    /// Enforces the Tiered CAP Lease Policy for `tier` at wall-clock time `now_ms` (100% lock-free).
     ///
     /// - `Tier0`: fails closed when heartbeat age `> tier0_max_stale_ms` (`2,000 ms`).
     /// - `Tier1`: fails closed when heartbeat age `> tier1_max_stale_ms` (`10,000 ms`).
@@ -280,13 +309,14 @@ impl CapLeaseEnforcer {
     ///
     /// # Errors
     /// Returns [`EpochError::NoHeartbeatReceived`] or [`EpochError::LeaseExpired`].
+    #[inline]
     pub fn check_lease(&self, tier: LeaseTier, now_ms: u64) -> Result<LeaseGrant, EpochError> {
-        let last_hb = self
-            .state
-            .read()
-            .last_heartbeat_ms
-            .ok_or(EpochError::NoHeartbeatReceived { tier })?;
-        let max_stale_ms = self.policy.max_stale_ms(tier);
+        if !self.has_heartbeat.load(Ordering::Acquire) {
+            return Err(EpochError::NoHeartbeatReceived { tier });
+        }
+        let last_hb = self.last_heartbeat_ms.load(Ordering::Acquire);
+        let policy = self.policy.load();
+        let max_stale_ms = policy.max_stale_ms(tier);
         let Some(age_ms) = now_ms.checked_sub(last_hb) else {
             return Err(EpochError::LeaseExpired {
                 tier,
@@ -307,36 +337,41 @@ impl CapLeaseEnforcer {
             heartbeat_age_ms: age_ms,
             max_stale_ms,
             remaining_ms: max_stale_ms.saturating_sub(age_ms),
-            partition_degraded: age_ms > self.policy.tier0_max_stale_ms,
+            partition_degraded: age_ms > policy.tier0_max_stale_ms,
         })
     }
 
-    /// Returns the last recorded heartbeat timestamp in Unix milliseconds, if any.
+    /// Returns the last recorded heartbeat timestamp in Unix milliseconds, if any (wait-free).
+    #[inline]
     #[must_use]
     pub fn last_heartbeat_ms(&self) -> Option<u64> {
-        self.state.read().last_heartbeat_ms
+        if !self.has_heartbeat.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.last_heartbeat_ms.load(Ordering::Acquire))
     }
 
-    /// Computes current heartbeat age in milliseconds against `now_ms`, if a heartbeat exists.
+    /// Computes current heartbeat age in milliseconds against `now_ms`, if a heartbeat exists
+    /// (wait-free; suitable for Prometheus `caplock_lease_age_ms`).
     ///
     /// Returns `Some(u64::MAX)` if `now_ms < last_heartbeat_ms` (clock moved backwards).
+    #[inline]
     #[must_use]
     pub fn heartbeat_age_ms(&self, now_ms: u64) -> Option<u64> {
-        self.state
-            .read()
-            .last_heartbeat_ms
+        self.last_heartbeat_ms()
             .map(|hb| now_ms.checked_sub(hb).unwrap_or(u64::MAX))
     }
 
-    /// Returns a point-in-time [`LeaseSnapshot`] of the enforcer state.
+    /// Returns a point-in-time [`LeaseSnapshot`] of the enforcer state (wait-free).
     #[must_use]
     pub fn snapshot(&self) -> LeaseSnapshot {
-        let guard = self.state.read();
+        let has = self.has_heartbeat.load(Ordering::Acquire);
+        let last_heartbeat_ms = has.then(|| self.last_heartbeat_ms.load(Ordering::Acquire));
         LeaseSnapshot {
-            last_heartbeat_ms: guard.last_heartbeat_ms,
-            last_tenant_epoch: guard.last_tenant_epoch,
-            heartbeats_accepted: guard.heartbeats_accepted,
-            policy: self.policy,
+            last_heartbeat_ms,
+            last_tenant_epoch: self.last_tenant_epoch.load(Ordering::Acquire),
+            heartbeats_accepted: self.heartbeats_accepted.load(Ordering::Acquire),
+            policy: **self.policy.load(),
         }
     }
 }

@@ -4,14 +4,54 @@
 //! 64-bit `epoch_prefix` lineage, intersecting proxy limits with each `CapToken`'s monotonic
 //! `MaxSpendMicroUsd` caveat.
 
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use caplock_epoch::format_epoch_prefix;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProxyError;
+
+/// Fast multiplicative `u64` hasher for internal `epoch_prefix` `DashMap` shards.
+#[derive(Debug, Default, Clone, Copy)]
+struct U64FxBuildHasher;
+
+struct U64FxHasher(u64);
+
+impl Hasher for U64FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.rotate_left(5) ^ u64::from(b);
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+impl BuildHasher for U64FxBuildHasher {
+    type Hasher = U64FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        U64FxHasher(0)
+    }
+}
 
 /// One US dollar expressed in integer micro-USD (`1 USD = 1_000_000 micro-USD`).
 pub const MICROUSD_PER_USD: u64 = 1_000_000;
@@ -202,13 +242,16 @@ impl LineageAccount {
 /// unbounded memory growth on long-running proxies.
 #[derive(Debug)]
 pub struct SpendLedger {
-    default_limit: SpendLimit,
+    default_limit: ArcSwap<SpendLimit>,
     default_pricing: ModelPricing,
     max_lineages: usize,
     model_pricing: DashMap<String, ModelPricing>,
-    accounts: DashMap<u64, Arc<Mutex<LineageAccount>>>,
-    mandate_accounts: DashMap<u64, Arc<Mutex<LineageAccount>>>,
+    accounts: DashMap<u64, Arc<Mutex<LineageAccount>>, U64FxBuildHasher>,
+    mandate_accounts: DashMap<u64, Arc<Mutex<LineageAccount>>, U64FxBuildHasher>,
     capacity_gate: Mutex<()>,
+    global_spend_microusd: AtomicU64,
+    global_tokens_used: AtomicU64,
+    global_requests: AtomicU64,
 }
 
 impl Default for SpendLedger {
@@ -229,13 +272,16 @@ impl SpendLedger {
     #[must_use]
     pub fn with_max_lineages(default_limit: SpendLimit, max_lineages: usize) -> Self {
         let ledger = Self {
-            default_limit,
+            default_limit: ArcSwap::from_pointee(default_limit),
             default_pricing: ModelPricing::default(),
             max_lineages: max_lineages.max(1),
             model_pricing: DashMap::new(),
-            accounts: DashMap::new(),
-            mandate_accounts: DashMap::new(),
+            accounts: DashMap::with_hasher(U64FxBuildHasher),
+            mandate_accounts: DashMap::with_hasher(U64FxBuildHasher),
             capacity_gate: Mutex::new(()),
+            global_spend_microusd: AtomicU64::new(0),
+            global_tokens_used: AtomicU64::new(0),
+            global_requests: AtomicU64::new(0),
         };
         // Seed common model price schedules (micro-USD per 1,000 tokens).
         ledger.set_model_pricing(
@@ -271,8 +317,25 @@ impl SpendLedger {
 
     /// Returns the default lineage [`SpendLimit`].
     #[must_use]
-    pub const fn default_limit(&self) -> SpendLimit {
-        self.default_limit
+    pub fn default_limit(&self) -> SpendLimit {
+        **self.default_limit.load()
+    }
+
+    /// Atomically updates the default lineage [`SpendLimit`] (used by live `caplock.toml` hot-reload).
+    pub fn set_default_limit(&self, limit: SpendLimit) {
+        self.default_limit.store(Arc::new(limit));
+    }
+
+    /// Returns the lock-free O(1) global total LLM tokens tracked across all lineages.
+    #[must_use]
+    pub fn total_tokens_used(&self) -> u64 {
+        self.global_tokens_used.load(Ordering::Relaxed)
+    }
+
+    /// Returns the lock-free O(1) global total LLM requests tracked across all lineages.
+    #[must_use]
+    pub fn total_requests(&self) -> u64 {
+        self.global_requests.load(Ordering::Relaxed)
     }
 
     /// Registers or updates deterministic token pricing for `model_name`.
@@ -310,6 +373,7 @@ impl SpendLedger {
         estimated_tokens: u64,
         cap_token_max_microusd: Option<u64>,
     ) -> Result<SpendReservation, ProxyError> {
+        let default_limit = self.default_limit();
         let mandate_root = epoch_prefix & MANDATE_ROOT_MASK;
 
         // Pre-validate brand-new mandate roots against default_limit BEFORE inserting so rejected
@@ -319,12 +383,12 @@ impl SpendLedger {
                 existing
             } else {
                 let preview_limit = cap_token_max_microusd
-                    .map_or(self.default_limit.max_spend_microusd, |c| {
-                        c.min(self.default_limit.max_spend_microusd)
+                    .map_or(default_limit.max_spend_microusd, |c| {
+                        c.min(default_limit.max_spend_microusd)
                     });
                 check_account_bounds(
                     &LineageAccount::new(),
-                    self.default_limit,
+                    default_limit,
                     preview_limit,
                     epoch_prefix,
                     estimated_microusd,
@@ -338,7 +402,7 @@ impl SpendLedger {
         // Strict lock order (mandate_guard -> capacity_gate / child_guard -> DashMap shard leaf)
         // eliminates all deadlock cycles.
         let mut mandate_guard = mandate_bucket.lock();
-        let mandate_limit = mandate_guard.custom_limit.unwrap_or(self.default_limit);
+        let mandate_limit = mandate_guard.custom_limit.unwrap_or(default_limit);
         let mandate_effective_limit = cap_token_max_microusd
             .map_or(mandate_limit.max_spend_microusd, |c| {
                 c.min(mandate_limit.max_spend_microusd)
@@ -355,7 +419,7 @@ impl SpendLedger {
         let child_bucket = self.get_or_insert_bucket(&self.accounts, epoch_prefix)?;
         let mut child_guard = child_bucket.lock();
 
-        let child_limit = child_guard.custom_limit.unwrap_or(self.default_limit);
+        let child_limit = child_guard.custom_limit.unwrap_or(default_limit);
         let effective_limit = mandate_effective_limit.min(child_limit.max_spend_microusd);
 
         check_account_bounds(
@@ -381,11 +445,21 @@ impl SpendLedger {
         mandate_guard.tokens_used = mandate_guard.tokens_used.saturating_add(estimated_tokens);
         mandate_guard.requests_count = mandate_guard.requests_count.saturating_add(1);
 
-        child_guard.spent_microusd = child_guard
-            .spent_microusd
-            .saturating_add(estimated_microusd);
-        child_guard.tokens_used = child_guard.tokens_used.saturating_add(estimated_tokens);
+        let prev_child_spend = child_guard.spent_microusd;
+        let prev_child_tokens = child_guard.tokens_used;
+        child_guard.spent_microusd = prev_child_spend.saturating_add(estimated_microusd);
+        child_guard.tokens_used = prev_child_tokens.saturating_add(estimated_tokens);
         child_guard.requests_count = child_guard.requests_count.saturating_add(1);
+
+        atomic_saturating_add(
+            &self.global_spend_microusd,
+            child_guard.spent_microusd.saturating_sub(prev_child_spend),
+        );
+        atomic_saturating_add(
+            &self.global_tokens_used,
+            child_guard.tokens_used.saturating_sub(prev_child_tokens),
+        );
+        self.global_requests.fetch_add(1, Ordering::Relaxed);
 
         Ok(SpendReservation {
             epoch_prefix,
@@ -431,18 +505,19 @@ impl SpendLedger {
         let (cumulative_microusd, cumulative_tokens, child_breached) = child_guard
             .as_deref_mut()
             .map_or((actual_microusd, actual_tokens, false), |g| {
-                let base = g
-                    .spent_microusd
-                    .saturating_sub(reservation.reserved_microusd);
+                let prev_spend = g.spent_microusd;
+                let prev_tokens = g.tokens_used;
+                let base = prev_spend.saturating_sub(reservation.reserved_microusd);
                 let (next_spend, overflowed) = match base.checked_add(actual_microusd) {
                     Some(v) => (v, false),
                     None => (u64::MAX, true),
                 };
                 g.spent_microusd = next_spend;
-                g.tokens_used = g
-                    .tokens_used
+                g.tokens_used = prev_tokens
                     .saturating_sub(reservation.reserved_tokens)
                     .saturating_add(actual_tokens);
+                atomic_apply_delta(&self.global_spend_microusd, prev_spend, g.spent_microusd);
+                atomic_apply_delta(&self.global_tokens_used, prev_tokens, g.tokens_used);
                 (
                     g.spent_microusd,
                     g.tokens_used,
@@ -478,13 +553,19 @@ impl SpendLedger {
             guard.requests_count = guard.requests_count.saturating_sub(1);
         }
         if let Some(guard) = child_guard.as_deref_mut() {
-            guard.spent_microusd = guard
-                .spent_microusd
-                .saturating_sub(reservation.reserved_microusd);
-            guard.tokens_used = guard
-                .tokens_used
-                .saturating_sub(reservation.reserved_tokens);
-            guard.requests_count = guard.requests_count.saturating_sub(1);
+            let prev_spend = guard.spent_microusd;
+            let prev_tokens = guard.tokens_used;
+            let prev_reqs = guard.requests_count;
+            guard.spent_microusd = prev_spend.saturating_sub(reservation.reserved_microusd);
+            guard.tokens_used = prev_tokens.saturating_sub(reservation.reserved_tokens);
+            guard.requests_count = prev_reqs.saturating_sub(1);
+            atomic_apply_delta(
+                &self.global_spend_microusd,
+                prev_spend,
+                guard.spent_microusd,
+            );
+            atomic_apply_delta(&self.global_tokens_used, prev_tokens, guard.tokens_used);
+            atomic_apply_delta(&self.global_requests, prev_reqs, guard.requests_count);
         }
     }
 
@@ -495,12 +576,13 @@ impl SpendLedger {
         let root = epoch_prefix & MANDATE_ROOT_MASK;
         let bucket = self.get_bucket(&self.mandate_accounts, root)?;
         let guard = bucket.lock();
+        let default_limit = self.default_limit();
         Some(LineageSpendSnapshot {
             epoch_prefix: format_epoch_prefix(root),
             spent_microusd: guard.spent_microusd,
             tokens_used: guard.tokens_used,
             requests_count: guard.requests_count,
-            limit: guard.custom_limit.unwrap_or(self.default_limit),
+            limit: guard.custom_limit.unwrap_or(default_limit),
         })
     }
 
@@ -509,18 +591,20 @@ impl SpendLedger {
     pub fn snapshot(&self, epoch_prefix: u64) -> Option<LineageSpendSnapshot> {
         let bucket = self.get_bucket(&self.accounts, epoch_prefix)?;
         let guard = bucket.lock();
+        let default_limit = self.default_limit();
         Some(LineageSpendSnapshot {
             epoch_prefix: format_epoch_prefix(epoch_prefix),
             spent_microusd: guard.spent_microusd,
             tokens_used: guard.tokens_used,
             requests_count: guard.requests_count,
-            limit: guard.custom_limit.unwrap_or(self.default_limit),
+            limit: guard.custom_limit.unwrap_or(default_limit),
         })
     }
 
     /// Returns snapshots for all tracked lineages sorted by `epoch_prefix`.
     #[must_use]
     pub fn all_snapshots(&self) -> Vec<LineageSpendSnapshot> {
+        let default_limit = self.default_limit();
         let entries: Vec<(u64, Arc<Mutex<LineageAccount>>)> = self
             .accounts
             .iter()
@@ -535,7 +619,7 @@ impl SpendLedger {
                     spent_microusd: guard.spent_microusd,
                     tokens_used: guard.tokens_used,
                     requests_count: guard.requests_count,
-                    limit: guard.custom_limit.unwrap_or(self.default_limit),
+                    limit: guard.custom_limit.unwrap_or(default_limit),
                 }
             })
             .collect();
@@ -543,23 +627,16 @@ impl SpendLedger {
         out
     }
 
-    /// Returns the total spend in micro-USD across all tracked lineages.
+    /// Returns the lock-free O(1) total spend in micro-USD across all tracked lineages.
     #[must_use]
     pub fn total_spend_microusd(&self) -> u64 {
-        let buckets: Vec<Arc<Mutex<LineageAccount>>> = self
-            .accounts
-            .iter()
-            .map(|e| Arc::clone(e.value()))
-            .collect();
-        buckets.into_iter().fold(0_u64, |acc, bucket| {
-            acc.saturating_add(bucket.lock().spent_microusd)
-        })
+        self.global_spend_microusd.load(Ordering::Relaxed)
     }
 
     #[allow(clippy::unused_self)]
     fn get_bucket(
         &self,
-        map: &DashMap<u64, Arc<Mutex<LineageAccount>>>,
+        map: &DashMap<u64, Arc<Mutex<LineageAccount>>, U64FxBuildHasher>,
         key: u64,
     ) -> Option<Arc<Mutex<LineageAccount>>> {
         map.get(&key).map(|existing| Arc::clone(existing.value()))
@@ -567,7 +644,7 @@ impl SpendLedger {
 
     fn get_or_insert_bucket(
         &self,
-        map: &DashMap<u64, Arc<Mutex<LineageAccount>>>,
+        map: &DashMap<u64, Arc<Mutex<LineageAccount>>, U64FxBuildHasher>,
         key: u64,
     ) -> Result<Arc<Mutex<LineageAccount>>, ProxyError> {
         if let Some(existing) = map.get(&key) {
@@ -587,6 +664,26 @@ impl SpendLedger {
         let bucket = Arc::new(Mutex::new(LineageAccount::new()));
         map.insert(key, Arc::clone(&bucket));
         Ok(bucket)
+    }
+}
+
+fn atomic_saturating_add(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_add(delta))
+    });
+}
+
+fn atomic_apply_delta(counter: &AtomicU64, prev: u64, next: u64) {
+    if next > prev {
+        atomic_saturating_add(counter, next - prev);
+    } else if prev > next {
+        let diff = prev - next;
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(diff))
+        });
     }
 }
 

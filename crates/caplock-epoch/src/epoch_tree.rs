@@ -11,13 +11,13 @@
 //! descendant lineage in `O(1)` time (bounded solely by the set of active prefix bit lengths,
 //! typically `1..=4`, accelerated via an atomic 64-bit active-level mask and Roaring Bitmaps).
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -554,13 +554,35 @@ impl BuildHasher for PrefixU64BuildHasher {
     }
 }
 
-/// Per-bitlen prefix bucket with a zero-hash inline fast path for small revocation sets (`<= 4`).
-#[derive(Debug)]
+/// Number of inline L1 hot slots stored directly inside [`EpochSnapshot`] for zero-hash fast lookup.
+const INLINE_HOT_CAP: usize = 8;
+
+/// Number of structural-sharing COW shards per [`LevelBucket`].
+const LEVEL_SHARDS: usize = 32;
+
+/// Sentinel record used to initialize unused slots of [`EpochSnapshot::inline_hot`].
+const EMPTY_REVOCATION_RECORD: RevocationRecord = RevocationRecord {
+    masked_prefix: 0,
+    prefix_bit_len: 0,
+    reason_code: RevocationReasonCode::Heartbeat,
+    revoked_at_ms: 0,
+};
+
+type PrefixShardMap = HashMap<u64, RevocationRecord, PrefixU64BuildHasher>;
+
+#[inline]
+fn level_shard_idx(key: u64) -> usize {
+    let mixed = (key ^ (key >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    usize::try_from((mixed ^ (mixed >> 32)) & 31).unwrap_or(0)
+}
+
+/// Per-bitlen prefix bucket with an inline fast path (`<= 4`) and 32-way COW structural sharing.
+#[derive(Debug, Clone)]
 struct LevelBucket {
     inline_keys: [u64; 4],
-    /// `0..=4`: all keys live in `inline_keys[..inline_len]`; `> 4`: overflowed to `records` / bitmap.
+    /// `0..=4`: all keys live in `inline_keys[..inline_len]`; `> 4`: overflowed to `shards` / bitmap.
     inline_len: usize,
-    records: HashMap<u64, RevocationRecord, PrefixU64BuildHasher>,
+    shards: [Option<Arc<PrefixShardMap>>; LEVEL_SHARDS],
 }
 
 impl LevelBucket {
@@ -568,79 +590,198 @@ impl LevelBucket {
         Self {
             inline_keys: [0_u64; 4],
             inline_len: 0,
-            records: HashMap::with_hasher(PrefixU64BuildHasher),
+            shards: std::array::from_fn(|_| None),
         }
     }
 
     fn insert(&mut self, masked_prefix: u64, record: RevocationRecord) -> bool {
-        match self.records.entry(masked_prefix) {
-            Entry::Vacant(slot) => {
-                slot.insert(record);
-                if self.inline_len < self.inline_keys.len() {
-                    self.inline_keys[self.inline_len] = masked_prefix;
-                    self.inline_len += 1;
-                } else {
-                    self.inline_len = self.inline_keys.len() + 1;
-                }
-                true
+        let s_idx = level_shard_idx(masked_prefix);
+        if let Some(shard) = &self.shards[s_idx] {
+            if shard.contains_key(&masked_prefix) {
+                return false;
             }
-            Entry::Occupied(_) => false,
         }
+        let mut next_shard = self.shards[s_idx]
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| HashMap::with_hasher(PrefixU64BuildHasher));
+        next_shard.insert(masked_prefix, record);
+        self.shards[s_idx] = Some(Arc::new(next_shard));
+        if self.inline_len < self.inline_keys.len() {
+            self.inline_keys[self.inline_len] = masked_prefix;
+            self.inline_len += 1;
+        } else {
+            self.inline_len = self.inline_keys.len() + 1;
+        }
+        true
     }
 
     #[inline]
     fn contains_key(&self, masked_prefix: u64) -> bool {
         if self.inline_len <= self.inline_keys.len() {
-            let mut i = 0;
-            while i < self.inline_len {
-                if self.inline_keys[i] == masked_prefix {
-                    return true;
-                }
-                i += 1;
+            let mut hit = false;
+            for &k in &self.inline_keys[..self.inline_len] {
+                hit |= k == masked_prefix;
             }
-            return false;
+            return hit;
         }
-        self.records.contains_key(&masked_prefix)
+        self.shards[level_shard_idx(masked_prefix)]
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&masked_prefix))
     }
 
     #[inline]
     fn get(&self, masked_prefix: u64) -> Option<&RevocationRecord> {
-        self.records.get(&masked_prefix)
+        self.shards[level_shard_idx(masked_prefix)]
+            .as_ref()
+            .and_then(|m| m.get(&masked_prefix))
+    }
+
+    fn extend_keys(&self, out: &mut Vec<u64>) {
+        for shard in self.shards.iter().flatten() {
+            out.extend(shard.keys().copied());
+        }
     }
 }
 
-#[derive(Debug)]
-struct EpochTreeInner {
-    /// Per-bitlen (`0..64` -> `bitlen 1..=64`) lazy buckets of `masked_prefix -> RevocationRecord`.
-    levels: [Option<LevelBucket>; 64],
-    /// Compressed Roaring Bitmap of revoked 16-bit top prefixes (`bitlen == 16`) for fast lookup.
-    prefix16_bitmap: RoaringBitmap,
+/// Immutable wait-free read snapshot published via [`ArcSwap`] inside [`EpochTree`].
+#[derive(Debug, Clone)]
+struct EpochSnapshot {
+    /// Bit `b - 1` is set iff at least one revocation exists at `prefix_bit_len == b` (`1..=64`).
+    active_bitlens: u64,
+    /// Inline L1 fast-path for up to 8 active prefix revocations (`(mask, masked_prefix, record)`),
+    /// kept sorted by ascending `prefix_bit_len` so the broadest ancestor always matches first.
+    inline_hot: [(u64, u64, RevocationRecord); INLINE_HOT_CAP],
+    /// `0..=8`: all prefix revocations live in `inline_hot[..len]`; `> 8`: overflowed to `levels`.
+    inline_hot_len: u8,
+    /// Structural-sharing COW buckets across bit lengths `1..=64`.
+    levels: [Option<Arc<LevelBucket>>; 64],
+    /// Compressed Roaring Bitmap of revoked 16-bit top prefixes (`bitlen == 16`).
+    prefix16_bitmap: Arc<RoaringBitmap>,
     /// Compressed Roaring Bitmap of explicitly revoked 16-bit tenant IDs (`RevokeTenant`).
-    revoked_tenants: RoaringBitmap,
-    /// Monotonic high-water `tenant_epoch` counter per `tenant_id`.
-    tenant_epochs: HashMap<u16, u32>,
+    revoked_tenants: Arc<RoaringBitmap>,
     /// Total number of distinct prefix revocations currently installed.
     prefix_count: usize,
-    /// Cached deterministic BLAKE3 Merkle root digest over all active revocations.
-    cached_root: Option<[u8; 32]>,
 }
 
-impl EpochTreeInner {
+impl EpochSnapshot {
     fn new() -> Self {
         Self {
+            active_bitlens: 0,
+            inline_hot: [(0_u64, 0_u64, EMPTY_REVOCATION_RECORD); INLINE_HOT_CAP],
+            inline_hot_len: 0,
             levels: std::array::from_fn(|_| None),
-            prefix16_bitmap: RoaringBitmap::new(),
-            revoked_tenants: RoaringBitmap::new(),
-            tenant_epochs: HashMap::new(),
+            prefix16_bitmap: Arc::new(RoaringBitmap::new()),
+            revoked_tenants: Arc::new(RoaringBitmap::new()),
             prefix_count: 0,
-            cached_root: Some(*blake3::hash(b"caplock.epoch_tree.empty/v1\0").as_bytes()),
         }
     }
 
-    fn compute_merkle_root(&mut self) -> [u8; 32] {
-        if let Some(root) = self.cached_root {
-            return root;
+    fn push_inline_hot(
+        &mut self,
+        prefix_bit_len: u8,
+        masked_prefix: u64,
+        record: RevocationRecord,
+    ) {
+        let len = usize::from(self.inline_hot_len);
+        if len < INLINE_HOT_CAP {
+            let mask = if prefix_bit_len == 64 {
+                u64::MAX
+            } else {
+                !0_u64 << (64 - prefix_bit_len)
+            };
+            let entry = (mask, masked_prefix, record);
+            let mut pos = len;
+            while pos > 0 && self.inline_hot[pos - 1].2.prefix_bit_len > prefix_bit_len {
+                self.inline_hot[pos] = self.inline_hot[pos - 1];
+                pos -= 1;
+            }
+            self.inline_hot[pos] = entry;
+            self.inline_hot_len = self.inline_hot_len.saturating_add(1);
+        } else {
+            self.inline_hot_len = 9;
         }
+    }
+
+    #[inline]
+    fn is_prefix_revoked(&self, epoch_prefix: u64) -> bool {
+        if self.active_bitlens == 0 {
+            return false;
+        }
+        let hot_len = usize::from(self.inline_hot_len);
+        if hot_len <= INLINE_HOT_CAP {
+            let mut hit = false;
+            for &(mask, masked_prefix, _) in &self.inline_hot[..hot_len] {
+                hit |= (epoch_prefix & mask) == masked_prefix;
+            }
+            return hit;
+        }
+        let mut active = self.active_bitlens;
+        while active != 0 {
+            let idx = active.trailing_zeros();
+            active &= active - 1;
+            if idx == 15 {
+                if let Some(bucket) = &self.levels[15] {
+                    if bucket.inline_len <= bucket.inline_keys.len() {
+                        if bucket.contains_key(epoch_prefix & 0xFFFF_0000_0000_0000) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+                let top16 = u32::try_from(epoch_prefix >> 48).unwrap_or(0);
+                if self.prefix16_bitmap.contains(top16) {
+                    return true;
+                }
+                continue;
+            }
+            let mask = if idx == 63 {
+                u64::MAX
+            } else {
+                !0_u64 << (63 - idx)
+            };
+            if let Some(bucket) = &self.levels[idx as usize] {
+                if bucket.contains_key(epoch_prefix & mask) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn revocation_match(&self, epoch_prefix: u64) -> Option<RevocationRecord> {
+        if self.active_bitlens == 0 {
+            return None;
+        }
+        let hot_len = usize::from(self.inline_hot_len);
+        if hot_len <= INLINE_HOT_CAP {
+            for &(mask, masked_prefix, record) in &self.inline_hot[..hot_len] {
+                if (epoch_prefix & mask) == masked_prefix {
+                    return Some(record);
+                }
+            }
+            return None;
+        }
+        let mut active = self.active_bitlens;
+        while active != 0 {
+            let idx = active.trailing_zeros();
+            active &= active - 1;
+            let mask = if idx == 63 {
+                u64::MAX
+            } else {
+                !0_u64 << (63 - idx)
+            };
+            if let Some(bucket) = &self.levels[idx as usize] {
+                if let Some(rec) = bucket.get(epoch_prefix & mask) {
+                    return Some(*rec);
+                }
+            }
+        }
+        None
+    }
+
+    fn compute_merkle_root(&self) -> [u8; 32] {
         let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(
             self.prefix_count + usize::try_from(self.revoked_tenants.len()).unwrap_or(0),
         );
@@ -650,7 +791,8 @@ impl EpochTreeInner {
                 continue;
             };
             let bitlen = u8::try_from(idx + 1).unwrap_or(64);
-            let mut prefixes: Vec<u64> = bucket.records.keys().copied().collect();
+            let mut prefixes: Vec<u64> = Vec::new();
+            bucket.extend_keys(&mut prefixes);
             prefixes.sort_unstable();
             for masked_prefix in prefixes {
                 let mut hasher = blake3::Hasher::new();
@@ -660,20 +802,35 @@ impl EpochTreeInner {
                 leaves.push(*hasher.finalize().as_bytes());
             }
         }
-        for tenant_id in &self.revoked_tenants {
+        for tenant_id in self.revoked_tenants.iter() {
             let mut hasher = blake3::Hasher::new();
             hasher.update(b"caplock.epoch_leaf.tenant/v1\0");
             hasher.update(&tenant_id.to_be_bytes());
             leaves.push(*hasher.finalize().as_bytes());
         }
 
-        let root = if leaves.is_empty() {
+        if leaves.is_empty() {
             *blake3::hash(b"caplock.epoch_tree.empty/v1\0").as_bytes()
         } else {
             fold_blake3_merkle_root(&mut leaves)
-        };
-        self.cached_root = Some(root);
-        root
+        }
+    }
+}
+
+#[derive(Debug)]
+struct EpochTreeWriteState {
+    /// Monotonic high-water `tenant_epoch` counter per `tenant_id`.
+    tenant_epochs: HashMap<u16, u32>,
+    /// Cached deterministic BLAKE3 Merkle root digest over all active revocations.
+    cached_root: Option<[u8; 32]>,
+}
+
+impl EpochTreeWriteState {
+    fn new() -> Self {
+        Self {
+            tenant_epochs: HashMap::new(),
+            cached_root: Some(*blake3::hash(b"caplock.epoch_tree.empty/v1\0").as_bytes()),
+        }
     }
 }
 
@@ -703,15 +860,15 @@ fn fold_blake3_merkle_root(layer: &mut Vec<[u8; 32]>) -> [u8; 32] {
         .unwrap_or_else(|| *blake3::hash(b"caplock.epoch_tree.empty/v1\0").as_bytes())
 }
 
-/// Thread-safe Sparse Epoch-Tree supporting `O(1)` sub-microsecond recursive subtree revocation.
+/// Thread-safe Sparse Epoch-Tree supporting wait-free `O(1)` sub-microsecond recursive subtree
+/// revocation via `ArcSwap` copy-on-write snapshots and an 8-slot inline L1 hot array.
 ///
 /// Revoking any parent prefix `(epoch_prefix, prefix_bit_len)` immediately rejects every
 /// descendant agent token/lineage matching those top `prefix_bit_len` bits.
 #[derive(Debug)]
 pub struct EpochTree {
-    /// Bit `b - 1` is set iff at least one revocation exists at `prefix_bit_len == b` (`1..=64`).
-    active_bitlens: AtomicU64,
-    inner: RwLock<EpochTreeInner>,
+    snapshot: ArcSwap<EpochSnapshot>,
+    write_gate: Mutex<EpochTreeWriteState>,
 }
 
 impl Default for EpochTree {
@@ -725,8 +882,8 @@ impl EpochTree {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            active_bitlens: AtomicU64::new(0),
-            inner: RwLock::new(EpochTreeInner::new()),
+            snapshot: ArcSwap::from_pointee(EpochSnapshot::new()),
+            write_gate: Mutex::new(EpochTreeWriteState::new()),
         }
     }
 
@@ -753,20 +910,38 @@ impl EpochTree {
             revoked_at_ms,
         };
 
-        let mut guard = self.inner.write();
-        let bucket = guard.levels[level_idx].get_or_insert_with(LevelBucket::new);
-        let newly_inserted = bucket.insert(masked_prefix, record);
-        if newly_inserted {
-            guard.prefix_count += 1;
-            if prefix_bit_len == 16 {
-                let top16 = u32::try_from(masked_prefix >> 48).unwrap_or(0);
-                guard.prefix16_bitmap.insert(top16);
-            }
-            guard.cached_root = None;
-            self.active_bitlens
-                .fetch_or(1_u64 << (prefix_bit_len - 1), Ordering::Release);
+        let mut write_state = self.write_gate.lock();
+        let current = self.snapshot.load_full();
+        if current.levels[level_idx]
+            .as_ref()
+            .is_some_and(|bucket| bucket.get(masked_prefix).is_some())
+        {
+            return Ok(false);
         }
-        Ok(newly_inserted)
+
+        let mut next = (*current).clone();
+        let mut next_bucket = next.levels[level_idx]
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(LevelBucket::new);
+        let inserted = next_bucket.insert(masked_prefix, record);
+        if !inserted {
+            return Ok(false);
+        }
+        next.levels[level_idx] = Some(Arc::new(next_bucket));
+        next.prefix_count += 1;
+        next.active_bitlens |= 1_u64 << (prefix_bit_len - 1);
+        next.push_inline_hot(prefix_bit_len, masked_prefix, record);
+        if prefix_bit_len == 16 {
+            let top16 = u32::try_from(masked_prefix >> 48).unwrap_or(0);
+            let mut next_bm = (*next.prefix16_bitmap).clone();
+            next_bm.insert(top16);
+            next.prefix16_bitmap = Arc::new(next_bm);
+        }
+
+        write_state.cached_root = None;
+        self.snapshot.store(Arc::new(next));
+        Ok(true)
     }
 
     /// Revokes an entire 16-bit `tenant_id` and records its monotonic `tenant_epoch`.
@@ -779,48 +954,74 @@ impl EpochTree {
         reason_code: RevocationReasonCode,
         revoked_at_ms: u64,
     ) -> bool {
-        let mut guard = self.inner.write();
-        let entry = guard.tenant_epochs.entry(tenant_id).or_insert(0);
+        let mut write_state = self.write_gate.lock();
+        let entry = write_state.tenant_epochs.entry(tenant_id).or_insert(0);
         if tenant_epoch > *entry {
             *entry = tenant_epoch;
         }
-        let newly_revoked = guard.revoked_tenants.insert(u32::from(tenant_id));
-        if newly_revoked {
-            guard.cached_root = None;
-        }
-        // Also install the corresponding 16-bit prefix revocation so prefix-only checks catch it.
+
+        let current = self.snapshot.load_full();
+        let tenant_u32 = u32::from(tenant_id);
+        let tenant_already = current.revoked_tenants.contains(tenant_u32);
         let masked_prefix = u64::from(tenant_id) << 48;
-        let bucket = guard.levels[15].get_or_insert_with(LevelBucket::new);
-        if bucket.insert(
-            masked_prefix,
-            RevocationRecord {
+        let prefix_already = current.levels[15]
+            .as_ref()
+            .is_some_and(|bucket| bucket.get(masked_prefix).is_some());
+
+        if tenant_already && prefix_already {
+            return false;
+        }
+
+        let mut next = (*current).clone();
+        let newly_revoked = !tenant_already;
+        if newly_revoked {
+            let mut next_tenants = (*next.revoked_tenants).clone();
+            next_tenants.insert(tenant_u32);
+            next.revoked_tenants = Arc::new(next_tenants);
+            write_state.cached_root = None;
+        }
+
+        // Also install the corresponding 16-bit prefix revocation so prefix-only checks catch it.
+        if !prefix_already {
+            let record = RevocationRecord {
                 masked_prefix,
                 prefix_bit_len: 16,
                 reason_code,
                 revoked_at_ms,
-            },
-        ) {
-            guard.prefix_count += 1;
-            guard.prefix16_bitmap.insert(u32::from(tenant_id));
-            guard.cached_root = None;
-            self.active_bitlens.fetch_or(1_u64 << 15, Ordering::Release);
+            };
+            let mut next_bucket = next.levels[15]
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(LevelBucket::new);
+            if next_bucket.insert(masked_prefix, record) {
+                next.levels[15] = Some(Arc::new(next_bucket));
+                next.prefix_count += 1;
+                next.active_bitlens |= 1_u64 << 15;
+                next.push_inline_hot(16, masked_prefix, record);
+                let mut next_bm = (*next.prefix16_bitmap).clone();
+                next_bm.insert(tenant_u32);
+                next.prefix16_bitmap = Arc::new(next_bm);
+                write_state.cached_root = None;
+            }
         }
+
+        self.snapshot.store(Arc::new(next));
         newly_revoked
     }
 
     /// Atomically increments and returns the monotonic `tenant_epoch` counter for `tenant_id`.
     #[must_use]
     pub fn next_tenant_epoch(&self, tenant_id: u16) -> u32 {
-        let mut guard = self.inner.write();
-        let entry = guard.tenant_epochs.entry(tenant_id).or_insert(0);
+        let mut write_state = self.write_gate.lock();
+        let entry = write_state.tenant_epochs.entry(tenant_id).or_insert(0);
         *entry = entry.saturating_add(1);
         *entry
     }
 
     /// Advances the high-water `tenant_epoch` for `tenant_id` monotonically (ignores older values).
     pub fn observe_tenant_epoch(&self, tenant_id: u16, tenant_epoch: u32) {
-        let mut guard = self.inner.write();
-        let entry = guard.tenant_epochs.entry(tenant_id).or_insert(0);
+        let mut write_state = self.write_gate.lock();
+        let entry = write_state.tenant_epochs.entry(tenant_id).or_insert(0);
         if tenant_epoch > *entry {
             *entry = tenant_epoch;
         }
@@ -829,99 +1030,56 @@ impl EpochTree {
     /// Returns the latest observed monotonic `tenant_epoch` for `tenant_id` (`0` if unseen).
     #[must_use]
     pub fn tenant_epoch(&self, tenant_id: u16) -> u32 {
-        self.inner
-            .read()
+        self.write_gate
+            .lock()
             .tenant_epochs
             .get(&tenant_id)
             .copied()
             .unwrap_or(0)
     }
 
-    /// Checks in `O(1)` sub-microsecond time whether `epoch_prefix` is revoked directly or via
+    /// Checks in wait-free `O(1)` time whether `epoch_prefix` is revoked directly or via
     /// ANY revoked ancestor prefix (`1..=64`).
     #[inline]
     #[must_use]
     pub fn is_revoked(&self, epoch_prefix: u64) -> bool {
-        if self.active_bitlens.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let guard = self.inner.read();
-        let mut active = self.active_bitlens.load(Ordering::Acquire);
-        while active != 0 {
-            let idx = active.trailing_zeros();
-            active &= active - 1;
-            if idx == 15 {
-                if let Some(bucket) = &guard.levels[15] {
-                    if bucket.inline_len <= bucket.inline_keys.len() {
-                        if bucket.contains_key(epoch_prefix & 0xFFFF_0000_0000_0000) {
-                            return true;
-                        }
-                        continue;
-                    }
-                }
-                let top16 = u32::try_from(epoch_prefix >> 48).unwrap_or(0);
-                if guard.prefix16_bitmap.contains(top16) {
-                    return true;
-                }
-                continue;
-            }
-            let mask = if idx == 63 {
-                u64::MAX
-            } else {
-                !0_u64 << (63 - idx)
-            };
-            if let Some(bucket) = &guard.levels[idx as usize] {
-                if bucket.contains_key(epoch_prefix & mask) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.snapshot.load().is_prefix_revoked(epoch_prefix)
     }
 
-    /// Checks whether either `tenant_id` or any ancestor prefix of `epoch_prefix` is revoked.
+    /// Checks from a single wait-free snapshot load whether either `tenant_id` or any ancestor
+    /// prefix of `epoch_prefix` is revoked.
     #[inline]
     #[must_use]
     pub fn is_revoked_for_tenant(&self, tenant_id: u16, epoch_prefix: u64) -> bool {
-        if self.is_revoked(epoch_prefix) {
+        let snap = self.snapshot.load();
+        if snap.active_bitlens == 0 && snap.revoked_tenants.is_empty() {
+            return false;
+        }
+        if usize::from(snap.inline_hot_len) <= INLINE_HOT_CAP && snap.revoked_tenants.is_empty() {
+            let mut hit = false;
+            for &(mask, masked_prefix, _) in &snap.inline_hot[..usize::from(snap.inline_hot_len)] {
+                hit |= (epoch_prefix & mask) == masked_prefix;
+            }
+            return hit;
+        }
+        if snap.is_prefix_revoked(epoch_prefix) {
             return true;
         }
-        self.is_tenant_revoked(tenant_id)
+        !snap.revoked_tenants.is_empty() && snap.revoked_tenants.contains(u32::from(tenant_id))
     }
 
     /// Returns `true` if `tenant_id` has been explicitly revoked via `RevokeTenant`.
     #[inline]
     #[must_use]
     pub fn is_tenant_revoked(&self, tenant_id: u16) -> bool {
-        self.inner
-            .read()
-            .revoked_tenants
-            .contains(u32::from(tenant_id))
+        let snap = self.snapshot.load();
+        !snap.revoked_tenants.is_empty() && snap.revoked_tenants.contains(u32::from(tenant_id))
     }
 
     /// Returns the shortest (broadest ancestor) [`RevocationRecord`] matching `epoch_prefix`, if any.
     #[must_use]
     pub fn revocation_match(&self, epoch_prefix: u64) -> Option<RevocationRecord> {
-        if self.active_bitlens.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let guard = self.inner.read();
-        let mut active = self.active_bitlens.load(Ordering::Acquire);
-        while active != 0 {
-            let idx = active.trailing_zeros();
-            active &= active - 1;
-            let mask = if idx == 63 {
-                u64::MAX
-            } else {
-                !0_u64 << (63 - idx)
-            };
-            if let Some(bucket) = &guard.levels[idx as usize] {
-                if let Some(rec) = bucket.get(epoch_prefix & mask) {
-                    return Some(*rec);
-                }
-            }
-        }
-        None
+        self.snapshot.load().revocation_match(epoch_prefix)
     }
 
     /// Applies an already-verified [`EpochRevocationFrameV1`] to this [`EpochTree`].
@@ -965,20 +1123,26 @@ impl EpochTree {
     /// Returns the total number of distinct revoked prefixes stored in this tree.
     #[must_use]
     pub fn revoked_prefix_count(&self) -> usize {
-        self.inner.read().prefix_count
+        self.snapshot.load().prefix_count
     }
 
     /// Returns the number of distinct active prefix bit lengths (`0..=64`).
     #[must_use]
     pub fn active_bitlen_count(&self) -> u32 {
-        self.active_bitlens.load(Ordering::Acquire).count_ones()
+        self.snapshot.load().active_bitlens.count_ones()
     }
 
     /// Computes (or returns cached) deterministic 32-byte BLAKE3 Merkle root digest over all
     /// currently installed prefix and tenant revocations.
     #[must_use]
     pub fn merkle_root(&self) -> [u8; 32] {
-        self.inner.write().compute_merkle_root()
+        let mut write_state = self.write_gate.lock();
+        if let Some(root) = write_state.cached_root {
+            return root;
+        }
+        let root = self.snapshot.load().compute_merkle_root();
+        write_state.cached_root = Some(root);
+        root
     }
 }
 

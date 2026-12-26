@@ -18,9 +18,11 @@ services:
       CAPLOCK_UPSTREAM: ${CAPLOCK_UPSTREAM:-http://host.docker.internal:9000}
       CAPLOCK_CONTROL_SOCK: /run/caplock/control.sock
     ports:
-      - "8787:8787"
+      - "8787:8787" # L7 proxy + /healthz + Prometheus /_caplock/metrics
     volumes:
       - caplock_run:/run/caplock
+      # Optional declarative Policy-as-Code mount (enable with `--policy /etc/caplock/caplock.toml`):
+      # - ./examples/caplock.toml:/etc/caplock/caplock.toml:ro
     tmpfs:
       - /tmp:size=32m,noexec,nosuid,nodev
     restart: unless-stopped

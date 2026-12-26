@@ -23,8 +23,11 @@ thiserror.workspace = true
 dashmap.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
+siphasher.workspace = true
+arc-swap.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 rand_chacha.workspace = true
 
 [lints]

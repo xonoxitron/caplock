@@ -18,9 +18,14 @@
 pub mod audit_mcp;
 pub mod budget;
 pub mod error;
+pub mod headers;
+pub mod metrics;
+pub mod policy;
 pub mod receipts;
 pub mod server;
 pub mod state;
+pub mod stream;
+pub mod trace;
 pub mod uds;
 
 pub use audit_mcp::{
@@ -34,6 +39,20 @@ pub use budget::{
     DEFAULT_MAX_SPEND_MICROUSD, DEFAULT_MAX_TRACKED_LINEAGES, MANDATE_ROOT_MASK, MICROUSD_PER_USD,
 };
 pub use error::ProxyError;
+pub use headers::{
+    extract_single_baggage_lineage_member, merge_w3c_baggage, scrub_secret_bytes, scrub_secret_str,
+    validate_incoming_headers,
+};
+pub use metrics::{
+    ProxyMetrics, SseStreamGuard, LATENCY_BUCKET_BOUNDS_US, PROMETHEUS_CONTENT_TYPE,
+};
+pub use policy::{
+    compute_policy_digest, parse_and_compile_policy_toml, verify_policy_intent_seal,
+    CompiledPolicy, CompiledPolicyCanary, PolicyCanary, PolicyCheatSection, PolicyDeclassifier,
+    PolicyDocument, PolicyLeaseSection, PolicyProxySection, PolicyReloadRequest,
+    PolicyReloadSummary, PolicySealReplayGuard, PolicySpendSection, PolicyTaintRule,
+    PolicyTaintSection, PolicyUpstreamsSection, MAX_POLICY_REPLAY_ENTRIES, POLICY_SCHEMA_V1,
+};
 pub use receipts::{
     action_receipt_signing_jcs, compute_receipt_ref, generate_trace_id, sign_action_receipt,
     verify_action_receipt, ActionReceiptLogger, ActionReceiptV1, ReceiptDecision,
@@ -42,18 +61,25 @@ pub use receipts::{
     OCSF_VERSION, RECEIPT_REF_HEADER_NAME,
 };
 pub use server::{
-    build_router, merge_w3c_baggage, resolve_mcp_tool_name, CaplockProxy, RunningProxy,
-    HEADER_AGENT_CHECKSUM, HEADER_ARG_TAINT_I, HEADER_CAPTOKEN, HEADER_CONTEXT_CLASS,
-    HEADER_DECLASSIFIER, HEADER_EBDP, HEADER_EPOCH_PREFIX, HEADER_ESTIMATED_COST_MICROUSD,
-    HEADER_MANIFEST_DIGEST, HEADER_MCP_SERVER, HEADER_SPEND_MICROUSD, HEADER_SPIFFE_ID,
-    HEADER_TAINT_C, HEADER_TAINT_I, HEADER_TARGET_URI, HEADER_TOOL, HEADER_TRACE_ID,
-    HEADER_UPSTREAM, MAX_BODY_BYTES,
+    build_router, resolve_mcp_tool_name, CaplockProxy, RunningProxy, HEADER_AGENT_CHECKSUM,
+    HEADER_ARG_TAINT_I, HEADER_CAPTOKEN, HEADER_CONTEXT_CLASS, HEADER_DECLASSIFIER, HEADER_EBDP,
+    HEADER_EPOCH_PREFIX, HEADER_ESTIMATED_COST_MICROUSD, HEADER_MANIFEST_DIGEST, HEADER_MCP_SERVER,
+    HEADER_MCP_SESSION_ID, HEADER_SPEND_MICROUSD, HEADER_SPIFFE_ID, HEADER_TAINT_C, HEADER_TAINT_I,
+    HEADER_TARGET_URI, HEADER_TOOL, HEADER_TRACE_ID, HEADER_UPSTREAM, MAX_BODY_BYTES,
 };
 pub use state::{
-    KeylessVault, ProxyConfig, ProxyMode, ProxyState, ShadowFinding, ShadowFindingKind,
-    UpstreamTargets, VaultCredential, DEFAULT_KILL_SIGNAL_PREFIX_BIT_LEN,
+    DashMapSessionCounters, KeylessVault, ProxyConfig, ProxyMode, ProxyState, ShadowFinding,
+    ShadowFindingKind, UpstreamTargets, VaultCredential, DEFAULT_KILL_SIGNAL_PREFIX_BIT_LEN,
     DEFAULT_MAX_EMITTED_TRIGGERS, DEFAULT_MAX_SHADOW_FINDINGS, DEFAULT_PROXY_SPIFFE_ID,
     DEFAULT_UDS_TIMEOUT_MS, ENV_BULKHEAD_TRIGGER_SOCK, ENV_CAPLOCK_CONTROL_SOCK,
+};
+pub use stream::{
+    extract_mcp_tools_list_from_sse, is_event_stream, ChannelBody, ChunkSecretScrubber,
+    SseUsageAccumulator,
+};
+pub use trace::{
+    generate_span_id, parse_traceparent, TraceContext, HEADER_TRACEPARENT, HEADER_TRACESTATE,
+    MAX_TRACESTATE_BYTES,
 };
 pub use uds::{
     emit_containment_trigger, emit_signed_containment_trigger, process_kill_signal_line,
@@ -118,6 +144,8 @@ mod tests {
             ocsf_version: OCSF_VERSION.to_string(),
             class_uid: OCSF_CLASS_API_ACTIVITY,
             trace_id: generate_trace_id(),
+            span_id: None,
+            parent_span_id: None,
             timestamp_ms: 1_798_234_810_500,
             proxy_mode: "enforce".to_string(),
             decision: ReceiptDecision::Allow,

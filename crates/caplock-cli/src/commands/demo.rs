@@ -668,7 +668,10 @@ pub async fn run(args: DemoArgs, theme: Theme) -> Result<()> {
         )
         .map_err(|e| anyhow!("Hop-1 attenuation failed: {e}"))?;
 
-    // Measure hot CapTokenVerifier offline authorization latency (target <50 us / 0.05 ms)
+    // Measure hot CapTokenVerifier raw-header offline authorization latency (target < 1 us)
+    let hop1_encoded = hop1_token
+        .encode_base64url()
+        .map_err(|e| anyhow!("encode hop1 token: {e}"))?;
     let root_pk = ed25519_verifying_key_from_seed(&ROOT_CAP_SEED);
     let bench_query = AuthorizationQuery {
         tool_name: "mcp://github-readonly/issues:read",
@@ -679,15 +682,22 @@ pub async fn run(args: DemoArgs, theme: Theme) -> Result<()> {
         active_context_class: ContextClass::PrivilegedPlannerCleanOnly,
     };
     let verifier = CapTokenVerifier::new();
-    let _ = verifier
-        .verify_and_authorize(&hop1_token, &root_pk, &bench_query)
+    verifier
+        .verify_raw_header(&hop1_encoded, &root_pk)
+        .and_then(|compiled| {
+            let _ = compiled.authorize(&bench_query)?;
+            Ok(())
+        })
         .map_err(|e| anyhow!("prime verifier: {e}"))?;
     let bench_iters = 1_000_u32;
     let bench_start = Instant::now();
     for _ in 0..bench_iters {
-        let _ = verifier
-            .verify_and_authorize(&hop1_token, &root_pk, &bench_query)
+        let compiled = verifier
+            .verify_raw_header(&hop1_encoded, &root_pk)
             .map_err(|e| anyhow!("bench verify: {e}"))?;
+        let _ = compiled
+            .authorize(&bench_query)
+            .map_err(|e| anyhow!("bench authorize: {e}"))?;
     }
     let captoken_hot_verify_us =
         bench_start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(bench_iters);

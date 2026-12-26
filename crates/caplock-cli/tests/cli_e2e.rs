@@ -1255,3 +1255,203 @@ async fn cli_revoke_rejected_signature_emits_single_valid_json_error() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn cli_bench_suite_crypto_json_and_text() {
+    let out = run_caplock(&[
+        "bench", "--suite", "crypto", "--iters", "50", "--warmup", "10", "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "caplock bench --suite crypto --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid bench JSON");
+    assert_eq!(parsed["schema"], "caplock.bench/v1");
+    assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+    let benches = parsed["benchmarks"].as_array().expect("benchmarks array");
+    assert_eq!(benches.len(), 3);
+    assert_eq!(benches[0]["id"], "captoken_cold_verify");
+    assert_eq!(benches[1]["id"], "captoken_hot_verify");
+    assert_eq!(benches[2]["id"], "ebdp_verify_and_replay");
+
+    let text_out = run_caplock(&[
+        "bench",
+        "--suite",
+        "taint",
+        "--iters",
+        "50",
+        "--warmup",
+        "10",
+        "--no-color",
+    ]);
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("lineage_16b_encode_decode"));
+    assert!(text.contains("taint_pdp_evaluate"));
+}
+
+#[test]
+fn cli_policy_validate_golden_example_and_invalid_rejected() {
+    let ok_out = run_caplock(&["policy", "validate", "examples/caplock.toml", "--json"]);
+    assert!(
+        ok_out.status.success(),
+        "policy validate examples/caplock.toml failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&ok_out.stdout).expect("policy validate json");
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["custom_rules_count"], 2);
+    assert_eq!(parsed["custom_declassifiers_count"], 1);
+    assert_eq!(parsed["canaries_count"], 1);
+    assert!(parsed["policy_digest"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("blake3:")));
+
+    // Invalid schema policy fails closed with valid JSON error
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bad_path = tmp.path().join("bad_policy.toml");
+    std::fs::write(&bad_path, "schema = \"caplock.policy/v99\"\n").expect("write bad toml");
+    let _ = assert_json_failure(
+        &[
+            "policy",
+            "validate",
+            bad_path.to_str().expect("utf8"),
+            "--json",
+        ],
+        "invalid policy schema",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_wrap_with_policy_metrics_scrape_and_unix_sighup_hot_reload() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let policy_path = tmp.path().join("caplock.toml");
+    let v1_toml = r#"
+schema = "caplock.policy/v1"
+
+[proxy]
+mode = "enforce"
+
+[upstreams]
+api_upstream = "http://127.0.0.1:9"
+"#;
+    std::fs::write(&policy_path, v1_toml).expect("write v1 policy");
+
+    let mut child = Command::new(caplock_bin())
+        .args([
+            "wrap",
+            "--listen",
+            "127.0.0.1:0",
+            "--policy",
+            policy_path.to_str().expect("utf8"),
+            "--json",
+        ])
+        .current_dir(repo_root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn caplock wrap --policy");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read readiness line");
+    let startup: Value = serde_json::from_str(&line).expect("startup json");
+    assert_eq!(startup["status"], "listening");
+    assert!(startup["policy_digest"].is_string());
+    let listen_addr = startup["listen"].as_str().expect("listen addr").to_string();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("http client");
+
+    // Scrape Prometheus /_caplock/metrics (epoch 1 from initial --policy apply)
+    let m1 = client
+        .get(format!("http://{listen_addr}/_caplock/metrics"))
+        .send()
+        .await
+        .expect("metrics 1")
+        .text()
+        .await
+        .expect("metrics text 1");
+    assert!(m1.contains("caplock_policy_reload_epoch 1"));
+    assert!(m1.contains("caplock_canaries_armed 0"));
+
+    // Update policy on disk adding a CHeaT canary and send SIGHUP for live hot-reload!
+    let v2_toml = r#"
+schema = "caplock.policy/v1"
+
+[proxy]
+mode = "enforce"
+
+[upstreams]
+api_upstream = "http://127.0.0.1:9"
+
+[[cheat.canaries]]
+label = "sighup-live-canary"
+kind = "McpDormantParam"
+tenant_id = 1
+bound_epoch_prefix = "0000000000000000"
+revoke_prefix_bit_len = 48
+"#;
+    std::fs::write(&policy_path, v2_toml).expect("write v2 policy");
+
+    let hup = Command::new("kill")
+        .args(["-HUP", &child.id().to_string()])
+        .status()
+        .expect("send SIGHUP");
+    assert!(hup.success());
+
+    // Poll briefly until SIGHUP reload increments epoch to 2 and arms the canary
+    let mut reloaded = false;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let m2 = client
+            .get(format!("http://{listen_addr}/_caplock/metrics"))
+            .send()
+            .await
+            .expect("metrics 2")
+            .text()
+            .await
+            .expect("metrics text 2");
+        if m2.contains("caplock_policy_reload_epoch 2") && m2.contains("caplock_canaries_armed 1") {
+            reloaded = true;
+            break;
+        }
+    }
+    assert!(
+        reloaded,
+        "SIGHUP live policy hot-reload must bump epoch to 2 and arm canary"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn cli_wrap_invalid_policy_fails_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bad_policy = tmp.path().join("broken.toml");
+    std::fs::write(
+        &bad_policy,
+        "schema = \"caplock.policy/v1\"\n[upstreams]\napi_upstream = \"file:///etc/passwd\"\n",
+    )
+    .expect("write broken policy");
+
+    let _ = assert_json_failure(
+        &[
+            "wrap",
+            "--listen",
+            "127.0.0.1:0",
+            "--policy",
+            bad_policy.to_str().expect("utf8"),
+            "--json",
+        ],
+        "wrap invalid --policy URL",
+    );
+}

@@ -6,17 +6,114 @@
 //! narrower target URI prefix, and monotonic context-class lock). Verification is offline
 //! with zero `IdP` round-trips and runs in `< 0.1 ms`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use dashmap::DashSet;
+use dashmap::DashMap;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use intentseal_verify::{IntentSealV1, VerifiedSeal};
+use parking_lot::Mutex;
+use rand::rngs::OsRng;
+use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
+use siphasher::sip::SipHasher13;
 
 use crate::error::TokenError;
 use crate::spiffe::SpiffeId;
+
+/// Fast zero-SipHash [`BuildHasher`] for pre-whitened 256-bit cryptographic BLAKE3 digests.
+///
+/// Extracts a 64-bit little-endian slice directly from the 32-byte digest with zero `unsafe` code.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DigestBuildHasher;
+
+#[derive(Default)]
+pub(crate) struct DigestHasher {
+    acc: u64,
+}
+
+impl BuildHasher for DigestBuildHasher {
+    type Hasher = DigestHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        DigestHasher { acc: 0 }
+    }
+}
+
+impl Hasher for DigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.acc
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(chunk) = bytes.get(..8) {
+            if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+                self.acc ^= u64::from_le_bytes(arr);
+                return;
+            }
+        }
+        for &b in bytes {
+            self.acc = self.acc.rotate_left(8) ^ u64::from(b);
+        }
+    }
+}
+
+/// Fast zero-overhead [`BuildHasher`] for pre-whitened `u64` keys (random-seeded `SipHash-1-3`
+/// or 256-bit BLAKE3 slices) stored in [`CapTokenVerifier`].
+#[derive(Debug, Clone, Default)]
+struct IdentityU64BuildHasher;
+
+#[derive(Default)]
+struct IdentityU64Hasher {
+    acc: u64,
+}
+
+impl BuildHasher for IdentityU64BuildHasher {
+    type Hasher = IdentityU64Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityU64Hasher { acc: 0 }
+    }
+}
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.acc
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.acc = i;
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(chunk) = bytes.get(..8) {
+            if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+                self.acc ^= u64::from_le_bytes(arr);
+                return;
+            }
+        }
+        for &b in bytes {
+            self.acc = self.acc.rotate_left(8) ^ u64::from(b);
+        }
+    }
+}
+
+/// Domain separator for raw `Base64URL` header cache entries inside [`CapTokenVerifier`].
+const RAW_CAPCACHE_DOMAIN: &[u8] = b"caplock.raw_capcache.v1\0";
+
+/// Domain separator for structured [`CapToken`] cache entries inside [`CapTokenVerifier`].
+const STRUCT_CAPCACHE_DOMAIN: &[u8] = b"caplock.struct_capcache.v1\0";
 
 /// Domain separator for Hop-0 authority blocks in [`CapToken`].
 pub const CAPTOKEN_AUTHORITY_DOMAIN: &[u8] = b"caplock.captoken.authority.v1\0";
@@ -167,6 +264,115 @@ pub struct EffectiveCaveats {
     pub active_spiffe_id: SpiffeId,
     /// Current delegation depth (`blocks.len() as u32`).
     pub current_depth: u32,
+}
+
+/// Pre-verified, pre-folded, immutable capability summary stored in [`CapTokenVerifier`].
+///
+/// Eliminates repeated `Base64URL` decoding, JSON parsing, Ed25519 `verify_strict` checks,
+/// multi-hop caveat folding, and `ibct_digest` re-hashing on hot L7 proxy paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledCapToken {
+    /// Unique identifier for this capability token from the Hop-0 authority block.
+    pub token_id: Arc<str>,
+    /// Human principal DID from the Hop-0 `IntentSeal/v1`.
+    pub sub: Arc<str>,
+    /// Verified Hop-0 `IntentSeal/v1` `seal_id`.
+    pub root_seal_id: Arc<str>,
+    /// 64-bit lineage epoch prefix bound to this delegation tree.
+    pub epoch_prefix: u64,
+    /// Active (tip) hop's verified SPIFFE workload identity.
+    pub active_spiffe_id: SpiffeId,
+    /// Active (tip) hop's pinned `agent_checksum` (incorporating any `RequireAgentChecksum`).
+    pub active_agent_checksum: Arc<str>,
+    /// Precomputed canonical `ibct_digest` (`"blake3:<64-hex>"`) binding this token into `EBDP/v1`.
+    pub ibct_digest: Arc<str>,
+    /// Issued-at Unix timestamp in seconds from the Hop-0 authority block.
+    pub iat: u64,
+    /// Effective expiration Unix timestamp in seconds (minimum of authority `exp` and `ExpiresAt`).
+    pub effective_exp: u64,
+    /// Effective minimum spend cap in micro-USD, if constrained.
+    pub max_spend_microusd: Option<u64>,
+    /// Effective minimum delegation depth limit, if constrained.
+    pub max_delegation_depth: Option<u32>,
+    /// Current delegation depth (`blocks.len() as u32`).
+    pub current_depth: u32,
+    /// Narrowest (longest) `TargetPrefix` caveat, if constrained.
+    pub target_prefix: Option<Arc<str>>,
+    /// Effective monotonically locked context class, if constrained.
+    pub required_context_class: Option<ContextClass>,
+    /// Pre-intersected allowlist (`None` = unconstrained). `HashSet` gives `O(1)` lookup.
+    pub allowed_tools: Option<HashSet<String>>,
+    /// Pre-split forbidden sinks without a trailing `*` wildcard for `O(1)` exact lookups.
+    pub forbidden_exact: HashSet<String>,
+    /// Pre-split forbidden sink prefixes (the prefix before trailing `*`) for fast slice scanning.
+    pub forbidden_prefixes: Box<[String]>,
+}
+
+impl CompiledCapToken {
+    /// Evaluates all pre-folded capability bounds against `query` in a single zero-allocation pass.
+    ///
+    /// Produces an [`AuthorizationDecision`] identical to cold [`CapToken::verify_and_authorize`].
+    ///
+    /// # Errors
+    /// Returns [`TokenError::AgentChecksumMismatch`] if `query.active_agent_checksum` differs from
+    /// [`Self::active_agent_checksum`], or [`TokenError::CaveatDenied`] if tool allowlist,
+    /// forbidden sinks, validity window, delegation depth, context class, target prefix, or spend
+    /// ceiling deny `query`.
+    pub fn authorize(
+        &self,
+        query: &AuthorizationQuery<'_>,
+    ) -> Result<AuthorizationDecision<'_>, TokenError> {
+        if let Some(ref allowed) = self.allowed_tools {
+            if !allowed.contains(query.tool_name) {
+                return Err(TokenError::CaveatDenied(format!(
+                    "tool `{}` is not in effective allowed_tools set",
+                    query.tool_name
+                )));
+            }
+        }
+        if !self.forbidden_exact.is_empty() {
+            if self.forbidden_exact.contains(query.tool_name) {
+                return Err(TokenError::CaveatDenied(format!(
+                    "tool `{}` / target `{}` matched forbidden sink `{}`",
+                    query.tool_name, query.target_uri, query.tool_name
+                )));
+            }
+            if self.forbidden_exact.contains(query.target_uri) {
+                return Err(TokenError::CaveatDenied(format!(
+                    "tool `{}` / target `{}` matched forbidden sink `{}`",
+                    query.tool_name, query.target_uri, query.target_uri
+                )));
+            }
+        }
+        for prefix in &self.forbidden_prefixes {
+            if query.tool_name.starts_with(prefix.as_str())
+                || query.target_uri.starts_with(prefix.as_str())
+            {
+                return Err(TokenError::CaveatDenied(format!(
+                    "tool `{}` / target `{}` matched forbidden sink `{prefix}*`",
+                    query.tool_name, query.target_uri
+                )));
+            }
+        }
+        verify_final_query_bounds(
+            self.iat,
+            self.effective_exp,
+            self.max_delegation_depth,
+            self.current_depth,
+            &self.active_agent_checksum,
+            self.required_context_class,
+            self.target_prefix.as_deref(),
+            self.max_spend_microusd,
+            query,
+        )?;
+        Ok(AuthorizationDecision {
+            active_spiffe_id: &self.active_spiffe_id,
+            active_agent_checksum: &self.active_agent_checksum,
+            effective_exp: self.effective_exp,
+            max_spend_microusd: self.max_spend_microusd,
+            current_depth: self.current_depth,
+        })
+    }
 }
 
 /// Zero-allocation authorization receipt returned by [`CapToken::verify_and_authorize`].
@@ -454,7 +660,37 @@ impl CapToken {
         self.evaluate_caveats_for_query(query)
     }
 
+    /// Runs full offline cryptographic chain verification (`verify_strict` on every block),
+    /// computes `ibct_digest` in the same single pass, and folds all monotonic caveats into an
+    /// immutable [`CompiledCapToken`] for repeated zero-allocation [`CompiledCapToken::authorize`]
+    /// calls.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::InvalidCapTokenChain`] or [`TokenError::NonMonotonicAttenuation`].
+    pub fn verify_and_compile(
+        &self,
+        root_verifying_key: &[u8; 32],
+    ) -> Result<CompiledCapToken, TokenError> {
+        let ibct_digest = self.verify_signatures_and_links_with_ibct(root_verifying_key)?;
+        self.compile_verified(ibct_digest)
+    }
+
     fn verify_signatures_and_links(&self, root_verifying_key: &[u8; 32]) -> Result<(), TokenError> {
+        let _ = self.verify_signatures_and_links_inner::<false>(root_verifying_key)?;
+        Ok(())
+    }
+
+    fn verify_signatures_and_links_with_ibct(
+        &self,
+        root_verifying_key: &[u8; 32],
+    ) -> Result<String, TokenError> {
+        self.verify_signatures_and_links_inner::<true>(root_verifying_key)
+    }
+
+    fn verify_signatures_and_links_inner<const COMPUTE_IBCT: bool>(
+        &self,
+        root_verifying_key: &[u8; 32],
+    ) -> Result<String, TokenError> {
         if self.authority.exp <= self.authority.iat {
             return Err(TokenError::InvalidCapTokenChain(
                 "authority block has exp <= iat".to_string(),
@@ -472,7 +708,20 @@ impl CapToken {
                 TokenError::InvalidCapTokenChain("authority Ed25519 signature invalid".to_string())
             })?;
 
-        let mut prev_digest = hash_digest_with_sig(&auth_digest, &self.authority.sig);
+        let mut ibct_hasher = if COMPUTE_IBCT {
+            let mut h = blake3::Hasher::new();
+            h.update(&auth_digest);
+            h.update(&self.authority.sig);
+            Some(h)
+        } else {
+            None
+        };
+
+        let mut prev_digest = if self.blocks.is_empty() {
+            [0u8; 32]
+        } else {
+            hash_digest_with_sig(&auth_digest, &self.authority.sig)
+        };
         let mut expected_signer_key = self.authority.next_key;
 
         for (idx, blk) in self.blocks.iter().enumerate() {
@@ -509,11 +758,55 @@ impl CapToken {
                 ))
             })?;
 
-            prev_digest = hash_digest_with_sig(&blk_digest, &blk.sig);
+            if let Some(ref mut h) = ibct_hasher {
+                h.update(&blk_digest);
+                h.update(&blk.sig);
+            }
+
+            if idx + 1 < self.blocks.len() {
+                prev_digest = hash_digest_with_sig(&blk_digest, &blk.sig);
+            }
             expected_signer_key = blk.next_key;
         }
 
-        Ok(())
+        Ok(ibct_hasher.map_or_else(String::new, |h| {
+            format!("blake3:{}", hex::encode(h.finalize().as_bytes()))
+        }))
+    }
+
+    fn compile_verified(&self, ibct_digest: String) -> Result<CompiledCapToken, TokenError> {
+        let eff = self.fold_effective_caveats()?;
+        let allowed_tools = eff
+            .allowed_tools
+            .map(|set| set.into_iter().collect::<HashSet<String>>());
+        let mut forbidden_exact = HashSet::new();
+        let mut forbidden_prefixes_vec = Vec::new();
+        for sink in eff.forbidden_sinks {
+            if let Some(prefix) = sink.strip_suffix('*') {
+                forbidden_prefixes_vec.push(prefix.to_string());
+            } else {
+                forbidden_exact.insert(sink);
+            }
+        }
+        Ok(CompiledCapToken {
+            token_id: Arc::from(self.authority.token_id.as_str()),
+            sub: Arc::from(self.authority.sub.as_str()),
+            root_seal_id: Arc::from(self.authority.root_seal_id.as_str()),
+            epoch_prefix: self.authority.epoch_prefix,
+            active_spiffe_id: eff.active_spiffe_id,
+            active_agent_checksum: Arc::from(eff.active_agent_checksum.as_str()),
+            ibct_digest: Arc::from(ibct_digest),
+            iat: self.authority.iat,
+            effective_exp: eff.effective_exp,
+            max_spend_microusd: eff.max_spend_microusd,
+            max_delegation_depth: eff.max_delegation_depth,
+            current_depth: eff.current_depth,
+            target_prefix: eff.target_prefix.map(Arc::<str>::from),
+            required_context_class: eff.required_context_class,
+            allowed_tools,
+            forbidden_exact,
+            forbidden_prefixes: forbidden_prefixes_vec.into_boxed_slice(),
+        })
     }
 
     /// Evaluates all Datalog caveats and monotonic attenuation invariants WITHOUT re-verifying
@@ -614,6 +907,7 @@ impl CapToken {
 
     fn chain_cache_key(&self, root_verifying_key: &[u8; 32]) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
+        h.update(STRUCT_CAPCACHE_DOMAIN);
         h.update(root_verifying_key);
         h.update(&hash_authority_payload(&self.authority));
         h.update(&self.authority.sig);
@@ -1116,16 +1410,40 @@ fn hash_attenuation_payload(blk: &AttenuationBlock) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+#[derive(Debug, Clone)]
+enum CapCacheEntry {
+    Raw {
+        root_key: [u8; 32],
+        raw_token: Arc<str>,
+        compiled: Arc<CompiledCapToken>,
+    },
+    Structured {
+        digest: [u8; 32],
+        compiled: Arc<CompiledCapToken>,
+    },
+}
+
 /// High-throughput offline [`CapToken`] verifier for L7 proxies (`caplock-proxy`).
 ///
-/// Caches immutable cryptographic chain verification proofs keyed by the full 256-bit BLAKE3
-/// commitment `BLAKE3(root_verifying_key || authority_payload || authority_sig || blocks...)`
-/// while ALWAYS re-evaluating live Datalog caveats (`tool_name`, `target_uri`, `now_unix_sec`,
-/// `requested_spend_microusd`, `agent_checksum`, `context_class`) on every invocation.
+/// Stores pre-verified, pre-folded [`CompiledCapToken`] records inside a two-generation bounded
+/// cache (`current` + `previous` [`DashMap`]s) that rotates smoothly at `max_cached_chains / 2`
+/// and promotes warm hits from `previous` into `current` for zero thundering-herd eviction cliffs.
+///
+/// Raw header lookups index the cache with a per-instance `OsRng`-seeded `SipHash-1-3` PRF and
+/// verify **exact byte-for-byte equality** on `(root_verifying_key, raw_base64url)`, combining
+/// `HashDoS` resistance with zero collision risk and sub-microsecond hot verification.
+///
+/// Live Datalog caveats (`tool_name`, `target_uri`, `now_unix_sec`, `requested_spend_microusd`,
+/// `agent_checksum`, `context_class`) are ALWAYS evaluated fresh on every request via
+/// [`CompiledCapToken::authorize`].
 #[derive(Debug)]
 pub struct CapTokenVerifier {
     max_cached_chains: usize,
-    verified_chains: DashSet<[u8; 32]>,
+    raw_hash_k0: u64,
+    raw_hash_k1: u64,
+    generations: [DashMap<u64, CapCacheEntry, IdentityU64BuildHasher>; 2],
+    active_gen: AtomicUsize,
+    rotate_gate: Mutex<()>,
 }
 
 impl Default for CapTokenVerifier {
@@ -1135,23 +1453,68 @@ impl Default for CapTokenVerifier {
 }
 
 impl CapTokenVerifier {
-    /// Creates a verifier with default capacity (`16,384` verified token chains).
+    /// Creates a verifier with default capacity (`16,384` compiled token chains across two
+    /// generations).
     #[must_use]
     pub fn new() -> Self {
         Self::with_capacity(16_384)
     }
 
-    /// Creates a verifier with an explicit maximum cached chain count.
+    /// Creates a verifier with an explicit maximum cached chain count across both generations.
     #[must_use]
     pub fn with_capacity(max_cached_chains: usize) -> Self {
+        let mut rng = OsRng;
+        let raw_hash_k0 = rng.next_u64();
+        let raw_hash_k1 = rng.next_u64();
         Self {
             max_cached_chains: max_cached_chains.max(1),
-            verified_chains: DashSet::new(),
+            raw_hash_k0,
+            raw_hash_k1,
+            generations: [
+                DashMap::with_hasher(IdentityU64BuildHasher),
+                DashMap::with_hasher(IdentityU64BuildHasher),
+            ],
+            active_gen: AtomicUsize::new(0),
+            rotate_gate: Mutex::new(()),
         }
     }
 
-    /// Verifies `token` under `root_verifying_key` (consulting the BLAKE3 commitment cache) and
-    /// runs fresh deterministic Datalog caveat evaluation for `query`.
+    /// Raw-wire fast path for L7 proxies: verifies and compiles a `Base64URL`-encoded
+    /// `X-Caplock-Token` header, caching the pre-folded [`CompiledCapToken`] under a per-instance
+    /// `OsRng`-seeded `SipHash-1-3` slot verified by exact `(root_verifying_key, raw_base64url)`
+    /// byte equality.
+    ///
+    /// On cache hit, returns `Arc::clone` immediately with zero `Base64URL` decoding, zero JSON
+    /// parsing, zero Ed25519 verification, and zero caveat folding.
+    ///
+    /// # Errors
+    /// Returns [`TokenError`] if `Base64URL`/JSON decoding, Ed25519 `verify_strict`, block
+    /// linkage, or monotonic caveat folding fails.
+    pub fn verify_raw_header(
+        &self,
+        raw_base64url: &str,
+        root_verifying_key: &[u8; 32],
+    ) -> Result<Arc<CompiledCapToken>, TokenError> {
+        let slot = self.raw_header_cache_slot(raw_base64url, root_verifying_key);
+        if let Some(cached) = self.lookup_raw_cached(slot, raw_base64url, root_verifying_key) {
+            return Ok(cached);
+        }
+        let token = CapToken::decode_base64url(raw_base64url)?;
+        let ibct_digest = token.verify_signatures_and_links_with_ibct(root_verifying_key)?;
+        let compiled = Arc::new(token.compile_verified(ibct_digest)?);
+        self.insert_cached(
+            slot,
+            CapCacheEntry::Raw {
+                root_key: *root_verifying_key,
+                raw_token: Arc::from(raw_base64url),
+                compiled: Arc::clone(&compiled),
+            },
+        );
+        Ok(compiled)
+    }
+
+    /// Verifies `token` under `root_verifying_key` (consulting the two-generation compiled-token
+    /// cache) and runs fresh deterministic Datalog caveat evaluation for `query`.
     ///
     /// # Errors
     /// Returns [`TokenError`] on any cryptographic, monotonic, or caveat violation.
@@ -1161,16 +1524,216 @@ impl CapTokenVerifier {
         root_verifying_key: &[u8; 32],
         query: &AuthorizationQuery<'_>,
     ) -> Result<AuthorizationDecision<'a>, TokenError> {
-        let key = token.chain_cache_key(root_verifying_key);
-        if !self.verified_chains.contains(&key) {
-            token.verify_signatures_and_links(root_verifying_key)?;
-            if self.verified_chains.len() >= self.max_cached_chains {
-                self.verified_chains.clear();
-            }
-            self.verified_chains.insert(key);
-        }
-        token.evaluate_caveats_for_query(query)
+        let digest = token.chain_cache_key(root_verifying_key);
+        let slot = self.structured_cache_slot(&digest);
+        let compiled = if let Some(cached) = self.lookup_structured_cached(slot, &digest) {
+            cached
+        } else {
+            let ibct_digest = token.verify_signatures_and_links_with_ibct(root_verifying_key)?;
+            let compiled = Arc::new(token.compile_verified(ibct_digest)?);
+            self.insert_cached(
+                slot,
+                CapCacheEntry::Structured {
+                    digest,
+                    compiled: Arc::clone(&compiled),
+                },
+            );
+            compiled
+        };
+        let decision = compiled.authorize(query)?;
+        let active_spiffe_id = token
+            .blocks
+            .last()
+            .map_or(&token.authority.actor_spiffe_id, |b| &b.actor_spiffe_id);
+        let tip_checksum = token
+            .blocks
+            .last()
+            .map_or(token.authority.agent_checksum.as_str(), |b| {
+                b.agent_checksum.as_str()
+            });
+        let active_agent_checksum = if tip_checksum == decision.active_agent_checksum {
+            tip_checksum
+        } else {
+            find_pinned_checksum_in_token(token).unwrap_or(tip_checksum)
+        };
+        Ok(AuthorizationDecision {
+            active_spiffe_id,
+            active_agent_checksum,
+            effective_exp: decision.effective_exp,
+            max_spend_microusd: decision.max_spend_microusd,
+            current_depth: decision.current_depth,
+        })
     }
+
+    /// Returns the total number of cached entries across both generations (`current + previous`).
+    #[must_use]
+    pub fn cached_chain_count(&self) -> usize {
+        self.generations[0].len() + self.generations[1].len()
+    }
+
+    /// Returns `(current_generation_len, previous_generation_len)` for observability and testing.
+    #[must_use]
+    pub fn generation_counts(&self) -> (usize, usize) {
+        let cur = self.active_gen.load(Ordering::Acquire) & 1;
+        (self.generations[cur].len(), self.generations[cur ^ 1].len())
+    }
+
+    #[inline]
+    fn raw_header_cache_slot(&self, raw_base64url: &str, root_verifying_key: &[u8; 32]) -> u64 {
+        let mut h = SipHasher13::new_with_keys(self.raw_hash_k0, self.raw_hash_k1);
+        h.write(RAW_CAPCACHE_DOMAIN);
+        h.write(root_verifying_key);
+        h.write(raw_base64url.as_bytes());
+        h.finish()
+    }
+
+    #[inline]
+    fn structured_cache_slot(&self, digest: &[u8; 32]) -> u64 {
+        let mut lo = [0_u8; 8];
+        lo.copy_from_slice(&digest[..8]);
+        u64::from_le_bytes(lo) ^ self.raw_hash_k0
+    }
+
+    fn lookup_raw_cached(
+        &self,
+        slot: u64,
+        raw_base64url: &str,
+        root_verifying_key: &[u8; 32],
+    ) -> Option<Arc<CompiledCapToken>> {
+        let cur_idx = self.active_gen.load(Ordering::Acquire) & 1;
+        if let Some(entry) = self.generations[cur_idx].get(&slot) {
+            if let CapCacheEntry::Raw {
+                root_key,
+                raw_token,
+                compiled,
+            } = entry.value()
+            {
+                if root_key == root_verifying_key && raw_token.as_ref() == raw_base64url {
+                    return Some(Arc::clone(compiled));
+                }
+            }
+        }
+        if self.max_cached_chains < 2 {
+            return None;
+        }
+        let prev_idx = cur_idx ^ 1;
+        // Clone Arcs and drop shard guard before promotion so concurrent rotation cannot deadlock.
+        let promoted = self.generations[prev_idx].get(&slot).and_then(|entry| {
+            if let CapCacheEntry::Raw {
+                root_key,
+                raw_token,
+                compiled,
+            } = entry.value()
+            {
+                if root_key == root_verifying_key && raw_token.as_ref() == raw_base64url {
+                    return Some((Arc::clone(raw_token), Arc::clone(compiled)));
+                }
+            }
+            None
+        });
+        if let Some((raw_token, compiled)) = promoted {
+            self.insert_cached(
+                slot,
+                CapCacheEntry::Raw {
+                    root_key: *root_verifying_key,
+                    raw_token,
+                    compiled: Arc::clone(&compiled),
+                },
+            );
+            return Some(compiled);
+        }
+        None
+    }
+
+    fn lookup_structured_cached(
+        &self,
+        slot: u64,
+        digest: &[u8; 32],
+    ) -> Option<Arc<CompiledCapToken>> {
+        let cur_idx = self.active_gen.load(Ordering::Acquire) & 1;
+        if let Some(entry) = self.generations[cur_idx].get(&slot) {
+            if let CapCacheEntry::Structured {
+                digest: stored,
+                compiled,
+            } = entry.value()
+            {
+                if stored == digest {
+                    return Some(Arc::clone(compiled));
+                }
+            }
+        }
+        if self.max_cached_chains < 2 {
+            return None;
+        }
+        let prev_idx = cur_idx ^ 1;
+        let promoted = self.generations[prev_idx].get(&slot).and_then(|entry| {
+            if let CapCacheEntry::Structured {
+                digest: stored,
+                compiled,
+            } = entry.value()
+            {
+                if stored == digest {
+                    return Some(Arc::clone(compiled));
+                }
+            }
+            None
+        });
+        if let Some(compiled) = promoted {
+            self.insert_cached(
+                slot,
+                CapCacheEntry::Structured {
+                    digest: *digest,
+                    compiled: Arc::clone(&compiled),
+                },
+            );
+            return Some(compiled);
+        }
+        None
+    }
+
+    fn insert_cached(&self, slot: u64, entry: CapCacheEntry) {
+        if self.max_cached_chains < 2 {
+            let _gate = self.rotate_gate.lock();
+            let cur_idx = self.active_gen.load(Ordering::Acquire) & 1;
+            if self.generations[cur_idx].len() >= self.max_cached_chains {
+                self.generations[cur_idx].clear();
+            }
+            self.generations[cur_idx].insert(slot, entry);
+            return;
+        }
+
+        let gen_limit = self.max_cached_chains / 2;
+        let cur_idx = self.active_gen.load(Ordering::Acquire) & 1;
+        if self.generations[cur_idx].len() >= gen_limit {
+            let _gate = self.rotate_gate.lock();
+            let active = self.active_gen.load(Ordering::Acquire) & 1;
+            if self.generations[active].len() >= gen_limit {
+                let next = active ^ 1;
+                self.generations[next].clear();
+                self.active_gen.store(next, Ordering::Release);
+            }
+            let target = self.active_gen.load(Ordering::Acquire) & 1;
+            self.generations[target].insert(slot, entry);
+            return;
+        }
+        self.generations[cur_idx].insert(slot, entry);
+    }
+}
+
+fn find_pinned_checksum_in_token(token: &CapToken) -> Option<&str> {
+    for blk in token.blocks.iter().rev() {
+        for caveat in blk.caveats.iter().rev() {
+            if let Caveat::RequireAgentChecksum(chk) = caveat {
+                return Some(chk.as_str());
+            }
+        }
+    }
+    for caveat in token.authority.caveats.iter().rev() {
+        if let Caveat::RequireAgentChecksum(chk) = caveat {
+            return Some(chk.as_str());
+        }
+    }
+    None
 }
 
 mod sig_hex {

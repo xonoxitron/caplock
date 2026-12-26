@@ -1,7 +1,7 @@
 //! Hard `C=SECRET`/`I=UNTRUSTED` Context Split state machine and `Progent` monotonic
 //! taint-gated Policy Decision Point (`TaintPdp`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -200,6 +200,106 @@ pub struct TaintDecision {
 /// Default hard cap on distinct `(session_id, rule/declassifier)` counters tracked in [`TaintPdp`].
 pub const DEFAULT_MAX_TRACKED_SESSIONS: usize = 65_536;
 
+/// Domain separator for per-session [`ProgentRule`] invocation counter keys.
+pub const RULE_COUNTER_DOMAIN: &[u8] = b"caplock.taint.rule_count.v1";
+
+/// Domain separator for per-session [`DeclassifierRule`] invocation counter keys.
+pub const DECLASSIFIER_COUNTER_DOMAIN: &[u8] = b"caplock.taint.decl_count.v1";
+
+/// Computes a collision-resistant 16-byte `BLAKE3` composite counter key for
+/// `(domain, session_id, scope)` using unambiguous length-prefixed framing with zero heap
+/// allocations.
+#[must_use]
+pub fn composite_counter_key(domain: &[u8], session_id: &str, scope: &str) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(
+        &u64::try_from(domain.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(domain);
+    hasher.update(
+        &u64::try_from(session_id.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(session_id.as_bytes());
+    hasher.update(&u64::try_from(scope.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(scope.as_bytes());
+    let mut out = [0_u8; 16];
+    hasher.finalize_xof().fill(&mut out);
+    out
+}
+
+/// Counter namespace distinguishing [`ProgentRule`] vs [`DeclassifierRule`] session accounting
+/// tables inside a [`SessionCounterStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CounterKind {
+    /// Per-session [`ProgentRule`] invocation counter table.
+    Rule,
+    /// Per-session [`DeclassifierRule`] invocation counter table.
+    Declassifier,
+}
+
+/// Thread-safe per-session counter store used by [`TaintPdp::evaluate_with_counters`].
+///
+/// Decoupling mutable per-session call counts from immutable [`TaintPdp`] policy snapshots allows
+/// concurrent callers (such as `caplock-proxy`) to evaluate policies wait-free through
+/// `ArcSwap<TaintPdp>` while tracking counters in a lock-free sharded map
+/// (e.g., `DashMap<[u8; 16], AtomicU32>`).
+pub trait SessionCounterStore: Send + Sync {
+    /// Read-only pre-check returning `true` iff `key` in `kind` can be incremented without
+    /// exceeding `limit` or inserting past `max_tracked_sessions`.
+    ///
+    /// Implementations MUST NOT mutate state or insert entries during this check so denied
+    /// downstream requests never burn quota or pollute the bounded session table.
+    fn can_increment(
+        &self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> bool;
+
+    /// Atomically checks and increments `key` in `kind` by `1` iff its pre-increment count is
+    /// strictly less than `limit` and inserting a new entry does not exceed
+    /// `max_tracked_sessions`.
+    ///
+    /// Returns `Some(new_count)` on success or `None` if either `limit` or
+    /// `max_tracked_sessions` would be exceeded. Implementations MUST fail closed and MUST NOT
+    /// insert an entry when `limit == 0` or capacity is full.
+    fn try_increment(
+        &self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> Option<u32>;
+
+    /// Rolls back a prior [`Self::try_increment`] call for `key` in `kind` when a sibling
+    /// counter in a multi-rule intersection fails to commit.
+    ///
+    /// Implementations should decrement the counter by `1` and reclaim the entry if it returns
+    /// to `0` so denied requests never leak capacity.
+    fn rollback_increment(&self, kind: CounterKind, key: [u8; 16]);
+}
+
+/// Internal compiled policy snapshot separated from mutable counters so both
+/// `&mut self` [`TaintPdp::evaluate_invocation`] and `&self` [`TaintPdp::evaluate_with_counters`]
+/// share a single zero-allocation evaluation engine without locks or `RefCell`.
+#[derive(Debug, Clone)]
+struct PolicyState {
+    fail_closed_unknown_sinks: bool,
+    max_tracked_sessions: usize,
+    rules: Vec<ProgentRule>,
+    /// Exact non-wildcard `tool_pattern -> index into rules` for `O(1)` lookup.
+    exact_rules: HashMap<String, usize>,
+    /// Wildcard `(prefix_without_star, index into rules)` sorted by descending prefix length so
+    /// the first `.starts_with(prefix)` hit is guaranteed to be the longest match.
+    prefix_rules: Vec<(String, usize)>,
+    declassifiers: BTreeMap<String, DeclassifierRule>,
+}
+
 /// Deterministic `Progent` monotonic taint-gated Policy Decision Point (PDP).
 ///
 /// Blocks tainted tool invocations (defeating `APEX` and `MCPTox` pivots), blocks secret
@@ -207,12 +307,9 @@ pub const DEFAULT_MAX_TRACKED_SESSIONS: usize = 65_536;
 /// per-session call and payload caps.
 #[derive(Debug, Clone)]
 pub struct TaintPdp {
-    fail_closed_unknown_sinks: bool,
-    max_tracked_sessions: usize,
-    rules: Vec<ProgentRule>,
-    declassifiers: BTreeMap<String, DeclassifierRule>,
-    rule_call_counts: BTreeMap<(String, String), u32>,
-    declassifier_call_counts: BTreeMap<(String, String), u32>,
+    policy: PolicyState,
+    rule_call_counts: HashMap<[u8; 16], u32>,
+    declassifier_call_counts: HashMap<[u8; 16], u32>,
 }
 
 impl Default for TaintPdp {
@@ -232,13 +329,30 @@ impl TaintPdp {
     #[must_use]
     pub fn with_max_tracked_sessions(max_tracked_sessions: usize) -> Self {
         Self {
-            fail_closed_unknown_sinks: true,
-            max_tracked_sessions: max_tracked_sessions.max(1),
-            rules: Vec::new(),
-            declassifiers: BTreeMap::new(),
-            rule_call_counts: BTreeMap::new(),
-            declassifier_call_counts: BTreeMap::new(),
+            policy: PolicyState {
+                fail_closed_unknown_sinks: true,
+                max_tracked_sessions: max_tracked_sessions.max(1),
+                rules: Vec::new(),
+                exact_rules: HashMap::new(),
+                prefix_rules: Vec::new(),
+                declassifiers: BTreeMap::new(),
+            },
+            rule_call_counts: HashMap::new(),
+            declassifier_call_counts: HashMap::new(),
         }
+    }
+
+    /// Returns the configured maximum number of distinct session counter entries tracked per
+    /// counter namespace (`Rule` and `Declassifier`).
+    #[must_use]
+    pub const fn max_tracked_sessions(&self) -> usize {
+        self.policy.max_tracked_sessions
+    }
+
+    /// Returns the currently registered [`ProgentRule`] slice.
+    #[must_use]
+    pub fn rules(&self) -> &[ProgentRule] {
+        &self.policy.rules
     }
 
     /// Creates a `TaintPdp` preloaded with secure enterprise defaults covering Tier-0 IAM/shell,
@@ -289,15 +403,7 @@ impl TaintPdp {
     /// `tool_pattern` during configuration. Use [`Self::narrow_rule`] for runtime monotonic
     /// narrowing that rejects any permission widening.
     pub fn register_rule(&mut self, rule: ProgentRule) {
-        if let Some(existing) = self
-            .rules
-            .iter_mut()
-            .find(|r| r.tool_pattern == rule.tool_pattern)
-        {
-            *existing = rule;
-        } else {
-            self.rules.push(rule);
-        }
+        self.policy.register_rule(rule);
     }
 
     /// Monotonically narrows an existing [`ProgentRule`]. Rejects any attempt to loosen
@@ -314,14 +420,227 @@ impl TaintPdp {
         new_max_calls: Option<u32>,
         new_max_payload_bytes: Option<usize>,
     ) -> Result<(), TaintError> {
-        let Some(existing) = self
-            .rules
-            .iter_mut()
-            .find(|r| r.tool_pattern == tool_pattern)
-        else {
+        self.policy.narrow_rule(
+            tool_pattern,
+            new_max_allowed_taint_c,
+            new_required_min_integrity,
+            new_requires_ebdp,
+            new_max_calls,
+            new_max_payload_bytes,
+        )
+    }
+
+    /// Registers a bounded [`DeclassifierRule`].
+    pub fn register_declassifier(&mut self, rule: DeclassifierRule) {
+        self.policy.declassifiers.insert(rule.id.clone(), rule);
+    }
+
+    /// Evaluates a proposed tool invocation against Hard Context Split, `Progent` taint rules,
+    /// declassifier bounds, and per-session call/payload caps using this instance's internal
+    /// single-threaded counter tables.
+    ///
+    /// Counter mutations are committed atomically ONLY after all security invariants pass, so
+    /// denied invocations never burn declassifier quotas or pollute the bounded session table.
+    ///
+    /// # Errors
+    /// Returns [`TaintError`] describing the exact deterministic security invariant that blocked the call.
+    pub fn evaluate_invocation(
+        &mut self,
+        req: &ToolInvocationRequest<'_>,
+    ) -> Result<TaintDecision, TaintError> {
+        let mut local = LocalMapCounters {
+            rule_counts: &mut self.rule_call_counts,
+            decl_counts: &mut self.declassifier_call_counts,
+        };
+        self.policy.evaluate(req, &mut local)
+    }
+
+    /// Evaluates a proposed tool invocation against Hard Context Split, `Progent` taint rules,
+    /// declassifier bounds, and per-session call/payload caps using an external concurrent
+    /// [`SessionCounterStore`] without requiring `&mut self`.
+    ///
+    /// Suitable for wait-free shared `Arc<TaintPdp>` / `ArcSwap<TaintPdp>` hot paths paired with
+    /// sharded atomic counters.
+    ///
+    /// # Errors
+    /// Returns [`TaintError`] describing the exact deterministic security invariant that blocked the call.
+    pub fn evaluate_with_counters<C: SessionCounterStore + ?Sized>(
+        &self,
+        req: &ToolInvocationRequest<'_>,
+        counters: &C,
+    ) -> Result<TaintDecision, TaintError> {
+        let mut adapter = SharedCounterAdapter(counters);
+        self.policy.evaluate(req, &mut adapter)
+    }
+}
+
+trait CounterBackend {
+    fn can_increment(
+        &self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> bool;
+
+    fn try_increment(
+        &mut self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> Option<u32>;
+
+    fn rollback_increment(&mut self, kind: CounterKind, key: [u8; 16]);
+}
+
+struct LocalMapCounters<'a> {
+    rule_counts: &'a mut HashMap<[u8; 16], u32>,
+    decl_counts: &'a mut HashMap<[u8; 16], u32>,
+}
+
+impl LocalMapCounters<'_> {
+    fn map_ref(&self, kind: CounterKind) -> &HashMap<[u8; 16], u32> {
+        match kind {
+            CounterKind::Rule => self.rule_counts,
+            CounterKind::Declassifier => self.decl_counts,
+        }
+    }
+
+    fn map_mut(&mut self, kind: CounterKind) -> &mut HashMap<[u8; 16], u32> {
+        match kind {
+            CounterKind::Rule => self.rule_counts,
+            CounterKind::Declassifier => self.decl_counts,
+        }
+    }
+}
+
+impl CounterBackend for LocalMapCounters<'_> {
+    fn can_increment(
+        &self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> bool {
+        let map = self.map_ref(kind);
+        match map.get(&key).copied() {
+            Some(current) => current < limit,
+            None => limit > 0 && map.len() < max_tracked_sessions,
+        }
+    }
+
+    fn try_increment(
+        &mut self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> Option<u32> {
+        let map = self.map_mut(kind);
+        if let Some(count) = map.get_mut(&key) {
+            if *count >= limit {
+                return None;
+            }
+            *count = count.saturating_add(1);
+            Some(*count)
+        } else {
+            if limit == 0 || map.len() >= max_tracked_sessions {
+                return None;
+            }
+            map.insert(key, 1);
+            Some(1)
+        }
+    }
+
+    fn rollback_increment(&mut self, kind: CounterKind, key: [u8; 16]) {
+        let map = self.map_mut(kind);
+        if let Some(count) = map.get_mut(&key) {
+            if *count <= 1 {
+                map.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+struct SharedCounterAdapter<'a, C: SessionCounterStore + ?Sized>(&'a C);
+
+impl<C: SessionCounterStore + ?Sized> CounterBackend for SharedCounterAdapter<'_, C> {
+    fn can_increment(
+        &self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> bool {
+        self.0.can_increment(kind, key, limit, max_tracked_sessions)
+    }
+
+    fn try_increment(
+        &mut self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> Option<u32> {
+        self.0.try_increment(kind, key, limit, max_tracked_sessions)
+    }
+
+    fn rollback_increment(&mut self, kind: CounterKind, key: [u8; 16]) {
+        self.0.rollback_increment(kind, key);
+    }
+}
+
+impl PolicyState {
+    fn find_rule_index(&self, tool_pattern: &str) -> Option<usize> {
+        if let Some(prefix) = tool_pattern.strip_suffix('*') {
+            self.prefix_rules
+                .iter()
+                .find_map(|(p, idx)| (p == prefix).then_some(*idx))
+        } else {
+            self.exact_rules.get(tool_pattern).copied()
+        }
+    }
+
+    fn register_rule(&mut self, rule: ProgentRule) {
+        if let Some(idx) = self.find_rule_index(&rule.tool_pattern) {
+            if let Some(existing) = self.rules.get_mut(idx) {
+                *existing = rule;
+                return;
+            }
+        }
+        let idx = self.rules.len();
+        if let Some(prefix) = rule.tool_pattern.strip_suffix('*') {
+            self.prefix_rules.push((prefix.to_owned(), idx));
+            self.prefix_rules
+                .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        } else {
+            self.exact_rules.insert(rule.tool_pattern.clone(), idx);
+        }
+        self.rules.push(rule);
+    }
+
+    fn narrow_rule(
+        &mut self,
+        tool_pattern: &str,
+        new_max_allowed_taint_c: u32,
+        new_required_min_integrity: IntegrityLevel,
+        new_requires_ebdp: bool,
+        new_max_calls: Option<u32>,
+        new_max_payload_bytes: Option<usize>,
+    ) -> Result<(), TaintError> {
+        let Some(idx) = self.find_rule_index(tool_pattern) else {
             return Err(TaintError::NonMonotonicPolicy {
                 tool_pattern: tool_pattern.to_string(),
                 reason: "rule not found to narrow".to_string(),
+            });
+        };
+        let Some(existing) = self.rules.get_mut(idx) else {
+            return Err(TaintError::NonMonotonicPolicy {
+                tool_pattern: tool_pattern.to_string(),
+                reason: "rule index out of bounds".to_string(),
             });
         };
 
@@ -381,22 +700,10 @@ impl TaintPdp {
         Ok(())
     }
 
-    /// Registers a bounded [`DeclassifierRule`].
-    pub fn register_declassifier(&mut self, rule: DeclassifierRule) {
-        self.declassifiers.insert(rule.id.clone(), rule);
-    }
-
-    /// Evaluates a proposed tool invocation against Hard Context Split, `Progent` taint rules,
-    /// declassifier bounds, and per-session call/payload caps.
-    ///
-    /// Counter mutations are committed atomically ONLY after all security invariants pass, so
-    /// denied invocations never burn declassifier quotas or pollute the bounded session table.
-    ///
-    /// # Errors
-    /// Returns [`TaintError`] describing the exact deterministic security invariant that blocked the call.
-    pub fn evaluate_invocation(
-        &mut self,
+    fn evaluate<B: CounterBackend>(
+        &self,
         req: &ToolInvocationRequest<'_>,
+        counters: &mut B,
     ) -> Result<TaintDecision, TaintError> {
         // 1. Fold context + all argument taint labels in the (C, I) lattice.
         let mut combined = req.context_label;
@@ -405,23 +712,12 @@ impl TaintPdp {
         }
 
         // 2. Hard fail on poisoned flow or Hard Context Split violation (C=SECRET && I=UNTRUSTED).
-        if combined.is_violation() {
-            return Err(TaintError::FlowPoisoned {
-                taint_i: combined.taint_i,
-            });
-        }
-        if combined.violates_context_split() {
-            return Err(TaintError::HardContextSplitViolation {
-                taint_c: combined.taint_c,
-                taint_i: combined.taint_i,
-            });
-        }
+        check_label_health(combined)?;
 
         // 3. Match most-specific Progent rule(s) independently for tool_name and sink_uri.
         //    When both match distinct rules, enforce their strictest intersection so a permissive
         //    sink_uri pattern can never shadow a strict tool_name policy (or vice versa).
-        let matched = self.match_rules(req.tool_name, req.sink_uri);
-        let Some(matched) = matched else {
+        let Some(matched) = self.match_rules(req.tool_name, req.sink_uri) else {
             if self.fail_closed_unknown_sinks {
                 return Err(TaintError::UnknownSinkDenied {
                     tool: req.tool_name.to_string(),
@@ -439,26 +735,15 @@ impl TaintPdp {
 
         // 4. Optional bounded declassifier transition (validated read-only BEFORE committing counters).
         let mut effective = combined;
-        let mut declassifier_commit_key: Option<(String, String)> = None;
-        let mut used_declassifier = None;
+        let mut declassifier_commit: Option<([u8; 16], &str, u32)> = None;
         if let Some(decl_id) = req.declassifier_id {
-            let (next_label, key) = self.validate_declassifier(decl_id, req, combined)?;
+            let (next_label, decl_key, decl_scope, decl_limit) =
+                self.validate_declassifier(decl_id, req, combined, counters)?;
             effective = next_label;
-            declassifier_commit_key = Some(key);
-            used_declassifier = Some(decl_id.to_string());
+            declassifier_commit = Some((decl_key, decl_scope, decl_limit));
 
             // Re-enforce Hard Context Split on the declassified output label.
-            if effective.is_violation() {
-                return Err(TaintError::FlowPoisoned {
-                    taint_i: effective.taint_i,
-                });
-            }
-            if effective.violates_context_split() {
-                return Err(TaintError::HardContextSplitViolation {
-                    taint_c: effective.taint_c,
-                    taint_i: effective.taint_i,
-                });
-            }
+            check_label_health(effective)?;
         }
 
         // 5. Confidentiality exfiltration check: every set bit in effective.taint_c must be allowed.
@@ -481,74 +766,95 @@ impl TaintPdp {
             });
         }
 
-        // 7. Payload size & per-session call caps (read-only validation first, then atomic commit).
+        // 7. Payload size check.
         if let Some((scope, max_bytes)) = matched.max_payload_bytes {
             if req.payload_bytes > max_bytes {
                 return Err(TaintError::PayloadCapExceeded {
-                    scope,
+                    scope: scope.to_owned(),
                     actual: req.payload_bytes,
                     limit: max_bytes,
                 });
             }
         }
 
-        let rule_commit_keys = self.validate_rule_call_caps(req.session_id, &matched.call_caps)?;
-
-        // 8. All invariants passed — commit declassifier and rule call counters atomically.
-        if let Some(key) = declassifier_commit_key {
-            let count = self.declassifier_call_counts.entry(key).or_insert(0);
-            *count = count.saturating_add(1);
-        }
-        for key in rule_commit_keys {
-            let count = self.rule_call_counts.entry(key).or_insert(0);
-            *count = count.saturating_add(1);
-        }
+        // 8. All static invariants passed — commit declassifier and rule call counters atomically,
+        //    rolling back prior increments if a sibling rule cap fails in a multi-rule intersection.
+        self.commit_counters(
+            req.session_id,
+            declassifier_commit,
+            &matched.call_caps[..matched.call_caps_len],
+            counters,
+        )?;
 
         Ok(TaintDecision {
             effective_label: effective,
             requires_ebdp: matched.requires_ebdp,
-            matched_rule: matched.matched_rule,
+            matched_rule: matched.matched_rule.to_owned(),
             sink_class: matched.sink_class,
-            used_declassifier,
+            used_declassifier: declassifier_commit.map(|(_, scope, _)| scope.to_owned()),
         })
     }
 
-    fn validate_rule_call_caps(
+    fn commit_counters<B: CounterBackend>(
         &self,
         session_id: &str,
-        call_caps: &[(String, u32)],
-    ) -> Result<Vec<(String, String)>, TaintError> {
-        let mut commit_keys = Vec::with_capacity(call_caps.len());
-        let mut new_entries: usize = 0;
-        for (pattern, max_calls) in call_caps {
-            let key = (session_id.to_string(), pattern.clone());
-            let existing = self.rule_call_counts.get(&key).copied();
-            if existing.unwrap_or(0) >= *max_calls {
+        declassifier_commit: Option<([u8; 16], &str, u32)>,
+        rule_call_caps: &[(&str, u32)],
+        counters: &mut B,
+    ) -> Result<(), TaintError> {
+        let mut committed_decl: Option<[u8; 16]> = None;
+        if let Some((decl_key, decl_scope, decl_limit)) = declassifier_commit {
+            if counters
+                .try_increment(
+                    CounterKind::Declassifier,
+                    decl_key,
+                    decl_limit,
+                    self.max_tracked_sessions,
+                )
+                .is_none()
+            {
                 return Err(TaintError::SessionCallCapExceeded {
-                    scope: pattern.clone(),
-                    limit: *max_calls,
+                    scope: decl_scope.to_owned(),
+                    limit: decl_limit,
                 });
             }
-            if existing.is_none() {
-                new_entries += 1;
-                if self.rule_call_counts.len() + new_entries > self.max_tracked_sessions {
-                    return Err(TaintError::SessionCallCapExceeded {
-                        scope: pattern.clone(),
-                        limit: *max_calls,
-                    });
-                }
-            }
-            commit_keys.push(key);
+            committed_decl = Some(decl_key);
         }
-        Ok(commit_keys)
+
+        let mut committed_rules = [[0_u8; 16]; 2];
+        let mut committed_rules_len = 0_usize;
+        for &(pattern, max_calls) in rule_call_caps {
+            let key = composite_counter_key(RULE_COUNTER_DOMAIN, session_id, pattern);
+            if counters
+                .try_increment(CounterKind::Rule, key, max_calls, self.max_tracked_sessions)
+                .is_none()
+            {
+                for &prev_key in &committed_rules[..committed_rules_len] {
+                    counters.rollback_increment(CounterKind::Rule, prev_key);
+                }
+                if let Some(decl_key) = committed_decl {
+                    counters.rollback_increment(CounterKind::Declassifier, decl_key);
+                }
+                return Err(TaintError::SessionCallCapExceeded {
+                    scope: pattern.to_owned(),
+                    limit: max_calls,
+                });
+            }
+            if let Some(slot) = committed_rules.get_mut(committed_rules_len) {
+                *slot = key;
+                committed_rules_len += 1;
+            }
+        }
+        Ok(())
     }
 
-    fn validate_declassifier(
-        &self,
+    fn validate_declassifier<'a, B: CounterBackend>(
+        &'a self,
         decl_id: &str,
         req: &ToolInvocationRequest<'_>,
         combined: TaintLabel,
-    ) -> Result<(TaintLabel, (String, String)), TaintError> {
+        counters: &B,
+    ) -> Result<(TaintLabel, [u8; 16], &'a str, u32), TaintError> {
         let Some(decl) = self.declassifiers.get(decl_id) else {
             return Err(TaintError::DeclassifierDenied {
                 declassifier_id: decl_id.to_string(),
@@ -579,16 +885,13 @@ impl TaintPdp {
             });
         }
 
-        let key = (req.session_id.to_string(), decl.id.clone());
-        let existing = self.declassifier_call_counts.get(&key).copied();
-        let current = existing.unwrap_or(0);
-        if current >= decl.max_calls_per_session {
-            return Err(TaintError::SessionCallCapExceeded {
-                scope: decl.id.clone(),
-                limit: decl.max_calls_per_session,
-            });
-        }
-        if existing.is_none() && self.declassifier_call_counts.len() >= self.max_tracked_sessions {
+        let key = composite_counter_key(DECLASSIFIER_COUNTER_DOMAIN, req.session_id, &decl.id);
+        if !counters.can_increment(
+            CounterKind::Declassifier,
+            key,
+            decl.max_calls_per_session,
+            self.max_tracked_sessions,
+        ) {
             return Err(TaintError::SessionCallCapExceeded {
                 scope: decl.id.clone(),
                 limit: decl.max_calls_per_session,
@@ -609,76 +912,110 @@ impl TaintPdp {
             combined.taint_i
         };
 
-        Ok((TaintLabel::new(decl.output_c_mask, new_i), key))
+        Ok((
+            TaintLabel::new(decl.output_c_mask, new_i),
+            key,
+            decl.id.as_str(),
+            decl.max_calls_per_session,
+        ))
     }
 
-    fn match_rules(&self, tool_name: &str, sink_uri: &str) -> Option<EffectiveMatchedRule> {
-        let tool_rule = self.match_single(tool_name);
-        let sink_rule = self.match_single(sink_uri);
+    fn match_rules(&self, tool_name: &str, sink_uri: &str) -> Option<MatchedRuleRefs<'_>> {
+        let tool_idx = self.match_single_index(tool_name);
+        let sink_idx = self.match_single_index(sink_uri);
 
-        match (tool_rule, sink_rule) {
+        match (tool_idx, sink_idx) {
             (None, None) => None,
-            (Some(r), None) | (None, Some(r)) => Some(EffectiveMatchedRule::from_single(r)),
-            (Some(t), Some(s)) if t.tool_pattern == s.tool_pattern => {
-                Some(EffectiveMatchedRule::from_single(t))
+            (Some(idx), None) | (None, Some(idx)) => {
+                self.rules.get(idx).map(MatchedRuleRefs::from_single)
             }
-            (Some(t), Some(s)) => Some(EffectiveMatchedRule::intersect(t, s)),
+            (Some(t), Some(s)) if t == s => self.rules.get(t).map(MatchedRuleRefs::from_single),
+            (Some(t), Some(s)) => match (self.rules.get(t), self.rules.get(s)) {
+                (Some(tool_rule), Some(sink_rule)) => {
+                    Some(MatchedRuleRefs::intersect(tool_rule, sink_rule))
+                }
+                (Some(r), None) | (None, Some(r)) => Some(MatchedRuleRefs::from_single(r)),
+                (None, None) => None,
+            },
         }
     }
 
-    fn match_single(&self, candidate: &str) -> Option<&ProgentRule> {
-        // Exact non-wildcard match takes priority over wildcard prefixes; longest wildcard prefix wins.
-        if let Some(exact) = self
-            .rules
-            .iter()
-            .find(|r| !r.tool_pattern.ends_with('*') && r.tool_pattern == candidate)
-        {
-            return Some(exact);
+    fn match_single_index(&self, candidate: &str) -> Option<usize> {
+        // O(1) exact non-wildcard match takes priority over wildcard prefixes.
+        if let Some(&idx) = self.exact_rules.get(candidate) {
+            return Some(idx);
         }
-
-        self.rules
-            .iter()
-            .filter(|r| pattern_matches(&r.tool_pattern, candidate))
-            .max_by_key(|r| r.tool_pattern.len())
+        // prefix_rules is pre-sorted by descending prefix length, so the first hit is longest match.
+        for (prefix, idx) in &self.prefix_rules {
+            if candidate.starts_with(prefix.as_str()) {
+                return Some(*idx);
+            }
+        }
+        None
     }
 }
 
-struct EffectiveMatchedRule {
-    matched_rule: String,
+const fn check_label_health(label: TaintLabel) -> Result<(), TaintError> {
+    if label.is_violation() {
+        return Err(TaintError::FlowPoisoned {
+            taint_i: label.taint_i,
+        });
+    }
+    if label.violates_context_split() {
+        return Err(TaintError::HardContextSplitViolation {
+            taint_c: label.taint_c,
+            taint_i: label.taint_i,
+        });
+    }
+    Ok(())
+}
+
+/// Zero-allocation stack-resident view of 1 or 2 intersected [`ProgentRule`] entries.
+struct MatchedRuleRefs<'a> {
+    matched_rule: &'a str,
     sink_class: SinkClass,
     max_allowed_taint_c: u32,
     required_min_integrity: IntegrityLevel,
     requires_ebdp: bool,
-    max_payload_bytes: Option<(String, usize)>,
-    call_caps: Vec<(String, u32)>,
+    max_payload_bytes: Option<(&'a str, usize)>,
+    call_caps: [(&'a str, u32); 2],
+    call_caps_len: usize,
 }
 
-impl EffectiveMatchedRule {
-    fn from_single(rule: &ProgentRule) -> Self {
-        let call_caps = rule
-            .max_calls_per_session
-            .map(|limit| vec![(rule.tool_pattern.clone(), limit)])
-            .unwrap_or_default();
+impl<'a> MatchedRuleRefs<'a> {
+    fn from_single(rule: &'a ProgentRule) -> Self {
+        let mut call_caps = [("", 0_u32); 2];
+        let mut call_caps_len = 0_usize;
+        if let Some(limit) = rule.max_calls_per_session {
+            call_caps[0] = (rule.tool_pattern.as_str(), limit);
+            call_caps_len = 1;
+        }
         Self {
-            matched_rule: rule.tool_pattern.clone(),
+            matched_rule: rule.tool_pattern.as_str(),
             sink_class: rule.sink_class,
             max_allowed_taint_c: rule.max_allowed_taint_c,
             required_min_integrity: rule.required_min_integrity,
             requires_ebdp: rule.requires_ebdp,
             max_payload_bytes: rule
                 .max_payload_bytes
-                .map(|limit| (rule.tool_pattern.clone(), limit)),
+                .map(|limit| (rule.tool_pattern.as_str(), limit)),
             call_caps,
+            call_caps_len,
         }
     }
 
-    fn intersect(tool_rule: &ProgentRule, sink_rule: &ProgentRule) -> Self {
-        let sink_class = if sink_class_severity(sink_rule.sink_class)
-            > sink_class_severity(tool_rule.sink_class)
-        {
+    fn intersect(tool_rule: &'a ProgentRule, sink_rule: &'a ProgentRule) -> Self {
+        let sink_more_severe =
+            sink_class_severity(sink_rule.sink_class) > sink_class_severity(tool_rule.sink_class);
+        let sink_class = if sink_more_severe {
             sink_rule.sink_class
         } else {
             tool_rule.sink_class
+        };
+        let matched_rule = if sink_more_severe {
+            sink_rule.tool_pattern.as_str()
+        } else {
+            tool_rule.tool_pattern.as_str()
         };
         let required_min_integrity = if (sink_rule.required_min_integrity as u8)
             < (tool_rule.required_min_integrity as u8)
@@ -690,29 +1027,25 @@ impl EffectiveMatchedRule {
         let max_payload_bytes = match (tool_rule.max_payload_bytes, sink_rule.max_payload_bytes) {
             (Some(a), Some(b)) => {
                 if b < a {
-                    Some((sink_rule.tool_pattern.clone(), b))
+                    Some((sink_rule.tool_pattern.as_str(), b))
                 } else {
-                    Some((tool_rule.tool_pattern.clone(), a))
+                    Some((tool_rule.tool_pattern.as_str(), a))
                 }
             }
-            (Some(a), None) => Some((tool_rule.tool_pattern.clone(), a)),
-            (None, Some(b)) => Some((sink_rule.tool_pattern.clone(), b)),
+            (Some(a), None) => Some((tool_rule.tool_pattern.as_str(), a)),
+            (None, Some(b)) => Some((sink_rule.tool_pattern.as_str(), b)),
             (None, None) => None,
         };
-        let mut call_caps = Vec::new();
+        let mut call_caps = [("", 0_u32); 2];
+        let mut call_caps_len = 0_usize;
         if let Some(a) = tool_rule.max_calls_per_session {
-            call_caps.push((tool_rule.tool_pattern.clone(), a));
+            call_caps[call_caps_len] = (tool_rule.tool_pattern.as_str(), a);
+            call_caps_len += 1;
         }
         if let Some(b) = sink_rule.max_calls_per_session {
-            call_caps.push((sink_rule.tool_pattern.clone(), b));
+            call_caps[call_caps_len] = (sink_rule.tool_pattern.as_str(), b);
+            call_caps_len += 1;
         }
-        let matched_rule = if sink_class_severity(sink_rule.sink_class)
-            > sink_class_severity(tool_rule.sink_class)
-        {
-            sink_rule.tool_pattern.clone()
-        } else {
-            tool_rule.tool_pattern.clone()
-        };
 
         Self {
             matched_rule,
@@ -722,6 +1055,7 @@ impl EffectiveMatchedRule {
             requires_ebdp: tool_rule.requires_ebdp || sink_rule.requires_ebdp,
             max_payload_bytes,
             call_caps,
+            call_caps_len,
         }
     }
 }
@@ -734,14 +1068,4 @@ const fn sink_class_severity(class: SinkClass) -> u8 {
         SinkClass::SecretStore => 3,
         SinkClass::Tier0Critical => 4,
     }
-}
-
-fn pattern_matches(pattern: &str, candidate: &str) -> bool {
-    if pattern == candidate {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return candidate.starts_with(prefix);
-    }
-    false
 }

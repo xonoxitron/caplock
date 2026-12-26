@@ -29,6 +29,8 @@ async fn main() -> ExitCode {
         Command::Revoke(args) => commands::revoke::run(args, theme).await,
         Command::AuditMcp(args) => commands::audit_mcp::run(args, theme).await,
         Command::Demo(args) => commands::demo::run(args, theme).await,
+        Command::Bench(args) => commands::bench::run(args, theme).await,
+        Command::Policy { action } => commands::policy::run(action, theme),
     };
 
     match result {

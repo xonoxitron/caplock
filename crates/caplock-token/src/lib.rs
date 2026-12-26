@@ -12,8 +12,8 @@ pub mod spiffe;
 
 pub use attenuation::{
     AttenuationBlock, AuthorityBlock, AuthorizationDecision, AuthorizationQuery, CapToken,
-    CapTokenVerifier, Caveat, ContextClass, EffectiveCaveats, MintAuthorityParams,
-    CAPTOKEN_AUTHORITY_DOMAIN, CAPTOKEN_BLOCK_DOMAIN,
+    CapTokenVerifier, Caveat, CompiledCapToken, ContextClass, EffectiveCaveats,
+    MintAuthorityParams, CAPTOKEN_AUTHORITY_DOMAIN, CAPTOKEN_BLOCK_DOMAIN,
 };
 pub use bundle::{
     compute_agent_checksum, compute_bundle_digest, compute_keyid, compute_mcp_root, dsse_pae,

@@ -6,24 +6,23 @@
 //! and decision latency in microseconds, plus HMAC-SHA256 `X-Caplock-Receipt-Ref` headers.
 
 use std::collections::VecDeque;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::JoinHandle;
 
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use caplock_token::{
     compute_keyid, dsse_pae, DsseEnvelope, DsseSignature, DSSE_IN_TOTO_PAYLOAD_TYPE,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 use hmac::{Hmac, Mac as _};
-use intentseal_verify::{
-    canonicalize_jcs_value, sign_detached_ed25519_str, verify_detached_ed25519_str,
-};
+use intentseal_verify::{verify_detached_ed25519_str, write_jcs_string_into};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
@@ -77,6 +76,12 @@ pub struct ActionReceiptV1 {
     pub class_uid: u32,
     /// 32-character lowercase hex `OpenTelemetry` `trace_id`.
     pub trace_id: String,
+    /// Optional 16-character lowercase hex W3C Trace Context `span_id` minted for this proxy hop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    /// Optional 16-character lowercase hex W3C Trace Context `parent_span_id` from incoming `traceparent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
     /// Event timestamp in Unix milliseconds.
     pub timestamp_ms: u64,
     /// Active proxy operational mode (`"observe"` or `"enforce"`).
@@ -135,20 +140,184 @@ pub struct SignedActionReceipt {
     pub receipt_ref: String,
 }
 
-/// Computes the canonical RFC 8785 JCS string signed by [`ActionReceiptV1`] (`"sig"` excluded).
+/// Computes the canonical RFC 8785 JCS string signed by [`ActionReceiptV1`] (`"sig"` excluded)
+/// in a single allocation-free-of-`Value` pass.
 ///
 /// # Errors
-/// Returns [`ProxyError::Canonicalization`] if JSON serialization or JCS canonicalization fails.
+/// Returns [`ProxyError::Canonicalization`] if JCS encoding fails.
 pub fn action_receipt_signing_jcs(receipt: &ActionReceiptV1) -> Result<String, ProxyError> {
-    let mut val = serde_json::to_value(receipt)
-        .map_err(|e| ProxyError::Canonicalization(format!("receipt serialize error: {e}")))?;
-    let Value::Object(ref mut map) = val else {
-        return Err(ProxyError::Canonicalization(
-            "ActionReceiptV1 did not serialize to a JSON object".to_string(),
-        ));
+    let (jcs, _) = serialize_receipt_jcs_split(receipt);
+    Ok(jcs)
+}
+
+/// Serializes `receipt` directly into canonical RFC 8785 JCS without `"sig"`, returning
+/// `(signing_jcs, sig_insert_offset)` where `sig_insert_offset` is the exact byte index right
+/// after `"schema":"..."` where `,"sig":"..."` belongs in canonical UTF-16 key order.
+fn serialize_receipt_jcs_split(r: &ActionReceiptV1) -> (String, usize) {
+    let mut out = String::with_capacity(512);
+    out.push('{');
+    let mut first = true;
+
+    let push_opt_str = |out: &mut String, first: &mut bool, key: &str, val: Option<&str>| {
+        if let Some(v) = val {
+            if !*first {
+                out.push(',');
+            }
+            *first = false;
+            out.push('"');
+            out.push_str(key);
+            out.push_str("\":");
+            write_jcs_string_into(v, out);
+        }
     };
-    map.remove("sig");
-    canonicalize_jcs_value(&val).map_err(ProxyError::from)
+    let push_str = |out: &mut String, first: &mut bool, key: &str, val: &str| {
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        out.push('"');
+        out.push_str(key);
+        out.push_str("\":");
+        write_jcs_string_into(val, out);
+    };
+    let push_u64 = |out: &mut String, first: &mut bool, key: &str, val: u64| {
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        let _ = write!(out, "\"{key}\":{val}");
+    };
+
+    // Strict RFC 8785 UTF-16 / ASCII key order across all 26 fields of ActionReceiptV1:
+    push_opt_str(
+        &mut out,
+        &mut first,
+        "actor_spiffe_id",
+        r.actor_spiffe_id.as_deref(),
+    );
+    push_opt_str(
+        &mut out,
+        &mut first,
+        "agent_checksum",
+        r.agent_checksum.as_deref(),
+    );
+    push_u64(&mut out, &mut first, "class_uid", u64::from(r.class_uid));
+    let decision_str = match r.decision {
+        ReceiptDecision::Allow => "ALLOW",
+        ReceiptDecision::Deny => "DENY",
+        ReceiptDecision::ShadowFinding => "SHADOW_FINDING",
+    };
+    push_str(&mut out, &mut first, "decision", decision_str);
+    push_u64(
+        &mut out,
+        &mut first,
+        "decision_latency_us",
+        r.decision_latency_us,
+    );
+    push_str(&mut out, &mut first, "epoch_prefix", &r.epoch_prefix);
+    push_u64(
+        &mut out,
+        &mut first,
+        "http_status",
+        u64::from(r.http_status),
+    );
+    push_opt_str(
+        &mut out,
+        &mut first,
+        "lineage_hex",
+        r.lineage_hex.as_deref(),
+    );
+    push_str(&mut out, &mut first, "method", &r.method);
+    push_str(&mut out, &mut first, "ocsf_version", &r.ocsf_version);
+    push_opt_str(
+        &mut out,
+        &mut first,
+        "parent_span_id",
+        r.parent_span_id.as_deref(),
+    );
+    push_str(&mut out, &mut first, "proxy_mode", &r.proxy_mode);
+    push_str(&mut out, &mut first, "proxy_spiffe_id", &r.proxy_spiffe_id);
+    push_str(&mut out, &mut first, "reason_code", &r.reason_code);
+    push_str(&mut out, &mut first, "receipt_id", &r.receipt_id);
+    push_str(&mut out, &mut first, "route_kind", &r.route_kind);
+    push_str(&mut out, &mut first, "schema", &r.schema);
+
+    // `"sig"` sorts strictly between `"schema"` and `"span_id"` / `"spend_microusd"` / `"taint_c"`.
+    let sig_insert_offset = out.len();
+
+    push_opt_str(&mut out, &mut first, "span_id", r.span_id.as_deref());
+    if let Some(spend) = r.spend_microusd {
+        push_u64(&mut out, &mut first, "spend_microusd", spend);
+    }
+    push_u64(&mut out, &mut first, "taint_c", u64::from(r.taint_c));
+    push_u64(&mut out, &mut first, "taint_i", u64::from(r.taint_i));
+    push_str(&mut out, &mut first, "target_uri", &r.target_uri);
+    push_u64(&mut out, &mut first, "timestamp_ms", r.timestamp_ms);
+    push_opt_str(&mut out, &mut first, "tool_name", r.tool_name.as_deref());
+    push_str(&mut out, &mut first, "trace_id", &r.trace_id);
+    out.push('}');
+
+    (out, sig_insert_offset)
+}
+
+fn sign_action_receipt_with_cached_key(
+    mut receipt: ActionReceiptV1,
+    signing_key: &SigningKey,
+    keyid: &str,
+    session_key: &[u8; 16],
+) -> SignedActionReceipt {
+    let (signing_jcs, sig_insert_offset) = serialize_receipt_jcs_split(&receipt);
+    let ocsf_sha256 = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(signing_jcs.as_bytes()))
+    );
+
+    let mut sign_msg = Vec::with_capacity(ACTION_RECEIPT_DOMAIN_SEP.len() + signing_jcs.len());
+    sign_msg.extend_from_slice(ACTION_RECEIPT_DOMAIN_SEP);
+    sign_msg.extend_from_slice(signing_jcs.as_bytes());
+    let receipt_sig = signing_key.sign(&sign_msg);
+    let mut b64_buf = [0_u8; 88];
+    let b64_len = URL_SAFE_NO_PAD
+        .encode_slice(receipt_sig.to_bytes(), &mut b64_buf)
+        .unwrap_or(0);
+    let sig_b64 = core::str::from_utf8(&b64_buf[..b64_len]).unwrap_or_default();
+    let mut sig_str = String::with_capacity("ed25519:base64url:".len() + sig_b64.len());
+    sig_str.push_str("ed25519:base64url:");
+    sig_str.push_str(sig_b64);
+    receipt.sig = sig_str;
+
+    // Construct canonical full JCS by splicing `,"sig":"..."` directly at `sig_insert_offset`
+    // (zero serde_json::Value allocations, zero sorting).
+    let mut full_jcs = String::with_capacity(signing_jcs.len() + receipt.sig.len() + 10);
+    full_jcs.push_str(&signing_jcs[..sig_insert_offset]);
+    full_jcs.push_str(",\"sig\":");
+    write_jcs_string_into(&receipt.sig, &mut full_jcs);
+    full_jcs.push_str(&signing_jcs[sig_insert_offset..]);
+
+    let pae = dsse_pae(DSSE_IN_TOTO_PAYLOAD_TYPE, full_jcs.as_bytes());
+    let dsse_sig = signing_key.sign(&pae);
+    let dsse = DsseEnvelope {
+        payload_type: DSSE_IN_TOTO_PAYLOAD_TYPE.to_string(),
+        payload: STANDARD.encode(full_jcs.as_bytes()),
+        signatures: vec![DsseSignature {
+            keyid: keyid.to_string(),
+            sig: STANDARD.encode(dsse_sig.to_bytes()),
+        }],
+    };
+
+    let receipt_ref = compute_receipt_ref(
+        &receipt.receipt_id,
+        &ocsf_sha256,
+        receipt.lineage_hex.as_deref(),
+        session_key,
+    );
+
+    SignedActionReceipt {
+        receipt,
+        dsse,
+        ocsf_sha256,
+        receipt_ref,
+    }
 }
 
 /// Computes the HMAC-SHA256 authenticated `X-Caplock-Receipt-Ref` header value pairing the
@@ -187,48 +356,18 @@ pub fn compute_receipt_ref(
 /// # Errors
 /// Returns [`ProxyError::Canonicalization`] if JCS encoding fails.
 pub fn sign_action_receipt(
-    mut receipt: ActionReceiptV1,
+    receipt: ActionReceiptV1,
     signing_seed: &[u8; 32],
     session_key: &[u8; 16],
 ) -> Result<SignedActionReceipt, ProxyError> {
-    let signing_jcs = action_receipt_signing_jcs(&receipt)?;
-    let ocsf_sha256 = format!(
-        "sha256:{}",
-        hex::encode(Sha256::digest(signing_jcs.as_bytes()))
-    );
-    receipt.sig = sign_detached_ed25519_str(
-        ACTION_RECEIPT_DOMAIN_SEP,
-        signing_jcs.as_bytes(),
-        signing_seed,
-    );
-
-    let full_jcs = intentseal_verify::canonicalize_jcs(&receipt)?;
-    let pae = dsse_pae(DSSE_IN_TOTO_PAYLOAD_TYPE, full_jcs.as_bytes());
     let sk = SigningKey::from_bytes(signing_seed);
     let keyid = compute_keyid(&sk.verifying_key().to_bytes());
-    let dsse_sig = sk.sign(&pae);
-    let dsse = DsseEnvelope {
-        payload_type: DSSE_IN_TOTO_PAYLOAD_TYPE.to_string(),
-        payload: STANDARD.encode(full_jcs.as_bytes()),
-        signatures: vec![DsseSignature {
-            keyid,
-            sig: STANDARD.encode(dsse_sig.to_bytes()),
-        }],
-    };
-
-    let receipt_ref = compute_receipt_ref(
-        &receipt.receipt_id,
-        &ocsf_sha256,
-        receipt.lineage_hex.as_deref(),
-        session_key,
-    );
-
-    Ok(SignedActionReceipt {
+    Ok(sign_action_receipt_with_cached_key(
         receipt,
-        dsse,
-        ocsf_sha256,
-        receipt_ref,
-    })
+        &sk,
+        &keyid,
+        session_key,
+    ))
 }
 
 /// Strictly verifies an [`ActionReceiptV1`]'s schema, OCSF class UID, and Ed25519 signature.
@@ -276,13 +415,128 @@ pub fn generate_trace_id() -> String {
     hex::encode(uuid::Uuid::new_v4().as_bytes())
 }
 
-/// Thread-safe signed `ActionReceipt/v1` logger backed by a bounded in-memory ring buffer
-/// and an optional append-only NDJSON audit log file.
+enum SinkCommand {
+    Line(String),
+    Flush(SyncSender<()>),
+    Shutdown,
+}
+
+struct AsyncNdjsonSink {
+    tx: SyncSender<SinkCommand>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AsyncNdjsonSink {
+    fn spawn(path: PathBuf) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<SinkCommand>(4_096);
+        let worker = std::thread::Builder::new()
+            .name("caplock-receipt-sink".to_string())
+            .spawn(move || {
+                let mut writer: Option<BufWriter<std::fs::File>> = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .ok()
+                    .map(BufWriter::new);
+
+                let ensure_writer = |w: &mut Option<BufWriter<std::fs::File>>| {
+                    if w.is_none() {
+                        *w = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .ok()
+                            .map(BufWriter::new);
+                    }
+                };
+
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        SinkCommand::Line(line) => {
+                            ensure_writer(&mut writer);
+                            if let Some(ref mut w) = writer {
+                                let _ = w.write_all(line.as_bytes());
+                            }
+                            let mut should_shutdown = false;
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    SinkCommand::Line(l) => {
+                                        if let Some(ref mut w) = writer {
+                                            let _ = w.write_all(l.as_bytes());
+                                        }
+                                    }
+                                    SinkCommand::Flush(ack) => {
+                                        if let Some(ref mut w) = writer {
+                                            let _ = w.flush();
+                                        }
+                                        let _ = ack.send(());
+                                    }
+                                    SinkCommand::Shutdown => {
+                                        should_shutdown = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(ref mut w) = writer {
+                                let _ = w.flush();
+                            }
+                            if should_shutdown {
+                                break;
+                            }
+                        }
+                        SinkCommand::Flush(ack) => {
+                            if let Some(ref mut w) = writer {
+                                let _ = w.flush();
+                            }
+                            let _ = ack.send(());
+                        }
+                        SinkCommand::Shutdown => {
+                            if let Some(ref mut w) = writer {
+                                let _ = w.flush();
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            tx,
+            worker: Mutex::new(worker),
+        }
+    }
+
+    fn enqueue(&self, line: String) {
+        let _ = self.tx.send(SinkCommand::Line(line));
+    }
+
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(SinkCommand::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+impl Drop for AsyncNdjsonSink {
+    fn drop(&mut self) {
+        let _ = self.tx.send(SinkCommand::Shutdown);
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Thread-safe signed `ActionReceipt/v1` logger backed by a bounded in-memory ring buffer,
+/// precomputed Ed25519 signing key & keyid, and an optional non-blocking NDJSON audit log sink.
 pub struct ActionReceiptLogger {
-    signing_seed: Zeroizing<[u8; 32]>,
+    signing_key: SigningKey,
+    keyid: String,
     session_key: Zeroizing<[u8; 16]>,
     max_entries: usize,
     sink_path: Option<PathBuf>,
+    sink: Option<AsyncNdjsonSink>,
     ring: Mutex<VecDeque<SignedActionReceipt>>,
 }
 
@@ -291,10 +545,11 @@ impl fmt::Debug for ActionReceiptLogger {
         f.debug_struct("ActionReceiptLogger")
             .field("signing_seed", &"<redacted>")
             .field("session_key", &"<redacted>")
+            .field("keyid", &self.keyid)
             .field("max_entries", &self.max_entries)
             .field("sink_path", &self.sink_path)
             .field("buffered_entries", &self.ring.lock().len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -318,39 +573,54 @@ impl ActionReceiptLogger {
         sink_path: Option<PathBuf>,
         max_entries: usize,
     ) -> Self {
+        let signing_key = SigningKey::from_bytes(&signing_seed);
+        let keyid = compute_keyid(&signing_key.verifying_key().to_bytes());
+        let sink = sink_path.clone().map(AsyncNdjsonSink::spawn);
         Self {
-            signing_seed: Zeroizing::new(signing_seed),
+            signing_key,
+            keyid,
             session_key: Zeroizing::new(session_key),
             max_entries: max_entries.max(1),
             sink_path,
+            sink,
             ring: Mutex::new(VecDeque::new()),
         }
     }
 
-    /// Signs `receipt`, appends it to the ring buffer (and optional NDJSON sink file), and
-    /// returns the complete [`SignedActionReceipt`].
+    /// Signs `receipt` using the cached Ed25519 key, appends it to the bounded ring buffer,
+    /// enqueues it on the non-blocking NDJSON file sink (if configured), and returns the
+    /// [`SignedActionReceipt`].
     ///
     /// # Errors
     /// Returns [`ProxyError::Canonicalization`] if JCS encoding fails.
     pub fn record(&self, receipt: ActionReceiptV1) -> Result<SignedActionReceipt, ProxyError> {
-        let signed = sign_action_receipt(receipt, &self.signing_seed, &self.session_key)?;
-        let serialized_line = self
-            .sink_path
-            .as_ref()
-            .and_then(|_| serde_json::to_string(&signed).ok());
+        let signed = sign_action_receipt_with_cached_key(
+            receipt,
+            &self.signing_key,
+            &self.keyid,
+            &self.session_key,
+        );
 
-        let mut guard = self.ring.lock();
-        if let (Some(ref path), Some(mut line)) = (&self.sink_path, serialized_line) {
-            line.push('\n');
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-                let _ = file.write_all(line.as_bytes());
+        if let Some(ref sink) = self.sink {
+            if let Ok(mut line) = serde_json::to_string(&signed) {
+                line.push('\n');
+                sink.enqueue(line);
             }
         }
+
+        let mut guard = self.ring.lock();
         if guard.len() >= self.max_entries {
             let _ = guard.pop_front();
         }
         guard.push_back(signed.clone());
         Ok(signed)
+    }
+
+    /// Synchronously flushes any pending lines queued for the background NDJSON file sink.
+    pub fn flush(&self) {
+        if let Some(ref sink) = self.sink {
+            sink.flush();
+        }
     }
 
     /// Returns the total number of receipts currently stored in the ring buffer.
@@ -410,6 +680,8 @@ mod tests {
             ocsf_version: OCSF_VERSION.to_string(),
             class_uid,
             trace_id: generate_trace_id(),
+            span_id: None,
+            parent_span_id: None,
             timestamp_ms: 1_798_234_810_000 + seq,
             proxy_mode: "enforce".to_string(),
             decision: ReceiptDecision::Allow,
@@ -557,6 +829,7 @@ mod tests {
         for th in threads {
             th.join().expect("thread join");
         }
+        logger.flush();
 
         assert_eq!(logger.len(), 200);
         let raw = std::fs::read_to_string(&sink).expect("read sink");
@@ -567,5 +840,34 @@ mod tests {
                 serde_json::from_str(line).expect("valid non-interleaved JSON line");
             assert!(verify_action_receipt(&parsed.receipt, &pk).is_ok());
         }
+    }
+
+    #[test]
+    fn direct_receipt_jcs_matches_canonicalize_jcs_byte_for_byte_with_span_ids() {
+        let mut r = sample_receipt(99, OCSF_CLASS_API_ACTIVITY);
+        r.span_id = Some("0123456789abcdef".to_string());
+        r.parent_span_id = Some("fedcba9876543210".to_string());
+        r.agent_checksum = Some("blake3:deadbeef".to_string());
+        r.tool_name = Some("mcp://repo/tool\"quoted\\line\n".to_string());
+        r.spend_microusd = Some(123_456);
+
+        let seed = [0x33_u8; 32];
+        let signed = sign_action_receipt(r.clone(), &seed, &[0x11; 16]).expect("sign");
+
+        // Compare signing JCS against serde_json::Value + canonicalize_jcs_value oracle.
+        let mut val = serde_json::to_value(&signed.receipt).expect("to_value");
+        val.as_object_mut().expect("obj").remove("sig");
+        let oracle_signing = intentseal_verify::canonicalize_jcs_value(&val).expect("oracle");
+        let fast_signing = action_receipt_signing_jcs(&signed.receipt).expect("fast");
+        assert_eq!(fast_signing, oracle_signing);
+
+        // Compare full DSSE payload bytes against canonicalize_jcs(&signed.receipt) oracle!
+        let dsse_bytes = STANDARD
+            .decode(&signed.dsse.payload)
+            .expect("decode dsse payload");
+        let dsse_str = String::from_utf8(dsse_bytes).expect("utf8");
+        let oracle_full =
+            intentseal_verify::canonicalize_jcs(&signed.receipt).expect("oracle full");
+        assert_eq!(dsse_str, oracle_full);
     }
 }

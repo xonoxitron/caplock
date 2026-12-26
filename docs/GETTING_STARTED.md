@@ -49,14 +49,23 @@ CAPLOCK is designed for progressive rollout—audit your existing MCP configurat
 # 3. Initialize your own out-of-band 2-of-3 FROST Tier-0 keyset
 ./target/release/caplock seal init --tier0-oob --out /tmp/frost-keyset.json
 
-# 4. Wrap a local MCP/API/LLM upstream in zero-disruption observe mode (add --enforce to block)
+# 4. Validate a declarative caplock.toml policy & run the built-in wire-latency benchmark suite
+./target/release/caplock policy validate examples/caplock.toml
+./target/release/caplock bench --json
+
+# 5. Wrap a local MCP/API/LLM upstream with Policy-as-Code (zero-disruption observe or enforce)
 ./target/release/caplock wrap --observe \
+  --policy examples/caplock.toml \
   --listen 127.0.0.1:8787 \
   --upstream http://127.0.0.1:9000 \
   --control-sock /tmp/caplock-control.sock \
   --spend-cap-usd 25.0
 
-# 5. Revoke a compromised lineage subtree over live Unix Domain Socket (<50 ms SLA)
+# 6. Scrape Prometheus metrics & trigger zero-downtime live hot-reload (Unix SIGHUP)
+curl -fsS http://127.0.0.1:8787/_caplock/metrics
+# kill -HUP <caplock-pid>   # Atomically reloads caplock.toml with zero dropped requests
+
+# 7. Revoke a compromised lineage subtree over live Unix Domain Socket (<50 ms SLA)
 ./target/release/caplock revoke \
   --control-sock /tmp/caplock-control.sock \
   --epoch-prefix 0194b8f27c417e20 \
@@ -64,7 +73,7 @@ CAPLOCK is designed for progressive rollout—audit your existing MCP configurat
   --key <64-hex-signing-seed-or-keyfile>
 ```
 
-> **Tip:** Every subcommand (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) accepts global `--json` for machine-readable CI/SOAR automation and `--no-color` (or `NO_COLOR=1`) for plain terminal logs.
+> **Tip:** Every subcommand (`wrap`, `policy`, `bench`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) accepts global `--json` for machine-readable CI/SOAR automation and `--no-color` (or `NO_COLOR=1`) for plain terminal logs.
 
 ### Progressive Rollout Stages
 
@@ -90,7 +99,7 @@ docker compose up --build
 ```
 
 The container exposes:
-- `8787/tcp`: L7 MCP / API / Keyless LLM proxy listener (also serves `/healthz`, `/_caplock/status`, `/_caplock/receipts`, and `/_caplock/findings`)
+- `8787/tcp`: L7 MCP Streamable-HTTP / SSE / API / Keyless LLM proxy listener (also serves `/healthz`, `/_caplock/status`, Prometheus `/_caplock/metrics`, `/_caplock/receipts`, `/_caplock/findings`, and opt-in `POST /_caplock/reload`)
 - `/run/caplock/control.sock`: Node-local Unix socket for `BULKHEAD` `KillSignal/v1` ingestion (`0600` permissions)
 
 ### Cross-Plane Interoperability

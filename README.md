@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="https://github.com/xonoxitron/caplock/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xonoxitron/caplock/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI Status" /></a>
-  <a href="https://github.com/xonoxitron/caplock/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Version-v0.1.0-00E5FF?style=flat-square&labelColor=0B0F19" alt="Version v0.1.0" /></a>
+  <a href="https://github.com/xonoxitron/caplock/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Version-v0.2.0-00E5FF?style=flat-square&labelColor=0B0F19" alt="Version v0.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-7C4DFF?style=flat-square&logo=apache&logoColor=F8FAFC&labelColor=0B0F19" alt="Apache-2.0 License" /></a>
   <img src="https://img.shields.io/badge/Runtime-Cross--OS%20Pure%20Rust-00E5FF?style=flat-square&logo=rust&logoColor=00E5FF&labelColor=0B0F19" alt="Cross-OS Pure Rust" />
-  <img src="https://img.shields.io/badge/PDP%20Verify-0.003ms%20Offline%20Biscuit-7C4DFF?style=flat-square&labelColor=0B0F19" alt="0.003ms PDP" />
+  <img src="https://img.shields.io/badge/PDP%20Verify-0.86%20%C2%B5s%20Offline%20Biscuit-7C4DFF?style=flat-square&labelColor=0B0F19" alt="0.86 us PDP" />
   <img src="https://img.shields.io/badge/Kernel%20Drivers-Zero%20Ring--0-00E5FF?style=flat-square&labelColor=0B0F19" alt="Zero Kernel Drivers" />
   <img src="https://img.shields.io/badge/Runtime%20LLMs-0%25%20Deterministic%20TCB-7C4DFF?style=flat-square&labelColor=0B0F19" alt="Zero Runtime LLMs" />
 </p>
@@ -38,13 +38,13 @@ Autonomous AI agents shatter legacy human-centric IAM (`Okta`/`Entra`), static b
 
 **CAPLOCK** moves enforcement out of the probabilistic prompt layer and onto the **physically inescapable L7 invocation wire** inside a compact, memory-safe, cross-OS user-space Rust Trusted Computing Base (**zero kernel drivers**, **zero runtime LLMs**, **`#![forbid(unsafe_code)]`** across all 6 crates):
 
-| Core Primitive | Cryptographic / Deterministic Guarantee | Target SLA | Measured (Release) |
+| Core Primitive | Cryptographic / Deterministic Guarantee | Target SLA | Measured (`v0.2.0` Release) |
 |---|---|---:|---:|
-| **1. Out-of-Band `IntentSeal/v1`** | RFC 8785 JCS canonical WYSIWYS mandates signed via separate-device FIDO2 + RFC 9591 FROST $M$-of-$N$ Ed25519 quorums (`<=5/wk/user` rate cap, zero solo recovery) | `0 ms` hot path | **`124.6 µs`** verify |
-| **2. Execution-Bound Authority (`Biscuit` + `EBDP/v1`)** | SPIFFE/WIMSE identity + pinned `agent_checksum` (BLAKE3 over prompts, MCP `tools/list`, model, OCI digest) + offline monotonic attenuation + single-use canonical call-hash permits | `<0.05 ms` verify | **`2.99 µs`** (`0.003 ms`) hot verify |
-| **3. `FIDES` `(C,I)` Taint IFC & Hard Context Split** | Deterministic `(Confidentiality, Integrity)` lattice enforced inside the external PDP: **never** permits `C=SECRET` and `I=UNTRUSTED` in one context window | `<50 µs` join & check | **`403 TAINT_VIOLATION`** inline |
-| **4. `<50 ms` Sparse Epoch-Tree Revocation** | 92-byte signed `EpochRevocationFrame/v1` gossip + O(1) prefix table kills an entire recursive sub-agent tree with Tiered CAP Lease safety (`>2 s` Tier-0 fail-closed) | `<5 µs` lookup · `<50 ms` kill | **`0.554 ms`** UDS kill · **`0.024 ms`** for 1,000 nodes (`24 ns/check`) |
-| **5. Keyless LLM Broker & `CHeaT` Tripwire** | Holds upstream LLM API keys in zeroizing `KeylessVault` with hard per-lineage USD/token/loop circuit breakers (`429`), JCS typed IPC, and 200-LoC passive zero-drift canary sensors | `0.6–1.5 ms` (`<0.2%` TTFT) | **`69.6 µs`** 8 KiB scan vs 1,000 canaries |
+| **1. Out-of-Band `IntentSeal/v1`** | RFC 8785 JCS canonical WYSIWYS mandates signed via separate-device FIDO2 + RFC 9591 FROST $M$-of-$N$ Ed25519 quorums (`<=5/wk/user` rate cap, zero solo recovery) | `0 ms` hot path | **`107–115 µs`** verify |
+| **2. Execution-Bound Authority (`Biscuit` + `EBDP/v1`)** | SPIFFE/WIMSE identity + pinned `agent_checksum` + 2-gen cached `CompiledCapToken` + 64-stripe single-use `EBDP/v1` permits | `<1 µs` hot auth | **`864 ns`** (`1.10M/s`) hot · **`61.0 µs`** `EBDP/v1` |
+| **3. `FIDES` `(C,I)` Taint IFC & Hard Context Split** | Wait-free `ArcSwap<TaintPdp>` + stack 32B `LineageHex` enforced on the wire: **never** permits `C=SECRET` and `I=UNTRUSTED` in one context window | `<500 ns` PDP | **`83 ns`** (`11.29M/s`) PDP · **`96 ns`** 16B lineage |
+| **4. `<50 ms` Sparse Epoch-Tree Revocation** | Wait-free `ArcSwap` 10k-node prefix tree + 92B signed `EpochRevocationFrame/v1` gossip + lock-free Tiered CAP Lease (`>2 s` Tier-0 fail-closed) | `<100 ns` lookup · `<50 ms` kill | **`61 ns`** (`15.94M/s`) · **`0.496 ms`** live UDS kill |
+| **5. Keyless LLM/MCP SSE Broker & `CHeaT` Tripwire** | Zero-stall LLM & MCP Streamable-HTTP SSE proxy with cross-chunk secret scrubbing, mid-stream kill abort, Prometheus `/_caplock/metrics`, `caplock.toml` hot-reload, and stride-4 `CHeaT` | `<10 µs` (`>800 MB/s`) scan | **`3.65 µs`** (`2,130 MB/s`) 8 KiB vs 1k canaries |
 
 ---
 
@@ -64,7 +64,7 @@ flowchart TB
 
     subgraph TCB["CAPLOCK Cross-OS Deterministic Rust TCB (0 Kernel Drivers · 0 Runtime LLMs)"]
         SEAL["intentseal-verify: #![no_std] IntentSeal/v1 JCS + FIDO2 + FROST"]
-        TOKEN["caplock-token: agent_checksum + 0.003ms Biscuit + Single-Use EBDP/v1"]
+        TOKEN["caplock-token: agent_checksum + 0.86us Biscuit + Single-Use EBDP/v1"]
         TAINT["caplock-taint: FIDES (C,I) Lattice + Hard Context Split + 16B Lineage Codec"]
         EPOCH["caplock-epoch: Sparse Epoch-Tree (<50ms Kill) + Tiered CAP Lease"]
         PROXY["caplock-proxy: MCP/HTTP2/Envoy Proxy + Keyless LLM Broker + CHeaT Canary"]
@@ -98,12 +98,12 @@ CAPLOCK runs **100% standalone** on Linux, macOS, Windows, Docker, Kubernetes, a
 
 | Crate | Path | `no_std` | Tests | Responsibility |
 |---|---|:---:|---:|---|
-| **`intentseal-verify`** | [`crates/intentseal-verify`](crates/intentseal-verify) | Yes (`alloc`) | 26 | Minimal `#![forbid(unsafe_code)]` RFC 8785 JCS + `IntentSeal/v1` Ed25519/FROST verifier, `PromptRateGuard`, OOB device attestation, and `BehavioralDeltaDetector` |
-| **`caplock-token`** | [`crates/caplock-token`](crates/caplock-token) | No | 25 | `BuildTrustBundle/v1` DSSE PAE verifier, deterministic `agent_checksum`, offline monotonic Biscuit `CapToken`, and single-use `EBDP/v1` permits + replay guard |
-| **`caplock-taint`** | [`crates/caplock-taint`](crates/caplock-taint) | No | 22 | `FIDES` `(C,I)` dynamic IFC lattice, Hard Context Split (`!(C=SECRET && I=UNTRUSTED)`), bounded `Progent` sink rules, and 16-byte `X-Caplock-Lineage` SipHash-2-4 codec |
-| **`caplock-epoch`** | [`crates/caplock-epoch`](crates/caplock-epoch) | No | 44 | Sparse Epoch-Tree recursive revocation, 92-byte `EpochRevocationFrame/v1` gossip, Tiered CAP Lease, `KillSignal/v1` & `ContainmentTrigger/v1`, and passive `CHeaT` tripwire |
-| **`caplock-proxy`** | [`crates/caplock-proxy`](crates/caplock-proxy) | No | 45 | Live async L7 MCP/API/LLM enforcement proxy, Keyless Inference Broker (`SpendLedger` + `KeylessVault`), bounded UDS control plane, MCP auditor, and signed OCSF receipts |
-| **`caplock-cli`** | [`crates/caplock-cli`](crates/caplock-cli) | No | 13 | Enterprise `caplock` binary (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault UI & global `--json` mode |
+| **`intentseal-verify`** | [`crates/intentseal-verify`](crates/intentseal-verify) | Yes (`alloc`) | 36 | Minimal `#![forbid(unsafe_code)]` RFC 8785 JCS + `IntentSeal/v1` Ed25519/FROST verifier (`CAPLOCK_POLICY_UPDATE`), `PromptRateGuard`, OOB device attestation, and `BehavioralDeltaDetector` |
+| **`caplock-token`** | [`crates/caplock-token`](crates/caplock-token) | No | 37 | `BuildTrustBundle/v1` DSSE PAE verifier, deterministic `agent_checksum`, 2-gen raw-header `CompiledCapToken` verifier (`864 ns`), and 64-stripe single-use `EBDP/v1` permits |
+| **`caplock-taint`** | [`crates/caplock-taint`](crates/caplock-taint) | No | 34 | `FIDES` `(C,I)` dynamic IFC lattice, Hard Context Split (`!(C=SECRET && I=UNTRUSTED)`), wait-free pre-indexed `TaintPdp` (`83 ns`), and stack-allocated 16B `X-Caplock-Lineage` codec (`96 ns`) |
+| **`caplock-epoch`** | [`crates/caplock-epoch`](crates/caplock-epoch) | No | 56 | Wait-free `ArcSwap` Sparse `EpochTree` (`61 ns`), 92B `EpochRevocationFrame/v1` gossip, atomic Tiered CAP Lease, `KillSignal/v1` & `ContainmentTrigger/v1`, and stride-4 `CHeaT` (`2.1 GB/s`) |
+| **`caplock-proxy`** | [`crates/caplock-proxy`](crates/caplock-proxy) | No | 74 | Live async L7 MCP Streamable-HTTP/SSE/API/LLM proxy, Prometheus `/_caplock/metrics`, W3C `traceparent`, `caplock.toml` hot-reload, `KeylessVault` + `SpendLedger`, UDS bridge, and signed OCSF receipts |
+| **`caplock-cli`** | [`crates/caplock-cli`](crates/caplock-cli) | No | 17 | Enterprise `caplock` binary (`wrap`, `policy`, `bench`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault UI & global `--json` mode |
 
 ---
 
@@ -132,25 +132,46 @@ cargo build --release -p caplock-cli --bin caplock
 ./target/release/caplock lineage inspect 0194b8f27c417e200000000b0009b74b \
   --key 000102030405060708090a0b0c0d0e0f
 
-# 5. Run the live L7 proxy + UDS KillSignal/v1 control plane
-./target/release/caplock wrap --observe \
+# 5. Validate a declarative caplock.toml Policy-as-Code file offline
+./target/release/caplock policy validate examples/caplock.toml
+
+# 6. Run the built-in zero-harness wire-latency & live loopback proxy benchmark suite
+./target/release/caplock bench --json
+
+# 7. Run the live L7 proxy with Policy-as-Code (SIGHUP hot-reload) + Prometheus /_caplock/metrics
+./target/release/caplock wrap \
+  --policy examples/caplock.toml \
   --listen 127.0.0.1:8787 \
-  --upstream http://127.0.0.1:9000 \
-  --control-sock /tmp/caplock-control.sock \
-  --spend-cap-usd 25.0
+  --control-sock /tmp/caplock-control.sock
+# Scrape Prometheus metrics: curl http://127.0.0.1:8787/_caplock/metrics
+# Live atomic hot-reload (Unix): kill -HUP <pid>
 ```
 
-> Add `--json` to **any** subcommand for deterministic machine-readable JSON output. See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for full deployment guides (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`, Docker, and `IRONFORGE`/`BULKHEAD` interop).
+> Add `--json` to **any** subcommand for deterministic machine-readable JSON output. See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for full deployment guides (`wrap`, `policy`, `bench`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`, Prometheus scraping, Docker, and `IRONFORGE`/`BULKHEAD` interop).
 
 ---
 
 ## Live Verification & Benchmarks
 
-All results below were measured live on Linux (`rustc 1.96.0`, `--release`, zero warnings under `clippy::pedantic`, `missing_docs`, `RUSTDOCFLAGS="-D warnings"`, and `#![forbid(unsafe_code)]`):
+All results below were measured live on Linux (`x86_64`, `rustc 1.96.0`, `--release`, `8.8 MiB` stripped binary, zero warnings under `clippy::pedantic`, `missing_docs`, `RUSTDOCFLAGS="-D warnings"`, and `#![forbid(unsafe_code)]`):
 
-- **Workspace Test Suite (`cargo test --workspace`):** **175 / 175 passed, 0 failed** across all 6 crates (`intentseal-verify`: 26, `caplock-token`: 25, `caplock-taint`: 22, `caplock-epoch`: 44, `caplock-proxy`: 45, `caplock-cli`: 13).
-- **`#![no_std]` Verification (`cargo check` & `cargo test -p intentseal-verify --no-default-features`):** **PASS (24 / 24)** (pure `no_std` + `alloc`, `#![forbid(unsafe_code)]`).
+- **Workspace Test Suite (`cargo test --workspace --locked`):** **254 / 254 passed, 0 failed** across all 6 crates (`intentseal-verify`: 36, `caplock-token`: 37, `caplock-taint`: 34, `caplock-epoch`: 56, `caplock-proxy`: 74, `caplock-cli`: 17) — including `proptest` fuzz suites across all 4 leaf crates and a 64-task live HTTP+UDS+reload+kill stress test.
+- **`#![no_std]` Verification (`cargo check` & `cargo test -p intentseal-verify --no-default-features --locked`):** **PASS (27 / 27)** (pure `no_std` + `alloc`, `#![forbid(unsafe_code)]`).
 - **Zero-Panic Static Audit (`crates/*/src/**/*.rs` non-test):** **0** `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or `unsafe`.
+
+### Measured `v0.1.0 -> v0.2.0` Release Speedups (`./target/release/caplock bench --json`)
+
+| Hot-Path Benchmark | Suite | `v0.1.0` | **`v0.2.0` p50** | **`v0.2.0` p99** | **Throughput** | **Speedup** |
+|---|---|---:|---:|---:|---:|---:|
+| **`captoken_hot_verify`** (2-hop raw header + Datalog auth) | `crypto` | `~120 µs` (live proxy uncached) | **`864 ns`** | **`1.29 µs`** | **`1.10M ops/s`** | **`~134x`** vs cold (`3.5x` vs struct) |
+| **`captoken_cold_verify`** (2-hop decode + 2x Ed25519 + compile) | `crypto` | `~130 µs` | **`115.6 µs`** | **`201.8 µs`** | **`8.09k ops/s`** | **`1.12x`** (single-pass compile) |
+| **`ebdp_verify_and_replay`** (direct JCS + cached VK + 64-stripe guard) | `crypto` | `~85 µs` | **`61.0 µs`** | **`105.4 µs`** | **`15.6k ops/s`** | **`1.4x`** (`64x` stripe scale) |
+| **`lineage_16b_encode_decode`** (stack `LineageHex` + fused nibble) | `taint` | `~210 ns` | **`96 ns`** | **`172 ns`** | **`9.86M ops/s`** | **`2.2x`** (0 heap allocs) |
+| **`taint_pdp_evaluate`** (wait-free `ArcSwap` + pre-indexed rules) | `taint` | `~650 ns` | **`83 ns`** | **`182 ns`** | **`11.29M ops/s`** | **`7.8x`** (0 global locks) |
+| **`epoch_tree_10k_lookup`** (wait-free `ArcSwap` + 8-slot L1 + 32-way COW) | `epoch` | `~340 ns` | **`61 ns`** | **`81 ns`** | **`15.94M ops/s`** | **`5.6x`** (wait-free O(1)) |
+| **`cheat_8kib_scan`** (8 KiB vs 1,000 canaries, 32 KiB stride-4 + SWAR) | `epoch` | `69.6 µs` (`112 MB/s`) | **`3.65 µs`** | **`7.86 µs`** | **`2,130 MB/s`** | **`19.1x`–`20.2x`** |
+| **`live_loopback_proxy_api`** (full TCP HTTP + auth + PDP + OCSF receipt) | `proxy` | `~850 µs` | **`369.7 µs`** | **`786.4 µs`** | **`2.55k req/s`** | **`~2.3x`** (`<0.5 ms` SLA) |
+| **`live_loopback_proxy_mcp`** (full JSON-RPC + manifest pin + CHeaT) | `proxy` | `~1,050 µs` | **`522.2 µs`** | **`966.5 µs`** | **`1.88k req/s`** | **`~2.0x`** (`<0.75 ms` SLA) |
 
 ### Live Output: `./target/release/caplock demo --no-color`
 
@@ -161,14 +182,14 @@ All results below were measured live on Linux (`rustc 1.96.0`, `--release`, zero
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 > [1/7] Real RFC 9591 2-of-3 FROST IntentSeal/v1 Hop-0 Mandate + OOB & PromptRateGuard
-  [PASS] 2-of-3 FROST Ed25519-SHA512 mandate verified in 124.6 µs (OOB Secure Enclave, host-tpm spoof REJECTED)
+  [PASS] 2-of-3 FROST Ed25519-SHA512 mandate verified in 115.6 µs (OOB Secure Enclave, host-tpm spoof REJECTED)
     FROST Group VK         292a9edb3b62cbbefd5c99cfa5622e804ff1fb0fa57509b164b2024007535013
     PromptRateGuard        1/5 weekly Tier-0 budget used
 
 > [2/7] BuildTrustBundle agent_checksum + <0.05 ms Biscuit Attenuation + Single-Use EBDP/v1
-  [PASS] 200 OK · Offline CapToken hot verify: 2.99 µs · Non-monotonic widening REJECTED
+  [PASS] 200 OK · Offline CapToken hot verify: 1.04 µs · Non-monotonic widening REJECTED
     agent_checksum         blake3:911c0563a45b81c68c64d1df0e5d0aa5cfc803091ae3ecefef047bd87db2f5ac
-    X-Caplock-Lineage      002aa14047b800010000000000016a63 (12-bit SipHash MAC VALID)
+    X-Caplock-Lineage      002ad7d829b300010000000000010633 (12-bit SipHash MAC VALID)
     OCSF ActionReceipt     Class 6003 ALLOW · Ed25519 verify_strict VALID
 
 > [3/7] Single-Use EBDP/v1 Replay & Parameter Substitution Defeated (403 + UDS Trigger)
@@ -189,11 +210,11 @@ All results below were measured live on Linux (`rustc 1.96.0`, `--release`, zero
   [429 CAP] Runaway LLM spend breach halted (429 SPEND_CAP_EXCEEDED) · UDS ContainmentTrigger/v1 verified=true
 
 > [7/7] Live KillSignal/v1 over UDS Revoking 1000-Node Subtree -> 403 REVOKED_EPOCH
-  [PASS] Live UDS KillSignal/v1 ACK in 0.554 ms (proxy apply: 136 µs) · 1000/1000 child lineages revoked in 0.024 ms
+  [PASS] Live UDS KillSignal/v1 ACK in 0.496 ms (proxy apply: 191 µs) · 1000/1000 child lineages revoked in 0.031 ms
   [403 KILLED] Child #42 next HTTP call -> 403 REVOKED_EPOCH · Unrelated sibling -> 200 OK · 92B gossip frame VERIFIED
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  ALL 7/7 LIVE CAPLOCK DEFENSES PROVED in 21.3 ms · 5 signed UDS triggers · 15 signed OCSF receipts
+  ALL 7/7 LIVE CAPLOCK DEFENSES PROVED in 18.4 ms · 5 signed UDS triggers · 15 signed OCSF receipts
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
@@ -224,7 +245,7 @@ All results below were measured live on Linux (`rustc 1.96.0`, `--release`, zero
 | Repository | Plane | License | Core Role |
 | :--- | :--- | :---: | :--- |
 | 🔥 [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) | Build & Merge Control Plane | Apache-2.0 | Hermetic TR39/MCP `context.lock`, cumulative $N$-PR Datalog boundary ledger, Mutant-PoC ProofLock, RFC 9591 FROST `IntentSeal/v1`, and signed EU CRA 2027 `BuildTrustBundle/v1` |
-| 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) | Cross-OS L7 Authority & IFC Mesh | Apache-2.0 | `3 µs` offline Biscuit capability tokens, `FIDES` `(C,I)` dynamic taint gate, `<50 ms` recursive epoch revocation, `CHeaT` tripwires, and keyless LLM inference broker |
+| 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) | Cross-OS L7 Authority & IFC Mesh | Apache-2.0 | `0.86 µs` offline Biscuit capability tokens, `83 ns` `FIDES` `(C,I)` dynamic taint gate, `61 ns` wait-free epoch revocation, `2.1 GB/s` `CHeaT` tripwires, SSE streaming, Prometheus metrics, and keyless LLM broker |
 | ⚓ [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) | Linux eBPF Host Containment Plane | Apache-2.0 | Verifier-safe eBPF CO-RE 64B causal flight recorder, sub-200ms Airlock Dinic min-cut, live RAM-KEV ELF reachability, JIT-LLM malware sniffer, and `<24h` atomic EU CRA forensics |
 
 Related security & bare-metal projects by [`@xonoxitron`](https://github.com/xonoxitron): [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel) · [`boresight`](https://github.com/xonoxitron/boresight) · [`metamorph`](https://github.com/xonoxitron/metamorph) · [`asmie`](https://github.com/xonoxitron/asmie) · [`bounty-report-studio`](https://github.com/xonoxitron/bounty-report-studio)

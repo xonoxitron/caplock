@@ -1,4 +1,4 @@
-.PHONY: help check fmt fmt-fix lint test test-nostd build release docker audit clean
+.PHONY: help check fmt fmt-fix lint test test-nostd build release bench docker audit clean
 
 CARGO ?= cargo
 
@@ -29,6 +29,9 @@ build: ## Build debug caplock CLI binary
 
 release: ## Build optimized release caplock binary
 	$(CARGO) build --release -p caplock-cli --bin caplock
+
+bench: release ## Run built-in release latency & live loopback proxy benchmarks
+	./target/release/caplock bench --no-color
 
 audit: ## Run cargo-audit and cargo-deny checks (if installed)
 	$(CARGO) audit

@@ -25,13 +25,14 @@ pub use lattice::{
     TAINT_I_UNTRUSTED, TAINT_I_VIOLATION,
 };
 pub use lineage::{
-    parse_env_entry, parse_env_value, parse_http_header, parse_w3c_baggage, LineageTaint,
-    LineageTaintV1, FLAG_CANARY_ON, FLAG_EBDP_OK, FLAG_OOB_SEAL, FLAG_SANDBOXED,
+    parse_env_entry, parse_env_value, parse_http_header, parse_w3c_baggage, LineageHex,
+    LineageTaint, LineageTaintV1, FLAG_CANARY_ON, FLAG_EBDP_OK, FLAG_OOB_SEAL, FLAG_SANDBOXED,
     LINEAGE_BAGGAGE_KEY, LINEAGE_BYTE_LEN, LINEAGE_ENV_VAR, LINEAGE_HEADER_NAME, LINEAGE_HEX_LEN,
 };
 pub use pdp::{
-    ContextRole, ContextWindow, DeclassifierRule, ProgentRule, SinkClass, TaintDecision, TaintPdp,
-    ToolInvocationRequest, DEFAULT_MAX_TRACKED_SESSIONS,
+    composite_counter_key, ContextRole, ContextWindow, CounterKind, DeclassifierRule, ProgentRule,
+    SessionCounterStore, SinkClass, TaintDecision, TaintPdp, ToolInvocationRequest,
+    DECLASSIFIER_COUNTER_DOMAIN, DEFAULT_MAX_TRACKED_SESSIONS, RULE_COUNTER_DOMAIN,
 };
 
 #[cfg(test)]

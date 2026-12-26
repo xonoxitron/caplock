@@ -73,6 +73,16 @@ pub enum Command {
 
     /// Run the self-contained live End-to-End 2027 Agentic Defense Demo (all 7 defenses live).
     Demo(DemoArgs),
+
+    /// Run built-in micro-benchmarks and live loopback proxy latency benchmarks (`--json`).
+    Bench(BenchArgs),
+
+    /// Validate declarative `caplock.toml` Policy-as-Code files and `IntentSeal/v1` reload seals.
+    Policy {
+        /// `policy` action (`validate`).
+        #[command(subcommand)]
+        action: PolicyCommand,
+    },
 }
 
 /// Arguments for `caplock wrap`.
@@ -166,6 +176,26 @@ pub struct WrapArgs {
     /// Disable periodic 500 ms local CAP Lease heartbeats (for external partition/staleness testing).
     #[arg(long)]
     pub disable_local_heartbeat: bool,
+
+    /// Optional declarative `caplock.toml` Policy-as-Code file loaded on startup (and reloaded on Unix `SIGHUP`).
+    #[arg(long, env = "CAPLOCK_POLICY")]
+    pub policy: Option<PathBuf>,
+
+    /// Optional companion `IntentSeal/v1` (`CAPLOCK_POLICY_UPDATE`) JSON file authenticating `--policy`.
+    #[arg(long, env = "CAPLOCK_POLICY_SEAL")]
+    pub policy_seal: Option<PathBuf>,
+
+    /// Optional 32-byte Ed25519 / FROST verifying key (64-hex or path) authenticating `--policy-seal` and signed reloads.
+    #[arg(long, env = "CAPLOCK_POLICY_SEAL_PUBKEY")]
+    pub policy_seal_pubkey: Option<String>,
+
+    /// Enable the `POST /_caplock/reload` HTTP policy hot-reload endpoint (disabled by default, fail-closed).
+    #[arg(long)]
+    pub enable_reload_endpoint: bool,
+
+    /// Optional dedicated admin bearer token authenticating `POST /_caplock/reload` (never accepts agent `CapToken`s).
+    #[arg(long, env = "CAPLOCK_RELOAD_TOKEN")]
+    pub reload_admin_token: Option<String>,
 }
 
 /// Cryptographic signing schemes supported by `caplock seal init`.
@@ -828,4 +858,89 @@ pub struct DemoArgs {
     /// Number of child agent lineages to derive and revoke in Defense 7 (default 1,000).
     #[arg(long, default_value_t = 1_000)]
     pub subtree_nodes: usize,
+}
+
+/// Benchmark suite selector for `caplock bench --suite`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BenchSuiteArg {
+    /// Run all 9 benchmarks (`crypto`, `taint`, `epoch`, and live loopback `proxy`).
+    All,
+    /// Run `CapToken` cold/hot and `EBDP/v1` verification benchmarks.
+    Crypto,
+    /// Run 16-byte `X-Caplock-Lineage` and `TaintPdp` evaluation benchmarks.
+    Taint,
+    /// Run 10k-node `EpochTree` lookup and 8 KiB `CHeaT` 1,000-canary scan benchmarks.
+    Epoch,
+    /// Run live loopback HTTP/1.1 API and MCP proxy benchmarks.
+    Proxy,
+}
+
+/// Arguments for `caplock bench`.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// Benchmark suite selection (`all`, `crypto`, `taint`, `epoch`, `proxy`).
+    #[arg(long, value_enum, default_value_t = BenchSuiteArg::All)]
+    pub suite: BenchSuiteArg,
+
+    /// Measured iterations per micro-benchmark.
+    #[arg(long, default_value_t = 5_000)]
+    pub iters: usize,
+
+    /// Warmup iterations before timing.
+    #[arg(long, default_value_t = 500)]
+    pub warmup: usize,
+
+    /// Measured HTTP requests for each live loopback proxy route.
+    #[arg(long, default_value_t = 500)]
+    pub proxy_iters: usize,
+
+    /// Concurrent worker count metadata for benchmark configuration.
+    #[arg(long, default_value_t = 8)]
+    pub concurrency: usize,
+
+    /// Active prefix nodes seeded in `EpochTree`.
+    #[arg(long, default_value_t = 10_000)]
+    pub epoch_nodes: usize,
+
+    /// Planted `CHeaT` canaries for the payload scan benchmark.
+    #[arg(long, default_value_t = 1_000)]
+    pub canaries: usize,
+
+    /// Benign JSON payload size in bytes for the `CHeaT` scan benchmark.
+    #[arg(long, default_value_t = 8_192)]
+    pub payload_bytes: usize,
+}
+
+/// Subcommands under `caplock policy`.
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Validate a declarative `caplock.toml` policy file (and optional `IntentSeal/v1` reload seal).
+    Validate(PolicyValidateArgs),
+}
+
+/// Arguments for `caplock policy validate`.
+#[derive(Debug, Args)]
+pub struct PolicyValidateArgs {
+    /// Path to the declarative `caplock.toml` policy file to validate.
+    pub policy: PathBuf,
+
+    /// Optional `IntentSeal/v1` (`CAPLOCK_POLICY_UPDATE`) JSON file binding this policy digest.
+    #[arg(long)]
+    pub seal: Option<PathBuf>,
+
+    /// 32-byte Ed25519 or FROST verifying key (64-hex or path) authenticating `--seal`.
+    #[arg(long)]
+    pub pubkey: Option<String>,
+
+    /// Expected `target.resource_uri` proxy SPIFFE ID (defaults to `proxy.proxy_spiffe_id` in policy).
+    #[arg(long)]
+    pub proxy_spiffe_id: Option<String>,
+
+    /// Expected `target.relying_party_origin` URL.
+    #[arg(long)]
+    pub expected_origin: Option<String>,
+
+    /// Skip wall-clock expiry check when verifying `--seal` (useful for archived fixtures).
+    #[arg(long)]
+    pub skip_expiry: bool,
 }

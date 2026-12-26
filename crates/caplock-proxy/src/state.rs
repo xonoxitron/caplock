@@ -3,31 +3,45 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use caplock_epoch::{
-    CapLeaseEnforcer, CapLeasePolicy, CheatTripwire, ContainmentTriggerV1, EpochGossipHub,
-    EpochRevocationFrameV1, EpochTree, KillSignalReplayGuard, DEFAULT_BULKHEAD_TRIGGER_SOCK,
-    DEFAULT_CAPLOCK_CONTROL_SOCK, DEFAULT_GOSSIP_CHANNEL_CAPACITY, DEFAULT_SIGNAL_FRESHNESS_MS,
+    format_epoch_prefix, CapLeaseEnforcer, CapLeasePolicy, CheatTripwire, ContainmentTriggerV1,
+    EpochGossipHub, EpochRevocationFrameV1, EpochTree, KillSignalReplayGuard,
+    DEFAULT_BULKHEAD_TRIGGER_SOCK, DEFAULT_CAPLOCK_CONTROL_SOCK, DEFAULT_GOSSIP_CHANNEL_CAPACITY,
+    DEFAULT_SIGNAL_FRESHNESS_MS,
 };
 use caplock_taint::{
-    DeclassifierRule, IntegrityLevel, ProgentRule, SinkClass, TaintPdp, TAINT_C_CLEAN,
+    CounterKind, DeclassifierRule, IntegrityLevel, ProgentRule, SessionCounterStore, SinkClass,
+    TaintPdp, TAINT_C_CLEAN,
 };
 use caplock_token::{
     CapTokenVerifier, EbdpReplayGuard, McpManifestPinRegistry, VerifiedTrustBundle,
 };
 use dashmap::DashMap;
+use intentseal_verify::{ed25519_verifying_key_from_seed, IntentSealV1};
 use parking_lot::{Mutex, RwLock};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::budget::{SpendLedger, SpendLimit};
 use crate::error::ProxyError;
-use crate::receipts::ActionReceiptLogger;
+use crate::metrics::ProxyMetrics;
+use crate::policy::{
+    parse_and_compile_policy_toml, verify_policy_intent_seal, PolicyReloadSummary,
+    PolicySealReplayGuard,
+};
+use crate::receipts::{
+    generate_trace_id, ActionReceiptLogger, ActionReceiptV1, ReceiptDecision,
+    ACTION_RECEIPT_SCHEMA_V1, OCSF_CLASS_AUTHENTICATION, OCSF_VERSION,
+};
 
 /// Environment variable overriding the inbound `KillSignal/v1` UDS socket path.
 pub const ENV_CAPLOCK_CONTROL_SOCK: &str = "CAPLOCK_CONTROL_SOCK";
@@ -288,6 +302,7 @@ pub struct UpstreamTargets {
 
 /// Complete configuration for initializing a [`ProxyState`] and live [`crate::CaplockProxy`].
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ProxyConfig {
     /// Operational mode (`Observe` or `Enforce`).
     pub mode: ProxyMode,
@@ -331,6 +346,16 @@ pub struct ProxyConfig {
     pub bootstrap_local_heartbeat: bool,
     /// Whether to canonicalize structured LLM/tool JSON payloads via RFC 8785 JCS before forwarding.
     pub canonicalize_llm_tool_ipc: bool,
+    /// Enables the `POST /_caplock/reload` hot-reload HTTP endpoint (disabled by default, fail-closed).
+    pub enable_reload_endpoint: bool,
+    /// When `true`, every live policy hot-reload MUST carry a verified `IntentSeal/v1` (`CAPLOCK_POLICY_UPDATE`).
+    pub require_signed_reload: bool,
+    /// Optional 32-byte Ed25519 / FROST group verifying key authenticating policy reload `IntentSeal/v1`s.
+    pub reload_seal_pubkey: Option<[u8; 32]>,
+    /// Optional expected `target.relying_party_origin` enforced on policy reload `IntentSeal/v1`s.
+    pub reload_relying_party_origin: Option<String>,
+    /// Optional dedicated admin bearer token authenticating `POST /_caplock/reload` (never accepts agent `CapToken`s).
+    pub reload_admin_token: Option<Zeroizing<String>>,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -387,6 +412,11 @@ impl ProxyConfig {
             receipt_log_path: None,
             bootstrap_local_heartbeat: true,
             canonicalize_llm_tool_ipc: true,
+            enable_reload_endpoint: false,
+            require_signed_reload: false,
+            reload_seal_pubkey: None,
+            reload_relying_party_origin: None,
+            reload_admin_token: None,
         }
     }
 
@@ -520,30 +550,228 @@ impl ProxyConfig {
         self.bootstrap_local_heartbeat = enabled;
         self
     }
+
+    /// Enables or disables the `POST /_caplock/reload` live policy hot-reload endpoint.
+    #[must_use]
+    pub const fn with_reload_endpoint(mut self, enabled: bool) -> Self {
+        self.enable_reload_endpoint = enabled;
+        self
+    }
+
+    /// Sets whether live policy hot-reloads require a verified `IntentSeal/v1` (`CAPLOCK_POLICY_UPDATE`).
+    #[must_use]
+    pub const fn with_require_signed_reload(mut self, required: bool) -> Self {
+        self.require_signed_reload = required;
+        self
+    }
+
+    /// Configures the 32-byte Ed25519 / FROST verifying key for `CAPLOCK_POLICY_UPDATE` reload seals.
+    #[must_use]
+    pub const fn with_reload_seal_pubkey(mut self, pubkey: [u8; 32]) -> Self {
+        self.reload_seal_pubkey = Some(pubkey);
+        self
+    }
+
+    /// Configures the expected `target.relying_party_origin` for policy reload `IntentSeal/v1` envelopes.
+    #[must_use]
+    pub fn with_reload_relying_party_origin(mut self, origin: impl Into<String>) -> Self {
+        self.reload_relying_party_origin = Some(origin.into());
+        self
+    }
+
+    /// Configures a dedicated constant-time verified admin bearer token for `POST /_caplock/reload`.
+    #[must_use]
+    pub fn with_reload_admin_token(mut self, token: impl Into<String>) -> Self {
+        self.reload_admin_token = Some(Zeroizing::new(token.into()));
+        self
+    }
+}
+
+/// Fast `u64`-slice hasher for 16-byte BLAKE3 composite session counter keys.
+#[derive(Debug, Default, Clone, Copy)]
+struct Key16BuildHasher;
+
+struct Key16Hasher(u64);
+
+impl Hasher for Key16Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            let mut arr = [0_u8; 8];
+            arr.copy_from_slice(&bytes[..8]);
+            self.0 = u64::from_le_bytes(arr);
+        } else {
+            let mut h = self.0;
+            for &b in bytes {
+                h = h.rotate_left(5) ^ u64::from(b);
+            }
+            self.0 = h;
+        }
+    }
+}
+
+impl BuildHasher for Key16BuildHasher {
+    type Hasher = Key16Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Key16Hasher(0)
+    }
+}
+
+/// Lock-free sharded [`SessionCounterStore`] backed by `DashMap<[u8; 16], AtomicU32>`.
+#[derive(Debug)]
+pub struct DashMapSessionCounters {
+    rule_counts: DashMap<[u8; 16], AtomicU32, Key16BuildHasher>,
+    declassifier_counts: DashMap<[u8; 16], AtomicU32, Key16BuildHasher>,
+    rule_entries: AtomicUsize,
+    declassifier_entries: AtomicUsize,
+    insert_gate: Mutex<()>,
+}
+
+impl Default for DashMapSessionCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DashMapSessionCounters {
+    /// Creates an empty lock-free sharded session counter store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            rule_counts: DashMap::with_hasher(Key16BuildHasher),
+            declassifier_counts: DashMap::with_hasher(Key16BuildHasher),
+            rule_entries: AtomicUsize::new(0),
+            declassifier_entries: AtomicUsize::new(0),
+            insert_gate: Mutex::new(()),
+        }
+    }
+
+    fn select(
+        &self,
+        kind: CounterKind,
+    ) -> (
+        &DashMap<[u8; 16], AtomicU32, Key16BuildHasher>,
+        &AtomicUsize,
+    ) {
+        match kind {
+            CounterKind::Rule => (&self.rule_counts, &self.rule_entries),
+            CounterKind::Declassifier => (&self.declassifier_counts, &self.declassifier_entries),
+        }
+    }
+}
+
+impl SessionCounterStore for DashMapSessionCounters {
+    fn can_increment(
+        &self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> bool {
+        let (map, count) = self.select(kind);
+        if let Some(entry) = map.get(&key) {
+            entry.load(Ordering::Acquire) < limit
+        } else {
+            limit > 0 && count.load(Ordering::Acquire) < max_tracked_sessions
+        }
+    }
+
+    fn try_increment(
+        &self,
+        kind: CounterKind,
+        key: [u8; 16],
+        limit: u32,
+        max_tracked_sessions: usize,
+    ) -> Option<u32> {
+        if limit == 0 {
+            return None;
+        }
+        let (map, count) = self.select(kind);
+        if let Some(entry) = map.get(&key) {
+            match entry.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur > 0 && cur < limit).then_some(cur.saturating_add(1))
+            }) {
+                Ok(prev) => return Some(prev.saturating_add(1)),
+                // Limit reached -> fail closed immediately without acquiring insert_gate.
+                Err(cur) if cur >= limit => return None,
+                // Entry is being rolled back to 0 -> fall through to `insert_gate` slow path.
+                Err(_) => {}
+            }
+        }
+
+        let _gate = self.insert_gate.lock();
+        if let Some(entry) = map.get(&key) {
+            return entry
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur < limit).then_some(cur.saturating_add(1))
+                })
+                .ok()
+                .map(|prev| prev.saturating_add(1));
+        }
+        if count.load(Ordering::Acquire) >= max_tracked_sessions {
+            return None;
+        }
+        map.insert(key, AtomicU32::new(1));
+        count.fetch_add(1, Ordering::AcqRel);
+        Some(1)
+    }
+
+    fn rollback_increment(&self, kind: CounterKind, key: [u8; 16]) {
+        let (map, count) = self.select(kind);
+        let _gate = self.insert_gate.lock();
+        let became_zero = if let Some(entry) = map.get(&key) {
+            entry
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(1))
+                })
+                .ok()
+                .is_some_and(|prev| prev <= 1)
+        } else {
+            false
+        };
+        if became_zero
+            && map
+                .remove_if(&key, |_, v| v.load(Ordering::Acquire) == 0)
+                .is_some()
+        {
+            let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+        }
+    }
 }
 
 /// Shared, thread-safe runtime state of a running CAPLOCK L7 proxy instance.
 #[derive(Debug)]
 pub struct ProxyState {
-    /// Active proxy configuration.
+    /// Immutable startup configuration (hot-reloaded fields live in wait-free `ArcSwap`/atomics).
     pub config: ProxyConfig,
-    /// Pure-Rust `rustls` async HTTP upstream forwarding client.
+    /// Pure-Rust `rustls` async HTTP upstream forwarding client with connection pooling & `TCP_NODELAY`.
     pub http_client: Client,
-    /// `<5 µs` Sparse Epoch-Tree revocation engine shared between L7 HTTP and UDS control plane.
+    /// `<5 µs` wait-free Sparse Epoch-Tree revocation engine shared between L7 HTTP and UDS control plane.
     pub epoch_tree: Arc<EpochTree>,
     /// Async broadcast hub for 92-byte signed `EpochRevocationFrame/v1` gossip frames.
     pub gossip_hub: Arc<EpochGossipHub>,
-    /// Tiered CAP Lease heartbeat enforcer (`Tier0 <= 2s`, `Tier1 <= 10s`, `Tier2 <= 60s`).
+    /// Lock-free Tiered CAP Lease heartbeat enforcer (`Tier0 <= 2s`, `Tier1 <= 10s`, `Tier2 <= 60s`).
     pub cap_lease: Arc<CapLeaseEnforcer>,
-    /// Offline Biscuit-style `CapToken` cryptographic chain & caveat verifier.
+    /// Offline Biscuit-style `CapToken` 2-generation raw-header verifier & cache.
     pub captoken_verifier: Arc<CapTokenVerifier>,
-    /// Atomic single-use `EBDP/v1` anti-replay guard.
+    /// 64-stripe lock-ordered atomic single-use `EBDP/v1` anti-replay guard.
     pub ebdp_replay_guard: Arc<EbdpReplayGuard>,
     /// Atomic inbound `KillSignal/v1` `causal_cut_id` anti-replay guard.
     pub kill_replay_guard: Arc<KillSignalReplayGuard>,
-    /// Dynamic `FIDES` `(C,I)` taint lattice & `Progent` policy decision point.
-    pub taint_pdp: Arc<Mutex<TaintPdp>>,
-    /// Passive zero-fake-state `CHeaT` honeytoken tripwire engine.
+    /// Wait-free `ArcSwap` dynamic `FIDES` `(C,I)` taint lattice & pre-indexed `Progent` PDP.
+    pub taint_pdp: Arc<ArcSwap<TaintPdp>>,
+    /// Lock-free sharded per-session call/declassifier counters backing `taint_pdp`.
+    pub taint_counters: Arc<DashMapSessionCounters>,
+    /// Passive zero-fake-state `CHeaT` honeytoken tripwire engine with L1 4B-prefix bitset.
     pub cheat_tripwire: Arc<CheatTripwire>,
     /// Pinned MCP `tools/list` manifest registry loaded from verified `BuildTrustBundle/v1`.
     pub mcp_pins: Arc<RwLock<Option<McpManifestPinRegistry>>>,
@@ -551,13 +779,44 @@ pub struct ProxyState {
     pub allowed_agent_checksums: Arc<RwLock<BTreeSet<String>>>,
     /// Zeroizing in-memory upstream provider credential vault.
     pub vault: Arc<KeylessVault>,
-    /// Atomic per-lineage USD/token/request spend circuit breaker.
+    /// Atomic per-lineage USD/token/request spend circuit breaker with O(1) global metrics.
     pub spend_ledger: Arc<SpendLedger>,
-    /// Signed `in-toto` / OCSF `ActionReceipt/v1` forensic audit logger.
+    /// Signed `in-toto` / OCSF `ActionReceipt/v1` forensic audit logger with cached signing key.
     pub receipt_logger: Arc<ActionReceiptLogger>,
+    /// Lock-free Prometheus exposition metrics registry.
+    pub metrics: Arc<ProxyMetrics>,
+    /// Anti-replay guard for signed `CAPLOCK_POLICY_UPDATE` reload envelopes.
+    pub policy_replay_guard: Arc<PolicySealReplayGuard>,
+    active_mode: AtomicU8,
+    active_upstreams: ArcSwap<UpstreamTargets>,
+    canonicalize_llm_ipc: AtomicBool,
+    require_signed_reload: AtomicBool,
+    reload_seal_pubkey: ArcSwap<Option<[u8; 32]>>,
+    reload_relying_party_origin: ArcSwap<Option<String>>,
+    proxy_verifying_key: [u8; 32],
+    policy_write_lock: Mutex<()>,
     shadow_findings: RwLock<VecDeque<ShadowFinding>>,
     emitted_triggers: RwLock<VecDeque<ContainmentTriggerV1>>,
-    clock_override_ms: RwLock<Option<Arc<AtomicU64>>>,
+    clock_override_active: AtomicBool,
+    clock_override_ms: AtomicU64,
+}
+
+const MODE_OBSERVE: u8 = 0;
+const MODE_ENFORCE: u8 = 1;
+
+const fn encode_mode(mode: ProxyMode) -> u8 {
+    match mode {
+        ProxyMode::Observe => MODE_OBSERVE,
+        ProxyMode::Enforce => MODE_ENFORCE,
+    }
+}
+
+const fn decode_mode(raw: u8) -> ProxyMode {
+    if raw == MODE_OBSERVE {
+        ProxyMode::Observe
+    } else {
+        ProxyMode::Enforce
+    }
 }
 
 impl ProxyState {
@@ -567,7 +826,12 @@ impl ProxyState {
     /// Returns [`ProxyError::Io`] if building the pure-Rust HTTP client fails.
     pub fn new(config: ProxyConfig) -> Result<Arc<Self>, ProxyError> {
         let http_client = Client::builder()
-            .timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(60))
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
@@ -584,6 +848,14 @@ impl ProxyState {
         ));
         let spend_ledger = Arc::new(SpendLedger::new(config.default_spend_limit));
         let cheat_tripwire = Arc::new(CheatTripwire::new(config.cheat_master_key));
+        let proxy_verifying_key = ed25519_verifying_key_from_seed(&config.proxy_signing_seed);
+
+        let initial_mode = encode_mode(config.mode);
+        let initial_upstreams = config.upstream_targets.clone();
+        let initial_canon = config.canonicalize_llm_tool_ipc;
+        let initial_req_signed = config.require_signed_reload;
+        let initial_seal_pk = config.reload_seal_pubkey;
+        let initial_rp_origin = config.reload_relying_party_origin.clone();
 
         let state = Arc::new(Self {
             config,
@@ -594,16 +866,28 @@ impl ProxyState {
             captoken_verifier: Arc::new(CapTokenVerifier::new()),
             ebdp_replay_guard: Arc::new(EbdpReplayGuard::new()),
             kill_replay_guard: Arc::new(KillSignalReplayGuard::new()),
-            taint_pdp: Arc::new(Mutex::new(TaintPdp::with_secure_defaults())),
+            taint_pdp: Arc::new(ArcSwap::from_pointee(TaintPdp::with_secure_defaults())),
+            taint_counters: Arc::new(DashMapSessionCounters::new()),
             cheat_tripwire,
             mcp_pins: Arc::new(RwLock::new(None)),
             allowed_agent_checksums: Arc::new(RwLock::new(BTreeSet::new())),
             vault: Arc::new(KeylessVault::new()),
             spend_ledger,
             receipt_logger,
+            metrics: Arc::new(ProxyMetrics::new()),
+            policy_replay_guard: Arc::new(PolicySealReplayGuard::new()),
+            active_mode: AtomicU8::new(initial_mode),
+            active_upstreams: ArcSwap::from_pointee(initial_upstreams),
+            canonicalize_llm_ipc: AtomicBool::new(initial_canon),
+            require_signed_reload: AtomicBool::new(initial_req_signed),
+            reload_seal_pubkey: ArcSwap::from_pointee(initial_seal_pk),
+            reload_relying_party_origin: ArcSwap::from_pointee(initial_rp_origin),
+            proxy_verifying_key,
+            policy_write_lock: Mutex::new(()),
             shadow_findings: RwLock::new(VecDeque::new()),
             emitted_triggers: RwLock::new(VecDeque::new()),
-            clock_override_ms: RwLock::new(None),
+            clock_override_active: AtomicBool::new(false),
+            clock_override_ms: AtomicU64::new(0),
         });
 
         if state.config.bootstrap_local_heartbeat {
@@ -611,6 +895,245 @@ impl ProxyState {
         }
 
         Ok(state)
+    }
+
+    /// Returns the currently active operational mode (`Observe` or `Enforce`) wait-free.
+    #[must_use]
+    pub fn active_mode(&self) -> ProxyMode {
+        decode_mode(self.active_mode.load(Ordering::Acquire))
+    }
+
+    /// Returns an `Arc` snapshot of the currently active [`UpstreamTargets`] wait-free.
+    #[must_use]
+    pub fn active_upstreams(&self) -> Arc<UpstreamTargets> {
+        self.active_upstreams.load_full()
+    }
+
+    /// Returns whether structured LLM/tool JSON payloads are currently JCS-canonicalized.
+    #[must_use]
+    pub fn canonicalize_llm_tool_ipc(&self) -> bool {
+        self.canonicalize_llm_ipc.load(Ordering::Acquire)
+    }
+
+    /// Returns whether live policy hot-reloads currently mandate a signed `IntentSeal/v1`.
+    #[must_use]
+    pub fn requires_signed_reload(&self) -> bool {
+        self.require_signed_reload.load(Ordering::Acquire)
+            || self.reload_seal_pubkey.load().is_some()
+    }
+
+    /// Atomically compiles, optionally verifies via `IntentSeal/v1` (`CAPLOCK_POLICY_UPDATE`),
+    /// and hot-swaps a declarative `caplock.toml` policy onto this live proxy.
+    ///
+    /// If ANY validation, signature, digest, or anti-replay check fails, live proxy state
+    /// remains 100% untouched and a signed OCSF Class `3002` `POLICY_RELOAD_DENIED` receipt is recorded.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError::BadRequest`] on invalid TOML/schema/URLs/rules or [`ProxyError::Crypto`]
+    /// on missing/invalid/replayed `IntentSeal/v1`.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_policy_toml(
+        &self,
+        raw_toml: &str,
+        intent_seal: Option<&IntentSealV1>,
+        now_unix_sec: Option<u64>,
+    ) -> Result<PolicyReloadSummary, ProxyError> {
+        let _write_guard = self.policy_write_lock.lock();
+
+        // 1. Verify optional/required IntentSeal/v1 BEFORE mutating anything.
+        let active_seal_pk = **self.reload_seal_pubkey.load();
+        let must_verify = self.require_signed_reload.load(Ordering::Acquire)
+            || active_seal_pk.is_some()
+            || intent_seal.is_some();
+
+        let mut verified_seal_id = None;
+        if must_verify {
+            let Some(seal) = intent_seal else {
+                let err = ProxyError::Crypto(
+                    "policy reload requires a signed IntentSeal/v1 (CAPLOCK_POLICY_UPDATE)"
+                        .to_string(),
+                );
+                self.record_policy_reload_receipt(
+                    ReceiptDecision::Deny,
+                    "POLICY_RELOAD_DENIED",
+                    403,
+                );
+                return Err(err);
+            };
+            let Some(seal_pk) = active_seal_pk else {
+                let err = ProxyError::Crypto(
+                    "policy reload IntentSeal/v1 supplied but no reload_seal_pubkey is configured"
+                        .to_string(),
+                );
+                self.record_policy_reload_receipt(
+                    ReceiptDecision::Deny,
+                    "POLICY_RELOAD_DENIED",
+                    403,
+                );
+                return Err(err);
+            };
+            let expected_origin = self.reload_relying_party_origin.load();
+            let verified = match verify_policy_intent_seal(
+                raw_toml,
+                seal,
+                &seal_pk,
+                &self.config.proxy_spiffe_id,
+                expected_origin.as_deref(),
+                now_unix_sec,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.record_policy_reload_receipt(
+                        ReceiptDecision::Deny,
+                        "POLICY_RELOAD_DENIED",
+                        403,
+                    );
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self
+                .policy_replay_guard
+                .check_and_consume(&seal.seal_id, &seal.nonce)
+            {
+                self.record_policy_reload_receipt(
+                    ReceiptDecision::Deny,
+                    "POLICY_RELOAD_DENIED",
+                    403,
+                );
+                return Err(err);
+            }
+            verified_seal_id = Some(verified.seal_id);
+        }
+
+        // 2. Parse & validate ALL policy sections completely before touching live state.
+        let compiled = match parse_and_compile_policy_toml(raw_toml) {
+            Ok(c) => c,
+            Err(err) => {
+                self.record_policy_reload_receipt(
+                    ReceiptDecision::Deny,
+                    "POLICY_RELOAD_DENIED",
+                    400,
+                );
+                return Err(err);
+            }
+        };
+
+        // Build fresh CheatTripwire staging copy BEFORE committing any fields (fail-closed!).
+        let staged_cheat = if compiled.canaries.is_empty() {
+            None
+        } else {
+            let fresh = CheatTripwire::new(self.config.cheat_master_key);
+            for c in &compiled.canaries {
+                if let Err(err) = fresh.plant_canary(
+                    c.tenant_id,
+                    c.bound_epoch_prefix,
+                    c.revoke_prefix_bit_len,
+                    c.kind,
+                    c.label.clone(),
+                ) {
+                    self.record_policy_reload_receipt(
+                        ReceiptDecision::Deny,
+                        "POLICY_RELOAD_DENIED",
+                        400,
+                    );
+                    return Err(ProxyError::BadRequest(format!(
+                        "failed planting policy canary `{}`: {err}",
+                        c.label
+                    )));
+                }
+            }
+            Some(fresh)
+        };
+
+        // 3. Atomic all-or-nothing publication into live wait-free pointers & atomics!
+        self.taint_pdp.store(Arc::new(compiled.taint_pdp));
+
+        if let Some(mode) = compiled.mode {
+            self.active_mode.store(encode_mode(mode), Ordering::Release);
+        }
+        if let Some(canon) = compiled.canonicalize_llm_tool_ipc {
+            self.canonicalize_llm_ipc.store(canon, Ordering::Release);
+        }
+        if let Some(lease_policy) = compiled.lease_policy {
+            self.cap_lease.set_policy(lease_policy);
+        }
+        if let Some(limit) = compiled.spend_limit {
+            self.spend_ledger.set_default_limit(limit);
+        }
+        for (model, pricing) in &compiled.model_pricing {
+            self.spend_ledger.set_model_pricing(model.clone(), *pricing);
+        }
+        if let Some(upstreams) = compiled.upstream_targets {
+            self.active_upstreams.store(Arc::new(upstreams));
+        }
+        if let Some(fresh_cheat) = staged_cheat {
+            self.cheat_tripwire.replace_all_from(&fresh_cheat);
+        }
+        if let Some(req_signed) = compiled.require_signed_reload {
+            // Security invariant: once signed reloads are required, policy cannot downgrade to unsigned!
+            if req_signed {
+                self.require_signed_reload.store(true, Ordering::Release);
+            }
+        }
+        if let Some(pk) = compiled.reload_seal_pubkey {
+            self.reload_seal_pubkey.store(Arc::new(Some(pk)));
+        }
+        if let Some(origin) = compiled.reload_relying_party_origin {
+            self.reload_relying_party_origin
+                .store(Arc::new(Some(origin)));
+        }
+
+        let reload_epoch = self.metrics.bump_policy_reload_epoch();
+        self.record_policy_reload_receipt(ReceiptDecision::Allow, "POLICY_RELOADED", 200);
+
+        Ok(PolicyReloadSummary {
+            policy_digest: compiled.raw_digest,
+            reload_epoch,
+            mode: self.active_mode().as_str().to_string(),
+            rules_count: compiled.custom_rules_count,
+            declassifiers_count: compiled.custom_declassifiers_count,
+            canaries_count: self.cheat_tripwire.canary_count(),
+            verified_seal_id,
+        })
+    }
+
+    fn record_policy_reload_receipt(
+        &self,
+        decision: ReceiptDecision,
+        reason_code: &str,
+        http_status: u16,
+    ) {
+        let receipt = ActionReceiptV1 {
+            schema: ACTION_RECEIPT_SCHEMA_V1.to_string(),
+            receipt_id: Uuid::now_v7().to_string(),
+            ocsf_version: OCSF_VERSION.to_string(),
+            class_uid: OCSF_CLASS_AUTHENTICATION,
+            trace_id: generate_trace_id(),
+            span_id: None,
+            parent_span_id: None,
+            timestamp_ms: self.now_unix_ms(),
+            proxy_mode: self.active_mode().as_str().to_string(),
+            decision,
+            reason_code: reason_code.to_string(),
+            proxy_spiffe_id: self.config.proxy_spiffe_id.clone(),
+            actor_spiffe_id: None,
+            epoch_prefix: format_epoch_prefix(0),
+            agent_checksum: None,
+            route_kind: "api".to_string(),
+            method: "POLICY_RELOAD".to_string(),
+            target_uri: "/_caplock/reload".to_string(),
+            tool_name: Some("caplock:policy:reload".to_string()),
+            taint_c: 0,
+            taint_i: 0,
+            decision_latency_us: 0,
+            http_status,
+            spend_microusd: None,
+            lineage_hex: None,
+            sig: String::new(),
+        };
+        let _ = self.receipt_logger.record(receipt);
+        self.metrics
+            .record_decision("api", http_status, decision, reason_code, 0);
     }
 
     /// Loads a verified `BuildTrustBundle/v1` into this proxy, automatically arming:
@@ -645,7 +1168,8 @@ impl ProxyState {
         }
 
         {
-            let mut pdp = self.taint_pdp.lock();
+            let _guard = self.policy_write_lock.lock();
+            let mut pdp = (**self.taint_pdp.load()).clone();
             for sink in bundle.tier0_ebdp_sinks() {
                 pdp.register_rule(ProgentRule {
                     tool_pattern: sink.clone(),
@@ -657,6 +1181,7 @@ impl ProxyState {
                     max_payload_bytes: Some(65_536),
                 });
             }
+            self.taint_pdp.store(Arc::new(pdp));
         }
 
         Ok(default_checksum)
@@ -680,14 +1205,20 @@ impl ProxyState {
         guard.is_empty() || guard.contains(checksum)
     }
 
-    /// Registers a `Progent` taint rule on the proxy's [`TaintPdp`].
+    /// Registers a `Progent` taint rule on the proxy's wait-free [`TaintPdp`] snapshot.
     pub fn register_taint_rule(&self, rule: ProgentRule) {
-        self.taint_pdp.lock().register_rule(rule);
+        let _guard = self.policy_write_lock.lock();
+        let mut pdp = (**self.taint_pdp.load()).clone();
+        pdp.register_rule(rule);
+        self.taint_pdp.store(Arc::new(pdp));
     }
 
-    /// Registers a bounded [`DeclassifierRule`] on the proxy's [`TaintPdp`].
+    /// Registers a bounded [`DeclassifierRule`] on the proxy's wait-free [`TaintPdp`] snapshot.
     pub fn register_declassifier(&self, rule: DeclassifierRule) {
-        self.taint_pdp.lock().register_declassifier(rule);
+        let _guard = self.policy_write_lock.lock();
+        let mut pdp = (**self.taint_pdp.load()).clone();
+        pdp.register_declassifier(rule);
+        self.taint_pdp.store(Arc::new(pdp));
     }
 
     /// Resolves the trusted 32-byte Ed25519 verifying key for an inbound `BULKHEAD` `source_spiffe_id`.
@@ -710,19 +1241,19 @@ impl ProxyState {
             now_ms,
         );
         if frame.sign(&self.config.proxy_signing_seed).is_ok() {
-            let vk =
-                intentseal_verify::ed25519_verifying_key_from_seed(&self.config.proxy_signing_seed);
-            let _ = self
-                .cap_lease
-                .record_verified_heartbeat_frame(&frame, &vk, now_ms);
+            let _ = self.cap_lease.record_verified_heartbeat_frame(
+                &frame,
+                &self.proxy_verifying_key,
+                now_ms,
+            );
         }
     }
 
-    /// Returns current wall-clock Unix milliseconds (or deterministic clock override if set).
+    /// Returns current wall-clock Unix milliseconds (or deterministic clock override if set) wait-free.
     #[must_use]
     pub fn now_unix_ms(&self) -> u64 {
-        if let Some(ref clock) = *self.clock_override_ms.read() {
-            return clock.load(Ordering::Acquire);
+        if self.clock_override_active.load(Ordering::Acquire) {
+            return self.clock_override_ms.load(Ordering::Acquire);
         }
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -738,8 +1269,12 @@ impl ProxyState {
     /// Overrides the internal proxy clock in Unix milliseconds for deterministic partition tests,
     /// or restores wall-clock time when `None` is passed.
     pub fn set_clock_override_ms(&self, now_ms: Option<u64>) {
-        let mut guard = self.clock_override_ms.write();
-        *guard = now_ms.map(|ts| Arc::new(AtomicU64::new(ts)));
+        if let Some(ts) = now_ms {
+            self.clock_override_ms.store(ts, Ordering::Release);
+            self.clock_override_active.store(true, Ordering::Release);
+        } else {
+            self.clock_override_active.store(false, Ordering::Release);
+        }
     }
 
     /// Appends a [`ShadowFinding`] observed during [`ProxyMode::Observe`] operation into the
@@ -850,5 +1385,26 @@ mod tests {
         assert_eq!(state.emitted_triggers().len(), DEFAULT_MAX_EMITTED_TRIGGERS);
         state.set_clock_override_ms(None);
         assert!(state.now_unix_ms() > 0);
+    }
+
+    #[test]
+    fn dashmap_session_counters_rollback_reclaims_zeroed_entries_and_capacity() {
+        let counters = DashMapSessionCounters::new();
+        let k1 = [0x11_u8; 16];
+        let k2 = [0x22_u8; 16];
+
+        // Fill max_tracked_sessions = 1 with k1
+        assert_eq!(counters.try_increment(CounterKind::Rule, k1, 5, 1), Some(1));
+        // k2 rejected because capacity = 1 is full
+        assert_eq!(counters.try_increment(CounterKind::Rule, k2, 5, 1), None);
+
+        // Rollback k1 to 0 -> must remove key AND restore capacity!
+        counters.rollback_increment(CounterKind::Rule, k1);
+        assert_eq!(counters.rule_entries.load(Ordering::Acquire), 0);
+        assert!(counters.rule_counts.get(&k1).is_none());
+
+        // k2 now succeeds cleanly
+        assert_eq!(counters.try_increment(CounterKind::Rule, k2, 5, 1), Some(1));
+        assert_eq!(counters.rule_entries.load(Ordering::Acquire), 1);
     }
 }

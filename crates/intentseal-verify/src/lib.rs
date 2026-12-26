@@ -31,7 +31,10 @@ pub use guards::{
     PromptRateGuard, DEFAULT_PROMPT_WINDOW_SECS, MAX_WEEKLY_PROMPTS_PER_USER,
     MIN_OOB_EVIDENCE_HEX_LEN,
 };
-pub use jcs::{canonicalize_jcs, canonicalize_jcs_value, MAX_JCS_DEPTH};
+pub use jcs::{
+    canonicalize_jcs, canonicalize_jcs_value, write_jcs_string_into, write_jcs_value_into,
+    MAX_JCS_DEPTH,
+};
 pub use signing::{
     ed25519_verifying_key_from_seed, encode_ed25519_sig, sign_detached_ed25519_str,
     sign_ed25519_multisig, sign_ed25519_single, verify_detached_ed25519_str,
@@ -60,6 +63,7 @@ mod corner_case_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use alloc::string::ToString;
     use alloc::vec;
 
@@ -443,5 +447,87 @@ mod tests {
         let serialized = canonicalize_jcs(&parsed).expect("serialize");
         assert!(serialized.contains("\"constraint_digest\":"));
         assert!(!serialized.contains("\"constraints_digest\":"));
+    }
+
+    #[test]
+    fn caplock_policy_update_action_type_roundtrip_and_verify() {
+        let mut seal = golden_vector_1a();
+        seal.action_tier = ActionTier::Tier0SingleOob;
+        seal.action_type = ActionType::CaplockPolicyUpdate;
+        seal.target.resource_uri = "spiffe://acme.prod/ns/sec/sa/caplock-proxy".to_string();
+        seal.target.target_commit_sha = Some(
+            "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        );
+        seal.quorum = Quorum {
+            scheme: QuorumScheme::Ed25519Single,
+            threshold_m: 1,
+            participants_n: 1,
+            signers: vec!["did:caplock:acme:eng-alice".to_string()],
+            oob_verified: true,
+        };
+        seal.rekor_log_index = None;
+        seal.sig.clear();
+
+        sign_ed25519_single(&mut seal, &ALICE_SEED).expect("sign policy update");
+        let jcs = signing_jcs(&seal).expect("jcs");
+        assert!(jcs.contains("\"action_type\":\"CAPLOCK_POLICY_UPDATE\""));
+
+        let resolver = golden_resolver();
+        let verified = verify_intent_seal_with_origin(
+            &seal,
+            &resolver,
+            Some(1_798_234_830),
+            30,
+            Some("https://caplock-pdp.acme.internal"),
+        )
+        .expect("verify policy update");
+        assert_eq!(verified.action_type, ActionType::CaplockPolicyUpdate);
+    }
+
+    #[test]
+    fn stack_sig_decode_rejects_bad_lengths_and_non_canonical_padding() {
+        let mut seal = golden_vector_1a();
+        seal.action_tier = ActionTier::Tier0SingleOob;
+        seal.quorum = Quorum {
+            scheme: QuorumScheme::Ed25519Single,
+            threshold_m: 1,
+            participants_n: 1,
+            signers: vec!["did:caplock:acme:eng-alice".to_string()],
+            oob_verified: true,
+        };
+        let resolver = golden_resolver();
+
+        // 85-char truncated base64url
+        seal.sig = format!("ed25519:base64url:{}", "A".repeat(85));
+        assert!(matches!(
+            verify_intent_seal(&seal, &resolver, &VerifyOptions::default()),
+            Err(IntentSealError::MalformedSignature(_))
+        ));
+
+        // 86-char string with non-zero trailing bits in last base64url char ('B' has bit 0 set)
+        seal.sig = format!("ed25519:base64url:{}B", "A".repeat(85));
+        assert!(matches!(
+            verify_intent_seal(&seal, &resolver, &VerifyOptions::default()),
+            Err(IntentSealError::MalformedSignature(_))
+        ));
+
+        // Invalid base64url char ('!' inside 86 chars)
+        seal.sig = format!("ed25519:base64url:{}!", "A".repeat(85));
+        assert!(matches!(
+            verify_intent_seal(&seal, &resolver, &VerifyOptions::default()),
+            Err(IntentSealError::MalformedSignature(_))
+        ));
+    }
+
+    #[test]
+    fn write_jcs_value_into_and_string_into_append_cleanly() {
+        let mut buf = String::from("prefix:");
+        write_jcs_string_into("hello \"world\"\n\t\u{0001}🚀\\end", &mut buf);
+        assert_eq!(buf, "prefix:\"hello \\\"world\\\"\\n\\t\\u0001🚀\\\\end\"");
+
+        let mut val_buf = String::from("caplock.ebdp/v1\0");
+        let val = serde_json::json!({"z": 1, "a": [true, -0.0_f64, "ok"]});
+        write_jcs_value_into(&val, &mut val_buf).expect("write_jcs_value_into");
+        assert_eq!(val_buf, "caplock.ebdp/v1\0{\"a\":[true,0,\"ok\"],\"z\":1}");
     }
 }

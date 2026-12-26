@@ -308,8 +308,10 @@ fn record_uds_receipt(
         ocsf_version: OCSF_VERSION.to_string(),
         class_uid: OCSF_CLASS_AUTHENTICATION,
         trace_id: generate_trace_id(),
+        span_id: None,
+        parent_span_id: None,
         timestamp_ms: state.now_unix_ms(),
-        proxy_mode: state.config.mode.as_str().to_string(),
+        proxy_mode: state.active_mode().as_str().to_string(),
         decision,
         reason_code: reason_code.to_string(),
         proxy_spiffe_id: state.config.proxy_spiffe_id.clone(),
@@ -329,6 +331,9 @@ fn record_uds_receipt(
         sig: String::new(),
     };
     let _ = state.receipt_logger.record(receipt);
+    state
+        .metrics
+        .record_decision("uds", http_status, decision, reason_code, latency_us);
 }
 
 fn error_ack(ack_id: &str, err: &EpochError, started: Instant) -> UdsAck {

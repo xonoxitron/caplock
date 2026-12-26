@@ -403,12 +403,17 @@ pub(crate) fn decode_ed25519_b64url(b64: &str) -> Result<Signature, IntentSealEr
             "Ed25519 base64url signature must be exactly {ED25519_B64URL_LEN} unpadded URL-safe chars"
         )));
     }
-    let decoded = URL_SAFE_NO_PAD
-        .decode(b64.as_bytes())
+    // `base64::Engine::decode_slice` requires `decoded_len_estimate(86) == 66` bytes of scratch space.
+    let mut buf = [0_u8; 68];
+    let written = URL_SAFE_NO_PAD
+        .decode_slice(b64.as_bytes(), &mut buf)
         .map_err(|_| IntentSealError::MalformedSignature("invalid base64url bytes".to_string()))?;
-    let sig_bytes: [u8; 64] = decoded.try_into().map_err(|_| {
-        IntentSealError::MalformedSignature("signature did not decode to 64 bytes".to_string())
-    })?;
+    let sig_bytes: [u8; 64] = buf
+        .get(..written)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| {
+            IntentSealError::MalformedSignature("signature did not decode to 64 bytes".to_string())
+        })?;
     Ok(Signature::from_bytes(&sig_bytes))
 }
 

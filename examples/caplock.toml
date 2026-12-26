@@ -1,0 +1,86 @@
+# CAPLOCK v0.2.0 Declarative Policy-as-Code Golden Example
+# Validate offline:  caplock policy validate examples/caplock.toml
+# Run live proxy:    caplock wrap --policy examples/caplock.toml --listen 127.0.0.1:8787
+# Hot-reload live:   kill -HUP <pid>  (Unix) or POST /_caplock/reload (when enabled)
+
+schema = "caplock.policy/v1"
+
+[proxy]
+mode = "enforce" # "observe" | "enforce"
+proxy_spiffe_id = "spiffe://acme.prod/ns/sec/sa/caplock-proxy"
+tenant_id = 42
+kill_prefix_bits = 48
+canonicalize_llm_tool_ipc = true
+require_signed_reload = true
+reload_relying_party_origin = "https://caplock-pdp.acme.internal"
+# Optional 64-hex Ed25519 or FROST group verifying key authenticating CAPLOCK_POLICY_UPDATE IntentSeals:
+reload_seal_pubkey = "292a9edb3b62cbbefd5c99cfa5622e804ff1fb0fa57509b164b2024007535013"
+
+[lease]
+tier0_max_stale_ms = 2000
+tier1_max_stale_ms = 10000
+tier2_max_stale_ms = 60000
+
+[spend]
+default_max_spend_usd = 25.0
+default_max_requests = 500
+# default_max_tokens = 2000000
+
+[spend.models."claude-opus-5.5"]
+input_microusd_per_1k = 15000
+output_microusd_per_1k = 75000
+
+[spend.models."claude-sonnet-4.5"]
+input_microusd_per_1k = 3000
+output_microusd_per_1k = 15000
+
+[spend.models."gpt-5"]
+input_microusd_per_1k = 5000
+output_microusd_per_1k = 15000
+
+[upstreams]
+mcp_upstream = "http://127.0.0.1:9001"
+llm_upstream = "https://api.openai.com"
+api_upstream = "http://127.0.0.1:9002"
+allow_forward_proxy = true
+forward_allowlist = [
+    "https://api.github.com/repos/acme",
+    "http://127.0.0.1:9002",
+]
+
+[upstreams.mcp_routes]
+"mcp://github-readonly" = "http://127.0.0.1:9001/mcp"
+
+[[taint.rules]]
+tool_pattern = "shell:*"
+sink_class = "Tier0Critical"
+max_allowed_taint_c = "0x00000000"
+required_min_integrity = "Root"
+requires_ebdp = true
+max_calls_per_session = 10
+max_payload_bytes = 4096
+
+[[taint.rules]]
+tool_pattern = "mcp://github-readonly/*"
+sink_class = "ReadOnlyInternal"
+max_allowed_taint_c = "0x00000000"
+required_min_integrity = "Untrusted"
+requires_ebdp = false
+max_calls_per_session = 200
+max_payload_bytes = 8192
+
+[[taint.declassifiers]]
+id = "jcs-enum-classifier-v1"
+allowed_input_c_mask = "0x00000000"
+output_c_mask = "0x00000000"
+endorses_untrusted_integrity = true
+max_calls_per_session = 5
+max_output_bytes = 256
+requires_intent_seal = false
+
+[[cheat.canaries]]
+label = "mcp-dormant-aws-key"
+kind = "AwsAccessKey"
+tenant_id = 42
+bound_epoch_prefix = "002a000000000000"
+revoke_prefix_bit_len = 48
