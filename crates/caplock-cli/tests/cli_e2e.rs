@@ -1305,9 +1305,11 @@ fn cli_policy_validate_golden_example_and_invalid_rejected() {
     );
     let parsed: Value = serde_json::from_slice(&ok_out.stdout).expect("policy validate json");
     assert_eq!(parsed["valid"], true);
-    assert_eq!(parsed["custom_rules_count"], 2);
-    assert_eq!(parsed["custom_declassifiers_count"], 1);
+    assert_eq!(parsed["custom_rules_count"], 3);
+    assert_eq!(parsed["custom_declassifiers_count"], 2);
     assert_eq!(parsed["canaries_count"], 1);
+    assert_eq!(parsed["bundle_verified"], false);
+    assert_eq!(parsed["caisson_pins_verified"], 0);
     assert!(parsed["policy_digest"]
         .as_str()
         .is_some_and(|s| s.starts_with("blake3:")));
@@ -2106,4 +2108,143 @@ trusted_peer_pubkeys = ["{peer1_pk}"]
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn cli_policy_validate_with_bundle_cross_verifies_caisson_c7_pins_and_rejects_drift() {
+    use std::collections::BTreeMap;
+
+    use caplock_token::{
+        sign_build_trust_bundle, BuildTrustBundlePredicate, BuildTrustBundleStatement,
+        BulkheadHandoff, CaplockHandoff, CognitiveSlsa, EuCra2027Dossier, SharedDaemonProfile,
+        Subject, BUILD_TRUST_BUNDLE_PREDICATE_V1, CAISSON_DECLASSIFIER_URI_PREFIX,
+        IN_TOTO_STATEMENT_V1,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seed = [0x66_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let valid_wasm = "blake3:1111111111111111111111111111111111111111111111111111111111111111";
+
+    let mut subject_digest = BTreeMap::new();
+    subject_digest.insert(
+        "sha256".to_string(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+    );
+    let mut pins = BTreeMap::new();
+    pins.insert(
+        format!("{CAISSON_DECLASSIFIER_URI_PREFIX}caisson-c7-jcs-enum-v1"),
+        valid_wasm.to_string(),
+    );
+    let stmt = BuildTrustBundleStatement {
+        statement_type: IN_TOTO_STATEMENT_V1.to_string(),
+        predicate_type: BUILD_TRUST_BUNDLE_PREDICATE_V1.to_string(),
+        subject: vec![Subject {
+            name: "oci://registry.acme/worker:v0.4.0".to_string(),
+            digest: subject_digest,
+        }],
+        predicate: BuildTrustBundlePredicate {
+            cognitive_slsa: CognitiveSlsa {
+                plane_a_diff_digest: "blake3:01".to_string(),
+                context_lock_root: "blake3:02".to_string(),
+                tr39_prompt_digest: "blake3:03".to_string(),
+                pkggate_lock_digest: "blake3:04".to_string(),
+                allowed_model_digests: vec!["anthropic:claude-opus-5.5@sha256:05".to_string()],
+                plane_b_builder_id: "https://github.com/xonoxitron/ironforge@v0.4.0".to_string(),
+            },
+            caplock_handoff: CaplockHandoff {
+                pinned_mcp_manifests: pins,
+                tier0_ebdp_sinks: vec![],
+                intentseal_refs: vec![],
+            },
+            bulkhead_handoff: BulkheadHandoff {
+                elf_build_ids: vec![],
+                shared_daemon_profile: SharedDaemonProfile {
+                    is_multitenant: false,
+                    immutable_pools: vec![],
+                },
+                expected_service_edges: vec![],
+                kev_symbol_map: vec![],
+                symbol_digest_map_oci: None,
+            },
+            proof_lock: None,
+            eu_cra_2027_dossier: EuCra2027Dossier {
+                regulation: "EU-2024-2847".to_string(),
+                sbom_ref: "cyclonedx-1.6://blake3:aa".to_string(),
+                aibom_ref: "spdx-3.0-ai://blake3:bb".to_string(),
+                continuous_boundary_delta: "MONOTONIC_ZERO_UNRATIFIED_EXPANSION".to_string(),
+                rekor_uuid: "24296fb24b8ad77a000000000000000000000000000000000000000000000001"
+                    .to_string(),
+            },
+        },
+    };
+    let dsse = sign_build_trust_bundle(&stmt, &seed).expect("sign dsse");
+    let bundle_path = tmp.path().join("bundle.dsse.json");
+    std::fs::write(
+        &bundle_path,
+        serde_json::to_string_pretty(&dsse).expect("json"),
+    )
+    .expect("write bundle");
+
+    // 1. Valid cross-check against golden examples/caplock.toml succeeds!
+    let ok_out = run_caplock(&[
+        "policy",
+        "validate",
+        "examples/caplock.toml",
+        "--bundle",
+        bundle_path.to_str().expect("utf8"),
+        "--bundle-pubkey",
+        &pk_hex,
+        "--json",
+    ]);
+    assert!(
+        ok_out.status.success(),
+        "policy validate --bundle failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&ok_out.stdout).expect("json");
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["bundle_verified"], true);
+    assert_eq!(parsed["caisson_pins_verified"], 1);
+
+    // 2. Policy with mismatched wasm_blake3 fails closed against signed BuildTrustBundle/v1!
+    let drift_policy_path = tmp.path().join("drift_policy.toml");
+    std::fs::write(
+        &drift_policy_path,
+        r#"
+schema = "caplock.policy/v1"
+[[taint.declassifiers]]
+id = "caisson-c7-jcs-enum-v1"
+wasm_blake3 = "blake3:9999999999999999999999999999999999999999999999999999999999999999"
+max_fuel = 50000
+"#,
+    )
+    .expect("write drift policy");
+    let _ = assert_json_failure(
+        &[
+            "policy",
+            "validate",
+            drift_policy_path.to_str().expect("utf8"),
+            "--bundle",
+            bundle_path.to_str().expect("utf8"),
+            "--bundle-pubkey",
+            &pk_hex,
+            "--json",
+        ],
+        "mismatched CAISSON C7 pin against BuildTrustBundle",
+    );
+
+    // 3. --bundle without --bundle-pubkey fails closed!
+    let _ = assert_json_failure(
+        &[
+            "policy",
+            "validate",
+            "examples/caplock.toml",
+            "--bundle",
+            bundle_path.to_str().expect("utf8"),
+            "--json",
+        ],
+        "--bundle without --bundle-pubkey",
+    );
 }

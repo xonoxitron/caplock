@@ -17,6 +17,7 @@
 
 pub mod audit_mcp;
 pub mod budget;
+pub mod caisson;
 pub mod error;
 pub mod gossip_sync;
 pub mod headers;
@@ -40,13 +41,22 @@ pub use budget::{
     SpendLimit, SpendReconciliation, SpendReservation, DEFAULT_MAX_REQUESTS_PER_LINEAGE,
     DEFAULT_MAX_SPEND_MICROUSD, DEFAULT_MAX_TRACKED_LINEAGES, MANDATE_ROOT_MASK, MICROUSD_PER_USD,
 };
+pub use caisson::{
+    caisson_manifest_signing_jcs, compute_caisson_manifest_digest,
+    sign_caisson_declassifier_manifest, validate_caisson_declassifier_manifest_fields,
+    verify_caisson_declassifier_manifest, CaissonDeclassifierManifestV1,
+    VerifiedCaissonDeclassifierManifest, CAISSON_DECLASSIFIER_MANIFEST_DOMAIN_SEP,
+    CAISSON_DECLASSIFIER_MANIFEST_SCHEMA_V1, CAISSON_MAX_DECLASSIFIER_FUEL,
+    CAISSON_MAX_DECLASSIFIER_MEMORY_BYTES, CAISSON_MAX_DECLASSIFIER_OUTPUT_BYTES,
+};
+pub use caplock_token::CAISSON_DECLASSIFIER_URI_PREFIX;
 pub use error::ProxyError;
 pub use gossip_sync::{
     sync_epoch_with_peer, EpochRootResponse, EpochSyncRequest, EpochSyncResponse,
 };
 pub use headers::{
     extract_single_baggage_lineage_member, merge_w3c_baggage, scrub_secret_bytes, scrub_secret_str,
-    validate_incoming_headers,
+    validate_incoming_headers, H_DECLASSIFIER_DIGEST,
 };
 pub use metrics::{
     ProxyMetrics, SseStreamGuard, LATENCY_BUCKET_BOUNDS_US, PROMETHEUS_CONTENT_TYPE,
@@ -71,10 +81,11 @@ pub use receipts::{
 };
 pub use server::{
     build_router, resolve_mcp_tool_name, CaplockProxy, RunningProxy, HEADER_AGENT_CHECKSUM,
-    HEADER_ARG_TAINT_I, HEADER_CAPTOKEN, HEADER_CONTEXT_CLASS, HEADER_DECLASSIFIER, HEADER_EBDP,
-    HEADER_EPOCH_PREFIX, HEADER_ESTIMATED_COST_MICROUSD, HEADER_MANIFEST_DIGEST, HEADER_MCP_SERVER,
-    HEADER_MCP_SESSION_ID, HEADER_SPEND_MICROUSD, HEADER_SPIFFE_ID, HEADER_TAINT_C, HEADER_TAINT_I,
-    HEADER_TARGET_URI, HEADER_TOOL, HEADER_TRACE_ID, HEADER_UPSTREAM, MAX_BODY_BYTES,
+    HEADER_ARG_TAINT_I, HEADER_CAPTOKEN, HEADER_CONTEXT_CLASS, HEADER_DECLASSIFIER,
+    HEADER_DECLASSIFIER_DIGEST, HEADER_EBDP, HEADER_EPOCH_PREFIX, HEADER_ESTIMATED_COST_MICROUSD,
+    HEADER_MANIFEST_DIGEST, HEADER_MCP_SERVER, HEADER_MCP_SESSION_ID, HEADER_SPEND_MICROUSD,
+    HEADER_SPIFFE_ID, HEADER_TAINT_C, HEADER_TAINT_I, HEADER_TARGET_URI, HEADER_TOOL,
+    HEADER_TRACE_ID, HEADER_UPSTREAM, MAX_BODY_BYTES,
 };
 pub use state::{
     DashMapSessionCounters, KeylessVault, ProxyConfig, ProxyMode, ProxyState, ShadowFinding,

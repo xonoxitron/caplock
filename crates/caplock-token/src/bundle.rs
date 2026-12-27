@@ -28,6 +28,34 @@ pub const AGENT_CHECKSUM_DOMAIN_V1: &str = "caplock.checksum.v1";
 /// NUL-terminated domain separator bytes prepended to `agent_checksum` BLAKE3 inputs.
 pub const AGENT_CHECKSUM_DOMAIN_SEP: &[u8] = b"caplock.checksum.v1\0";
 
+/// Canonical URI prefix for `CAISSON`-compiled C7 WASI declassifiers pinned inside
+/// `CaplockHandoff::pinned_mcp_manifests` (rolls seamlessly into `mcp_root` and `agent_checksum`).
+pub const CAISSON_DECLASSIFIER_URI_PREFIX: &str = "caisson://declassifier/";
+
+/// Validates `declassifier_id` (`1..=128` bytes, strictly `[a-zA-Z0-9._-]+`, no `".."`, not `"."`)
+/// and returns its canonical `caisson://declassifier/<declassifier_id>` pin URI.
+///
+/// # Errors
+/// Returns [`TokenError::UnpinnedMcpServer`] if `declassifier_id` is empty, oversized, or contains
+/// unsafe path/delimiter characters.
+pub fn caisson_declassifier_pin_uri(declassifier_id: &str) -> Result<String, TokenError> {
+    let valid_chars = !declassifier_id.is_empty()
+        && declassifier_id.len() <= 128
+        && declassifier_id != "."
+        && !declassifier_id.contains("..")
+        && declassifier_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid_chars {
+        return Err(TokenError::UnpinnedMcpServer(format!(
+            "{CAISSON_DECLASSIFIER_URI_PREFIX}{declassifier_id}"
+        )));
+    }
+    Ok(format!(
+        "{CAISSON_DECLASSIFIER_URI_PREFIX}{declassifier_id}"
+    ))
+}
+
 /// Top-level `in-toto` v1 statement carrying an `IRONFORGE` `BuildTrustBundle/v1` predicate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildTrustBundleStatement {
@@ -344,6 +372,58 @@ impl McpManifestPinRegistry {
         );
         self.verify_live_manifest_digest(server_uri, &observed)?;
         Ok(observed)
+    }
+
+    /// Returns the pinned `"blake3:<64-lowercase-hex>"` digest for `caisson://declassifier/<declassifier_id>`,
+    /// if registered in `caplock_handoff.pinned_mcp_manifests`.
+    #[must_use]
+    pub fn pinned_caisson_declassifier_digest(&self, declassifier_id: &str) -> Option<&str> {
+        let pin_uri = caisson_declassifier_pin_uri(declassifier_id).ok()?;
+        self.pinned_manifests.get(&pin_uri).map(String::as_str)
+    }
+
+    /// Verifies a `CAISSON` C7 WASI declassifier `.wasm` BLAKE3 digest against
+    /// `caplock_handoff.pinned_mcp_manifests["caisson://declassifier/<declassifier_id>"]`
+    /// using constant-time byte comparison (`subtle::ConstantTimeEq`).
+    ///
+    /// Fails closed if `declassifier_id` is unsafe/unpinned, if the pinned digest in the bundle is
+    /// malformed, or if `observed_wasm_blake3` is not canonical `"blake3:<64-lowercase-hex>"` or
+    /// differs from the pinned digest.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::UnpinnedMcpServer`] if `caisson://declassifier/<declassifier_id>` is
+    /// not pinned (or `declassifier_id` is invalid), or [`TokenError::ManifestDrift`] on any
+    /// malformed or mismatched digest.
+    pub fn verify_caisson_declassifier_pin(
+        &self,
+        declassifier_id: &str,
+        observed_wasm_blake3: &str,
+    ) -> Result<(), TokenError> {
+        let pin_uri = caisson_declassifier_pin_uri(declassifier_id)?;
+        let Some(expected) = self.pinned_manifests.get(&pin_uri) else {
+            return Err(TokenError::UnpinnedMcpServer(pin_uri));
+        };
+        if !caplock_taint::is_canonical_blake3_digest(expected)
+            || !caplock_taint::is_canonical_blake3_digest(observed_wasm_blake3)
+        {
+            return Err(TokenError::ManifestDrift {
+                server_uri: pin_uri,
+                expected: expected.clone(),
+                observed: observed_wasm_blake3.to_string(),
+            });
+        }
+        let matches: bool = expected
+            .as_bytes()
+            .ct_eq(observed_wasm_blake3.as_bytes())
+            .into();
+        if !matches {
+            return Err(TokenError::ManifestDrift {
+                server_uri: pin_uri,
+                expected: expected.clone(),
+                observed: observed_wasm_blake3.to_string(),
+            });
+        }
+        Ok(())
     }
 }
 

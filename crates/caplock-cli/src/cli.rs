@@ -966,6 +966,14 @@ pub struct PolicyValidateArgs {
     /// Skip wall-clock expiry check when verifying `--seal` (useful for archived fixtures).
     #[arg(long)]
     pub skip_expiry: bool,
+
+    /// Optional signed BuildTrustBundle/v1 DSSE JSON used to cross-verify `CAISSON` C7 declassifier `wasm_blake3` pins.
+    #[arg(long)]
+    pub bundle: Option<PathBuf>,
+
+    /// 32-byte Ed25519 verifying key (64-hex or path) authenticating `--bundle` DSSE signatures.
+    #[arg(long)]
+    pub bundle_pubkey: Option<String>,
 }
 
 /// Subcommands under `caplock receipt`.

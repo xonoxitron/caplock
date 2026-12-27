@@ -30,9 +30,10 @@ pub use lineage::{
     LINEAGE_BAGGAGE_KEY, LINEAGE_BYTE_LEN, LINEAGE_ENV_VAR, LINEAGE_HEADER_NAME, LINEAGE_HEX_LEN,
 };
 pub use pdp::{
-    composite_counter_key, ContextRole, ContextWindow, CounterKind, DeclassifierRule, ProgentRule,
-    SessionCounterStore, SinkClass, TaintDecision, TaintPdp, ToolInvocationRequest,
-    DECLASSIFIER_COUNTER_DOMAIN, DEFAULT_MAX_TRACKED_SESSIONS, RULE_COUNTER_DOMAIN,
+    composite_counter_key, is_canonical_blake3_digest, is_valid_blake3_pin, normalize_blake3_pin,
+    ContextRole, ContextWindow, CounterKind, DeclassifierRule, ProgentRule, SessionCounterStore,
+    SinkClass, TaintDecision, TaintPdp, ToolInvocationRequest, DECLASSIFIER_COUNTER_DOMAIN,
+    DEFAULT_MAX_TRACKED_SESSIONS, RULE_COUNTER_DOMAIN,
 };
 
 #[cfg(test)]
@@ -287,6 +288,9 @@ mod tests {
             max_calls_per_session: 1,
             max_output_bytes: 128,
             requires_intent_seal: false,
+            wasm_blake3: None,
+            caisson_manifest_digest: None,
+            max_fuel: None,
         });
 
         // Untrusted worker emits tiny 48B typed JCS enum via registered declassifier -> allowed once
@@ -401,5 +405,138 @@ mod tests {
             has_valid_intent_seal: false,
         })
         .expect("existing session continues within its cap");
+    }
+
+    #[test]
+    fn declassifier_rule_optional_caisson_pins_validation_and_lookup() {
+        // 1. Legacy v0.3 rule without CAISSON pin fields validates cleanly.
+        let legacy = DeclassifierRule {
+            id: "jcs-enum-v1".to_string(),
+            allowed_input_c_mask: TAINT_C_CLEAN,
+            output_c_mask: TAINT_C_CLEAN,
+            endorses_untrusted_integrity: true,
+            max_calls_per_session: 5,
+            max_output_bytes: 256,
+            requires_intent_seal: false,
+            wasm_blake3: None,
+            caisson_manifest_digest: None,
+            max_fuel: None,
+        };
+        assert_eq!(legacy.wasm_blake3, None);
+        assert_eq!(legacy.caisson_manifest_digest, None);
+        assert_eq!(legacy.max_fuel, None);
+        legacy
+            .validate_caisson_pins()
+            .expect("empty pins are valid");
+        assert_eq!(legacy.canonical_wasm_blake3(), None);
+        assert_eq!(legacy.canonical_manifest_digest(), None);
+
+        // 2. Canonical blake3:<64-hex> and bare 64-hex normalize cleanly.
+        let hex64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let prefixed = format!("blake3:{hex64}");
+        assert!(is_canonical_blake3_digest(&prefixed));
+        assert!(!is_canonical_blake3_digest(hex64));
+        assert_eq!(normalize_blake3_pin(&prefixed), Some(prefixed.clone()));
+        assert_eq!(normalize_blake3_pin(hex64), Some(prefixed.clone()));
+        assert_eq!(normalize_blake3_pin(&hex64.to_uppercase()), None);
+        assert_eq!(normalize_blake3_pin(&format!("sha256:{hex64}")), None);
+        assert_eq!(normalize_blake3_pin("blake3:short"), None);
+
+        let pinned = DeclassifierRule {
+            id: "caisson-c7-v1".to_string(),
+            allowed_input_c_mask: TAINT_C_CLEAN,
+            output_c_mask: TAINT_C_CLEAN,
+            endorses_untrusted_integrity: true,
+            max_calls_per_session: 5,
+            max_output_bytes: 256,
+            requires_intent_seal: false,
+            wasm_blake3: Some(hex64.to_string()),
+            caisson_manifest_digest: Some(prefixed.clone()),
+            max_fuel: Some(50_000),
+        };
+        pinned.validate_caisson_pins().expect("valid pins");
+        assert_eq!(
+            pinned.canonical_wasm_blake3().as_deref(),
+            Some(prefixed.as_str())
+        );
+        assert_eq!(
+            pinned.canonical_manifest_digest().as_deref(),
+            Some(prefixed.as_str())
+        );
+
+        let mut pdp = TaintPdp::with_secure_defaults();
+        pdp.register_declassifier(pinned);
+        assert_eq!(
+            pdp.declassifier_rule("caisson-c7-v1")
+                .and_then(|r| r.max_fuel),
+            Some(50_000)
+        );
+        assert_eq!(pdp.declassifiers().len(), 1);
+    }
+
+    #[test]
+    fn declassifier_rule_invalid_caisson_pins_fail_closed_in_taint_pdp() {
+        let hex64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let prefixed = format!("blake3:{hex64}");
+        let mut pdp = TaintPdp::with_secure_defaults();
+        for bad in [
+            DeclassifierRule {
+                id: "bad-wasm".to_string(),
+                allowed_input_c_mask: TAINT_C_CLEAN,
+                output_c_mask: TAINT_C_CLEAN,
+                endorses_untrusted_integrity: true,
+                max_calls_per_session: 5,
+                max_output_bytes: 256,
+                requires_intent_seal: false,
+                wasm_blake3: Some("blake3:not-64-hex".to_string()),
+                caisson_manifest_digest: None,
+                max_fuel: Some(1000),
+            },
+            DeclassifierRule {
+                id: "bad-manifest".to_string(),
+                allowed_input_c_mask: TAINT_C_CLEAN,
+                output_c_mask: TAINT_C_CLEAN,
+                endorses_untrusted_integrity: true,
+                max_calls_per_session: 5,
+                max_output_bytes: 256,
+                requires_intent_seal: false,
+                wasm_blake3: Some(prefixed.clone()),
+                caisson_manifest_digest: Some(format!("sha256:{hex64}")),
+                max_fuel: Some(1000),
+            },
+            DeclassifierRule {
+                id: "bad-fuel".to_string(),
+                allowed_input_c_mask: TAINT_C_CLEAN,
+                output_c_mask: TAINT_C_CLEAN,
+                endorses_untrusted_integrity: true,
+                max_calls_per_session: 5,
+                max_output_bytes: 256,
+                requires_intent_seal: false,
+                wasm_blake3: Some(prefixed),
+                caisson_manifest_digest: None,
+                max_fuel: Some(0),
+            },
+        ] {
+            let id = bad.id.clone();
+            assert!(matches!(
+                bad.validate_caisson_pins(),
+                Err(TaintError::DeclassifierDenied { .. })
+            ));
+            pdp.register_declassifier(bad);
+            let eval_err = pdp.evaluate_invocation(&ToolInvocationRequest {
+                session_id: "sess-bad-pin",
+                context_label: TaintLabel::untrusted(),
+                arg_labels: &[],
+                tool_name: "http:post",
+                sink_uri: "https://internal.acme/x",
+                payload_bytes: 32,
+                declassifier_id: Some(&id),
+                has_valid_intent_seal: false,
+            });
+            assert!(matches!(
+                eval_err,
+                Err(TaintError::DeclassifierDenied { .. })
+            ));
+        }
     }
 }

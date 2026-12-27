@@ -18,12 +18,13 @@ pub use attenuation::{
 };
 pub use batch_verify::{is_canonical_non_small_order_ed25519_key, verify_ed25519_batch_strict};
 pub use bundle::{
-    compute_agent_checksum, compute_bundle_digest, compute_keyid, compute_mcp_root, dsse_pae,
-    sign_build_trust_bundle, verify_build_trust_bundle, BuildTrustBundlePredicate,
-    BuildTrustBundleStatement, BulkheadHandoff, CaplockHandoff, CognitiveSlsa, DsseEnvelope,
-    DsseSignature, EuCra2027Dossier, ExpectedServiceEdge, KevSymbolEntry, McpManifestPinRegistry,
-    ProofLockRef, SharedDaemonProfile, Subject, VerifiedTrustBundle, AGENT_CHECKSUM_DOMAIN_SEP,
-    AGENT_CHECKSUM_DOMAIN_V1, BUILD_TRUST_BUNDLE_PREDICATE_V1, DSSE_IN_TOTO_PAYLOAD_TYPE,
+    caisson_declassifier_pin_uri, compute_agent_checksum, compute_bundle_digest, compute_keyid,
+    compute_mcp_root, dsse_pae, sign_build_trust_bundle, verify_build_trust_bundle,
+    BuildTrustBundlePredicate, BuildTrustBundleStatement, BulkheadHandoff, CaplockHandoff,
+    CognitiveSlsa, DsseEnvelope, DsseSignature, EuCra2027Dossier, ExpectedServiceEdge,
+    KevSymbolEntry, McpManifestPinRegistry, ProofLockRef, SharedDaemonProfile, Subject,
+    VerifiedTrustBundle, AGENT_CHECKSUM_DOMAIN_SEP, AGENT_CHECKSUM_DOMAIN_V1,
+    BUILD_TRUST_BUNDLE_PREDICATE_V1, CAISSON_DECLASSIFIER_URI_PREFIX, DSSE_IN_TOTO_PAYLOAD_TYPE,
     IN_TOTO_STATEMENT_V1,
 };
 pub use ebdp::{
@@ -758,5 +759,60 @@ mod tests {
             forged.verify_and_authorize(&root_pk, &q),
             Err(TokenError::InvalidCapTokenChain(_))
         ));
+    }
+
+    #[test]
+    fn caisson_declassifier_pin_verification_and_build_trust_bundle_interop() {
+        let mut stmt = golden_trust_bundle_statement();
+        let valid_wasm = "blake3:7777777777777777777777777777777777777777777777777777777777777777";
+        let pin_uri = caisson_declassifier_pin_uri("caisson-c7-jcs-enum-v1").expect("pin uri");
+        assert_eq!(pin_uri, "caisson://declassifier/caisson-c7-jcs-enum-v1");
+        stmt.predicate
+            .caplock_handoff
+            .pinned_mcp_manifests
+            .insert(pin_uri, valid_wasm.to_string());
+
+        let plane_b_pk = ed25519_verifying_key_from_seed(&PLANE_B_SEED);
+        let envelope = sign_build_trust_bundle(&stmt, &PLANE_B_SEED).expect("sign bundle");
+        let mut trusted = BTreeMap::new();
+        trusted.insert(PLANE_B_KEYID.to_string(), plane_b_pk);
+        let verified = verify_build_trust_bundle(&envelope, &trusted).expect("verify bundle");
+
+        // Adding a CAISSON declassifier pin seamlessly folds into mcp_root and agent_checksum!
+        assert_ne!(verified.mcp_root, GOLDEN_MCP_ROOT);
+        assert_ne!(
+            verified.default_agent_checksum().expect("checksum"),
+            GOLDEN_AGENT_CHECKSUM
+        );
+
+        let registry = verified.to_mcp_pin_registry();
+        assert_eq!(
+            registry.pinned_caisson_declassifier_digest("caisson-c7-jcs-enum-v1"),
+            Some(valid_wasm)
+        );
+        registry
+            .verify_caisson_declassifier_pin("caisson-c7-jcs-enum-v1", valid_wasm)
+            .expect("matching CAISSON C7 pin passes");
+
+        // Tampered, bare, uppercase, or multi-valued digests fail closed with ManifestDrift
+        for bad_digest in [
+            "blake3:8888888888888888888888888888888888888888888888888888888888888888",
+            "7777777777777777777777777777777777777777777777777777777777777777",
+            "blake3:777777777777777777777777777777777777777777777777777777777777777A",
+            "blake3:7777777777777777777777777777777777777777777777777777777777777777, blake3:0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            assert!(matches!(
+                registry.verify_caisson_declassifier_pin("caisson-c7-jcs-enum-v1", bad_digest),
+                Err(TokenError::ManifestDrift { .. })
+            ));
+        }
+
+        // Unpinned or path-traversal IDs fail closed
+        for bad_id in ["unpinned-id", "", ".", "../escape", "a/b", "id with space"] {
+            assert!(matches!(
+                registry.verify_caisson_declassifier_pin(bad_id, valid_wasm),
+                Err(TokenError::UnpinnedMcpServer(_))
+            ));
+        }
     }
 }

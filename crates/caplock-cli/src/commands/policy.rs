@@ -12,7 +12,7 @@ use intentseal_verify::IntentSealV1;
 use serde::Serialize;
 
 use crate::cli::{PolicyCommand, PolicyValidateArgs};
-use crate::crypto::load_pubkey_32;
+use crate::crypto::{load_pubkey_32, load_verified_trust_bundle};
 use crate::theme::Theme;
 
 #[derive(Debug, Serialize)]
@@ -33,6 +33,8 @@ struct PolicyValidateOutput {
     trusted_gossip_peers: usize,
     seal_verified: bool,
     verified_seal_id: Option<String>,
+    bundle_verified: bool,
+    caisson_pins_verified: usize,
 }
 
 /// Dispatches `caplock policy` subcommands.
@@ -53,6 +55,38 @@ fn read_regular_file_to_string(path: &Path, label: &str) -> Result<String> {
     }
     std::fs::read_to_string(path)
         .with_context(|| format!("failed reading {label} `{}`", path.display()))
+}
+
+fn cross_verify_bundle_pins(
+    args: &PolicyValidateArgs,
+    compiled: &caplock_proxy::CompiledPolicy,
+) -> Result<(bool, usize)> {
+    if let Some(ref bundle_path) = args.bundle {
+        let Some(ref pk_spec) = args.bundle_pubkey else {
+            bail!("--bundle requires --bundle-pubkey <64-hex|path> for strict DSSE verification");
+        };
+        let verified_bundle = load_verified_trust_bundle(bundle_path, pk_spec)?;
+        let pin_registry = verified_bundle.to_mcp_pin_registry();
+        let mut caisson_pins_verified = 0_usize;
+        for rule in compiled.taint_pdp.declassifiers().values() {
+            if let Some(ref digest) = rule.wasm_blake3 {
+                pin_registry
+                    .verify_caisson_declassifier_pin(&rule.id, digest)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "CAISSON C7 declassifier pin cross-check failed for `{}`: {e}",
+                            rule.id
+                        )
+                    })?;
+                caisson_pins_verified = caisson_pins_verified.saturating_add(1);
+            }
+        }
+        Ok((true, caisson_pins_verified))
+    } else if args.bundle_pubkey.is_some() {
+        bail!("--bundle-pubkey was supplied without --bundle <path>");
+    } else {
+        Ok((false, 0))
+    }
 }
 
 fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
@@ -114,6 +148,8 @@ fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
         bail!("--pubkey was supplied without --seal <path>");
     }
 
+    let (bundle_verified, caisson_pins_verified) = cross_verify_bundle_pins(args, &compiled)?;
+
     let has_velocity_section = compiled.velocity_policy.is_some();
     let has_gossip_section = compiled.gossip_policy.is_some();
     let velocity_enabled = compiled.velocity_policy.as_ref().is_some_and(|v| v.enabled);
@@ -143,6 +179,8 @@ fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
         trusted_gossip_peers,
         seal_verified,
         verified_seal_id,
+        bundle_verified,
+        caisson_pins_verified,
     };
 
     if theme.json {
@@ -212,6 +250,12 @@ fn render_validate_summary(
         theme.pass(&format!(
             "IntentSeal/v1 CAPLOCK_POLICY_UPDATE verified (seal_id={})",
             output.verified_seal_id.as_deref().unwrap_or("unknown")
+        ));
+    }
+    if output.bundle_verified {
+        theme.pass(&format!(
+            "BuildTrustBundle/v1 verified ({} CAISSON C7 declassifier pin(s) matched)",
+            output.caisson_pins_verified
         ));
     }
 }

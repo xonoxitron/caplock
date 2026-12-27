@@ -1,7 +1,8 @@
-# CAPLOCK v0.3.0 Declarative Policy-as-Code Golden Example
-# Validate offline:  caplock policy validate examples/caplock.toml
-# Run live proxy:    caplock wrap --policy examples/caplock.toml --listen 127.0.0.1:8787
-# Hot-reload live:   kill -HUP <pid>  (Unix) or POST /_caplock/reload (when enabled)
+# CAPLOCK v0.4.0 Declarative Policy-as-Code Golden Example
+# Validate offline:         caplock policy validate examples/caplock.toml
+# Cross-check with bundle:  caplock policy validate examples/caplock.toml --bundle <dsse.json> --bundle-pubkey <64-hex>
+# Run live proxy:           caplock wrap --policy examples/caplock.toml --listen 127.0.0.1:8787
+# Hot-reload live:          kill -HUP <pid>  (Unix) or POST /_caplock/reload (when enabled)
 
 schema = "caplock.policy/v1"
 
@@ -50,6 +51,8 @@ forward_allowlist = [
 
 [upstreams.mcp_routes]
 "mcp://github-readonly" = "http://127.0.0.1:9001/mcp"
+# Offline BORESIGHT MCP 2025-06-18 read-only threat-intel server (run with BORESIGHT_OFFLINE=1):
+"mcp://boresight" = "http://127.0.0.1:8000/api/mcp"
 
 [[taint.rules]]
 tool_pattern = "shell:*"
@@ -69,6 +72,17 @@ requires_ebdp = false
 max_calls_per_session = 200
 max_payload_bytes = 8192
 
+# Read-only BORESIGHT offline threat-intel MCP rule (pin tools/list BLAKE3 in BuildTrustBundle/v1):
+[[taint.rules]]
+tool_pattern = "mcp://boresight/*"
+sink_class = "ReadOnlyInternal"
+max_allowed_taint_c = "0x00000000"
+required_min_integrity = "Untrusted"
+requires_ebdp = false
+max_calls_per_session = 200
+max_payload_bytes = 8192
+
+# Standard bounded JCS declassifier (v0.2/v0.3 compatible, no CAISSON WASI pin required):
 [[taint.declassifiers]]
 id = "jcs-enum-classifier-v1"
 allowed_input_c_mask = "0x00000000"
@@ -78,6 +92,19 @@ max_calls_per_session = 5
 max_output_bytes = 256
 requires_intent_seal = false
 
+# Optional v0.4.0 CAISSON C7 zero-import WASI pinned declassifier (enforced via X-Caplock-Declassifier-Digest):
+[[taint.declassifiers]]
+id = "caisson-c7-jcs-enum-v1"
+allowed_input_c_mask = "0x00000000"
+output_c_mask = "0x00000000"
+endorses_untrusted_integrity = true
+max_calls_per_session = 10
+max_output_bytes = 256
+requires_intent_seal = false
+wasm_blake3 = "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+caisson_manifest_digest = "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+max_fuel = 50000
+
 [[cheat.canaries]]
 label = "mcp-dormant-aws-key"
 kind = "AwsAccessKey"
@@ -85,7 +112,7 @@ tenant_id = 42
 bound_epoch_prefix = "002a000000000000"
 revoke_prefix_bit_len = 48
 
-# Optional v0.3.0 per-agent / per-tenant atomic GCRA velocity circuit breaker (HTTP 429 VELOCITY_LIMIT_EXCEEDED)
+# Optional v0.3.0+ per-agent / per-tenant atomic GCRA velocity circuit breaker (HTTP 429 VELOCITY_LIMIT_EXCEEDED)
 [velocity]
 enabled = true
 agent_max_requests_per_sec = 50
@@ -97,7 +124,7 @@ tenant_burst_requests = 1000
 tenant_max_spend_usd_per_sec = 10.0
 tenant_burst_spend_usd = 25.0
 
-# Optional v0.3.0 multi-sidecar signed Epoch-Tree gossip sync (opt-in, fail-closed bearer + Ed25519 verified)
+# Optional v0.3.0+ multi-sidecar signed Epoch-Tree gossip sync (opt-in, fail-closed bearer + Ed25519 verified)
 [gossip]
 enable_sync_endpoints = false
 trusted_peer_pubkeys = [

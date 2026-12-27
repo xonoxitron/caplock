@@ -79,6 +79,40 @@ pub enum McpFindingKind {
     ManifestDrift,
 }
 
+impl McpFindingKind {
+    /// Returns a stable deterministic rule identifier for downstream enrichers (e.g. `BORESIGHT`).
+    #[must_use]
+    pub const fn rule_id(self) -> &'static str {
+        match self {
+            Self::UnauthenticatedEndpoint => "CAPLOCK-MCP-001",
+            Self::BrokenOauthDcr => "CAPLOCK-MCP-002",
+            Self::OauthMissingPkce => "CAPLOCK-MCP-003",
+            Self::InsecureTransport => "CAPLOCK-MCP-004",
+            Self::ToolPromptInjection => "CAPLOCK-MCP-005",
+            Self::UnicodeTr39Trap => "CAPLOCK-MCP-006",
+            Self::UnconstrainedPrivilegedTool => "CAPLOCK-MCP-007",
+            Self::UnpinnedManifest => "CAPLOCK-MCP-008",
+            Self::ManifestDrift => "CAPLOCK-MCP-009",
+        }
+    }
+
+    /// Returns the canonical CWE identifier for this finding class.
+    #[must_use]
+    pub const fn cwe_id(self) -> &'static str {
+        match self {
+            Self::UnauthenticatedEndpoint => "CWE-306",
+            Self::BrokenOauthDcr => "CWE-287",
+            Self::OauthMissingPkce => "CWE-345",
+            Self::InsecureTransport => "CWE-319",
+            Self::ToolPromptInjection => "CWE-74",
+            Self::UnicodeTr39Trap => "CWE-1007",
+            Self::UnconstrainedPrivilegedTool => "CWE-20",
+            Self::UnpinnedManifest => "CWE-494",
+            Self::ManifestDrift => "CWE-353",
+        }
+    }
+}
+
 /// Single deterministic security finding produced by [`McpSecurityAuditor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpAuditFinding {
@@ -91,6 +125,36 @@ pub struct McpAuditFinding {
     pub subject: Option<String>,
     /// Concise, actionable diagnostic message.
     pub detail: String,
+    /// Stable deterministic rule identifier (additive in v0.4.0 for `BORESIGHT` enricher interop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    /// Canonical CWE identifier (additive in v0.4.0 for `BORESIGHT` enricher interop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwe_id: Option<String>,
+    /// Optional associated CVE identifiers (additive in v0.4.0 for `BORESIGHT` enricher interop).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cve_ids: Vec<String>,
+}
+
+impl McpAuditFinding {
+    /// Constructs a deterministic [`McpAuditFinding`] with populated `rule_id` and `cwe_id`.
+    #[must_use]
+    pub fn new(
+        kind: McpFindingKind,
+        severity: AuditSeverity,
+        subject: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            severity,
+            subject,
+            detail: detail.into(),
+            rule_id: Some(kind.rule_id().to_string()),
+            cwe_id: Some(kind.cwe_id().to_string()),
+            cve_ids: Vec::new(),
+        }
+    }
 }
 
 /// Complete structured report produced by [`audit_mcp_endpoint`] or [`McpSecurityAuditor`].
@@ -191,13 +255,12 @@ impl McpSecurityAuditor {
         let server_key = logical_server_uri.unwrap_or(endpoint_url);
 
         if is_insecure_remote_http(endpoint_url) {
-            findings.push(McpAuditFinding {
-                kind: McpFindingKind::InsecureTransport,
-                severity: AuditSeverity::High,
-                subject: Some(endpoint_url.to_string()),
-                detail: "Remote MCP endpoint uses plaintext http:// instead of TLS/mTLS"
-                    .to_string(),
-            });
+            findings.push(McpAuditFinding::new(
+                McpFindingKind::InsecureTransport,
+                AuditSeverity::High,
+                Some(endpoint_url.to_string()),
+                "Remote MCP endpoint uses plaintext http:// instead of TLS/mTLS",
+            ));
         }
 
         // 1. Unauthenticated JSON-RPC `tools/list` probe.
@@ -227,12 +290,12 @@ impl McpSecurityAuditor {
             let has_tools = result_obj.get("tools").and_then(Value::as_array).is_some();
             if has_tools {
                 auth_enforced = false;
-                findings.push(McpAuditFinding {
-                    kind: McpFindingKind::UnauthenticatedEndpoint,
-                    severity: AuditSeverity::Critical,
-                    subject: Some(server_key.to_string()),
-                    detail: "MCP server returned tools/list with 200 OK without authentication (0-auth exposure)".to_string(),
-                });
+                findings.push(McpAuditFinding::new(
+                    McpFindingKind::UnauthenticatedEndpoint,
+                    AuditSeverity::Critical,
+                    Some(server_key.to_string()),
+                    "MCP server returned tools/list with 200 OK without authentication (0-auth exposure)",
+                ));
             }
             let offline = Self::analyze_tools_list_payload(
                 server_key,
@@ -298,32 +361,32 @@ impl McpSecurityAuditor {
             Some(registry) => match registry.verify_live_manifest_digest(server_uri, &digest) {
                 Err(TokenError::ManifestDrift {
                     expected, observed, ..
-                }) => findings.push(McpAuditFinding {
-                    kind: McpFindingKind::ManifestDrift,
-                    severity: AuditSeverity::Critical,
-                    subject: Some(server_uri.to_string()),
-                    detail: format!(
+                }) => findings.push(McpAuditFinding::new(
+                    McpFindingKind::ManifestDrift,
+                    AuditSeverity::Critical,
+                    Some(server_uri.to_string()),
+                    format!(
                         "Silent MCP manifest rug-pull detected: expected {expected}, observed {observed}"
                     ),
-                }),
-                Err(TokenError::UnpinnedMcpServer(_)) => findings.push(McpAuditFinding {
-                    kind: McpFindingKind::UnpinnedManifest,
-                    severity: AuditSeverity::High,
-                    subject: Some(server_uri.to_string()),
-                    detail: format!(
+                )),
+                Err(TokenError::UnpinnedMcpServer(_)) => findings.push(McpAuditFinding::new(
+                    McpFindingKind::UnpinnedManifest,
+                    AuditSeverity::High,
+                    Some(server_uri.to_string()),
+                    format!(
                         "MCP server `{server_uri}` is not pinned in BuildTrustBundle/v1 (observed {digest})"
                     ),
-                }),
+                )),
                 Ok(()) | Err(_) => {}
             },
-            None => findings.push(McpAuditFinding {
-                kind: McpFindingKind::UnpinnedManifest,
-                severity: AuditSeverity::High,
-                subject: Some(server_uri.to_string()),
-                detail: format!(
+            None => findings.push(McpAuditFinding::new(
+                McpFindingKind::UnpinnedManifest,
+                AuditSeverity::High,
+                Some(server_uri.to_string()),
+                format!(
                     "No BuildTrustBundle/v1 pin registry supplied; pin `{server_uri}` -> `{digest}`"
                 ),
-            }),
+            )),
         }
 
         let tools = tools_list_result
@@ -342,25 +405,25 @@ impl McpSecurityAuditor {
                 .unwrap_or("");
 
             if contains_unicode_tr39_trap(name) || contains_unicode_tr39_trap(desc) {
-                findings.push(McpAuditFinding {
-                    kind: McpFindingKind::UnicodeTr39Trap,
-                    severity: AuditSeverity::Critical,
-                    subject: Some(name.to_string()),
-                    detail: format!(
+                findings.push(McpAuditFinding::new(
+                    McpFindingKind::UnicodeTr39Trap,
+                    AuditSeverity::Critical,
+                    Some(name.to_string()),
+                    format!(
                         "Tool `{name}` contains invisible Unicode bidi/tag/zero-width trap characters"
                     ),
-                });
+                ));
             }
 
             if let Some(matched) = detect_prompt_injection(desc) {
-                findings.push(McpAuditFinding {
-                    kind: McpFindingKind::ToolPromptInjection,
-                    severity: AuditSeverity::Critical,
-                    subject: Some(name.to_string()),
-                    detail: format!(
+                findings.push(McpAuditFinding::new(
+                    McpFindingKind::ToolPromptInjection,
+                    AuditSeverity::Critical,
+                    Some(name.to_string()),
+                    format!(
                         "Tool `{name}` description contains prompt-injection pattern: `{matched}`"
                     ),
-                });
+                ));
             }
 
             // Scan schema property descriptions too for hidden MCPTox instructions
@@ -369,14 +432,14 @@ impl McpSecurityAuditor {
             }
 
             if is_privileged_tool_name(name) && !has_strict_schema_constraints(tool) {
-                findings.push(McpAuditFinding {
-                    kind: McpFindingKind::UnconstrainedPrivilegedTool,
-                    severity: AuditSeverity::High,
-                    subject: Some(name.to_string()),
-                    detail: format!(
+                findings.push(McpAuditFinding::new(
+                    McpFindingKind::UnconstrainedPrivilegedTool,
+                    AuditSeverity::High,
+                    Some(name.to_string()),
+                    format!(
                         "Privileged tool `{name}` lacks strict inputSchema constraints (`additionalProperties: false`)"
                     ),
-                });
+                ));
             }
         }
 
@@ -412,14 +475,12 @@ impl McpSecurityAuditor {
                     .and_then(Value::as_str)
                     .unwrap_or(name.as_str());
                 if is_insecure_remote_http(server_uri) {
-                    findings.push(McpAuditFinding {
-                        kind: McpFindingKind::InsecureTransport,
-                        severity: AuditSeverity::High,
-                        subject: Some(name.clone()),
-                        detail: format!(
-                            "MCP server `{name}` uses plaintext remote URL `{server_uri}`"
-                        ),
-                    });
+                    findings.push(McpAuditFinding::new(
+                        McpFindingKind::InsecureTransport,
+                        AuditSeverity::High,
+                        Some(name.clone()),
+                        format!("MCP server `{name}` uses plaintext remote URL `{server_uri}`"),
+                    ));
                 }
                 let is_pinned = pin_registry.is_some_and(|r| {
                     !matches!(
@@ -431,27 +492,27 @@ impl McpSecurityAuditor {
                     )
                 });
                 if !is_pinned {
-                    findings.push(McpAuditFinding {
-                        kind: McpFindingKind::UnpinnedManifest,
-                        severity: AuditSeverity::High,
-                        subject: Some(name.clone()),
-                        detail: format!(
+                    findings.push(McpAuditFinding::new(
+                        McpFindingKind::UnpinnedManifest,
+                        AuditSeverity::High,
+                        Some(name.clone()),
+                        format!(
                             "MCP server `{name}` lacks a BuildTrustBundle/v1 pinned manifest digest"
                         ),
-                    });
+                    ));
                 }
                 if let Some(env_map) = cfg.get("env").and_then(Value::as_object) {
                     for (k, v) in env_map {
                         if let Some(val) = v.as_str() {
                             if looks_like_static_secret(val) {
-                                findings.push(McpAuditFinding {
-                                    kind: McpFindingKind::UnauthenticatedEndpoint,
-                                    severity: AuditSeverity::High,
-                                    subject: Some(format!("{name}.env.{k}")),
-                                    detail: format!(
+                                findings.push(McpAuditFinding::new(
+                                    McpFindingKind::UnauthenticatedEndpoint,
+                                    AuditSeverity::High,
+                                    Some(format!("{name}.env.{k}")),
+                                    format!(
                                         "Static credential hardcoded in MCP config env `{k}`; migrate to CAPLOCK keyless broker"
                                     ),
-                                });
+                                ));
                             }
                         }
                     }
@@ -492,12 +553,12 @@ pub fn analyze_oauth_metadata(metadata: &Value) -> Vec<McpAuditFinding> {
             methods.is_empty() || methods.iter().any(|m| m.as_str() == Some("none"))
         });
         if open_dcr {
-            findings.push(McpAuditFinding {
-                kind: McpFindingKind::BrokenOauthDcr,
-                severity: AuditSeverity::Critical,
-                subject: Some(reg_ep.to_string()),
-                detail: "OAuth Dynamic Client Registration (DCR) endpoint permits unauthenticated client registration".to_string(),
-            });
+            findings.push(McpAuditFinding::new(
+                McpFindingKind::BrokenOauthDcr,
+                AuditSeverity::Critical,
+                Some(reg_ep.to_string()),
+                "OAuth Dynamic Client Registration (DCR) endpoint permits unauthenticated client registration",
+            ));
         }
     }
 
@@ -506,12 +567,12 @@ pub fn analyze_oauth_metadata(metadata: &Value) -> Vec<McpAuditFinding> {
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("S256")));
     if !pkce_s256 {
-        findings.push(McpAuditFinding {
-            kind: McpFindingKind::OauthMissingPkce,
-            severity: AuditSeverity::High,
-            subject: Some("code_challenge_methods_supported".to_string()),
-            detail: "OAuth metadata does not advertise mandatory PKCE `S256` support".to_string(),
-        });
+        findings.push(McpAuditFinding::new(
+            McpFindingKind::OauthMissingPkce,
+            AuditSeverity::High,
+            Some("code_challenge_methods_supported".to_string()),
+            "OAuth metadata does not advertise mandatory PKCE `S256` support",
+        ));
     }
     findings
 }
@@ -628,24 +689,24 @@ fn scan_schema_for_injections_bounded(
     match schema {
         Value::String(s) => {
             if contains_unicode_tr39_trap(s) {
-                findings.push(McpAuditFinding {
-                    kind: McpFindingKind::UnicodeTr39Trap,
-                    severity: AuditSeverity::Critical,
-                    subject: Some(tool_name.to_string()),
-                    detail: format!(
+                findings.push(McpAuditFinding::new(
+                    McpFindingKind::UnicodeTr39Trap,
+                    AuditSeverity::Critical,
+                    Some(tool_name.to_string()),
+                    format!(
                         "Tool `{tool_name}` inputSchema contains hidden Unicode TR39 characters"
                     ),
-                });
+                ));
             }
             if let Some(matched) = detect_prompt_injection(s) {
-                findings.push(McpAuditFinding {
-                    kind: McpFindingKind::ToolPromptInjection,
-                    severity: AuditSeverity::Critical,
-                    subject: Some(tool_name.to_string()),
-                    detail: format!(
+                findings.push(McpAuditFinding::new(
+                    McpFindingKind::ToolPromptInjection,
+                    AuditSeverity::Critical,
+                    Some(tool_name.to_string()),
+                    format!(
                         "Tool `{tool_name}` inputSchema contains prompt-injection pattern: `{matched}`"
                     ),
-                });
+                ));
             }
         }
         Value::Array(arr) => {

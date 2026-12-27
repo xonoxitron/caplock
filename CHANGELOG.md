@@ -4,6 +4,22 @@ All notable changes to **CAPLOCK** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-27
+
+### Added
+- **Additive `CAISSON` C7 Zero-Import WASI Declassifier Pinning (`caplock-taint`, `caplock-token`, `caplock-proxy`, `caplock-cli`):**
+  - Added strictly optional (`#[serde(default, skip_serializing_if = "Option::is_none")]`) `wasm_blake3: Option<String>`, `caisson_manifest_digest: Option<String>`, and `max_fuel: Option<u64>` fields on `DeclassifierRule` (`caplock-taint`) and `PolicyDeclassifier` (`caplock-proxy`), with fail-closed validation (`64-lowercase-hex` / `"blake3:<64-lowercase-hex>"` and `max_fuel >= 1`) and `TaintPdp::declassifier_rule` / `TaintPdp::declassifiers` read-only accessors — 100% backward compatible with `v0.1`–`v0.3` `caplock.toml` policies and JSON fixtures.
+  - Added `CAISSON_DECLASSIFIER_URI_PREFIX` (`"caisson://declassifier/"`), `caisson_declassifier_pin_uri`, `McpManifestPinRegistry::pinned_caisson_declassifier_digest`, and constant-time `McpManifestPinRegistry::verify_caisson_declassifier_pin` (`caplock-token`) rolling `CAISSON` C7 pins seamlessly into `BuildTrustBundle/v1`'s `mcp_root` and `agent_checksum` with zero wire-format changes.
+  - Added `CaissonDeclassifierManifestV1` schema + strict Ed25519 (`verify_strict` + `is_canonical_non_small_order_ed25519_key`) + RFC 8785 JCS verifier (`crates/caplock-proxy/src/caisson.rs`, domain separator `b"caisson.declassifier.manifest/v1\0"`, enforcing `wasi_import_count == 0`, `1 <= max_memory_bytes <= 1_048_576`, `1 <= max_fuel <= 50_000`, `dual_lineage_parity == true`, and Hard Context Split zero-secret invariants).
+  - Added single-valued `H_DECLASSIFIER_DIGEST` (`X-Caplock-Declassifier-Digest`, bit `21` in `validate_incoming_headers`) with fail-closed proxy enforcement returning **`403 MANIFEST_DRIFT`** + signed **`ContainmentTrigger/v1`** on missing, tampered, spoofed, comma-smuggled, or policy-vs-bundle conflicting digests (before burning declassifier session quota) and `400 BAD_REQUEST` on duplicate HTTP header smuggling.
+  - Extended `caplock policy validate` with optional `--bundle <dsse.json> --bundle-pubkey <64-hex|path>` to cross-verify every pinned `[[taint.declassifiers]]` `wasm_blake3` against `BuildTrustBundle/v1`'s `caisson://declassifier/<id>` entry.
+- **`BORESIGHT` Offline Threat-Intel Enricher & Pinned MCP Interop (`caplock-proxy`, `examples/caplock.toml`):**
+  - Added strictly optional additive `rule_id` (`CAPLOCK-MCP-001..009`), `cwe_id`, and `cve_ids` fields on `McpAuditFinding` (`caplock audit-mcp --json`) for zero-friction `boresight enrich` ingestion while preserving 100% compatibility with `v0.1`–`v0.3` JSON output.
+  - Added golden `mcp://boresight` read-only internal MCP routing/rule and pinned `CAISSON` C7 declassifier declarations to `examples/caplock.toml`.
+- **5-Tool `xonoxitron` Sovereign Cyberdefense Suite Harmonization & Test Expansion (`364 -> 377` Workspace Tests, ZERO New External Crates):**
+  - Aligned `README.md`, `docs/GETTING_STARTED.md`, `docker-compose.yml`, `examples/caplock.toml`, and `llms.txt` around the unified 5-repository suite (`BORESIGHT`, `IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`).
+  - Added **+13 new unit, live async proxy, and CLI e2e tests** (`intentseal-verify`: 41 [27 `#![no_std]`], `caplock-token`: 59, `caplock-taint`: 43, `caplock-epoch`: 83, `caplock-proxy`: 123, `caplock-cli`: 28).
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
@@ -66,6 +82,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **`caplock-cli`**: Unified `caplock` binary (`wrap`, `seal`, `token`, `ebdp`, `lineage`, `revoke`, `audit-mcp`, `demo`) with Obsidian-Cyan Vault styling and global `--json` mode on every subcommand.
 - Realistic fixtures (`examples/vulnerable_mcp_config.json`, `examples/sample_intent_seal.json`), coding-agent index (`llms.txt`), comprehensive documentation (`README.md`, `ARCHITECTURE.md`, `THREAT_MODEL.md`, `docs/GETTING_STARTED.md`, `docs/protocols/EBDP_AND_TAINT.md`), cross-OS CI matrix (`no_std`, `fmt`, `clippy -D warnings`, `rustdoc -D warnings`, `test` — 175/175 workspace tests & 24/24 `#![no_std]` tests), security audit workflow, multi-stage distroless `Dockerfile`, and `docker-compose.yml`.
 
+[0.4.0]: https://github.com/xonoxitron/caplock/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/xonoxitron/caplock/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xonoxitron/caplock/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xonoxitron/caplock/releases/tag/v0.1.0

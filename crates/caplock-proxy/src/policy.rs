@@ -8,9 +8,9 @@ use caplock_epoch::{
     TIER1_MAX_LEASE_STALE_MS, TIER2_MAX_LEASE_STALE_MS,
 };
 use caplock_taint::{
-    DeclassifierRule, IntegrityLevel, ProgentRule, SinkClass, TaintPdp, TAINT_C_CLEAN,
-    TAINT_C_FIN_LEDGER, TAINT_C_HEALTH_PHI, TAINT_C_IAM_CREDS, TAINT_C_KMS_KEYS, TAINT_C_PII,
-    TAINT_C_PROD_DB, TAINT_C_PROPRIETARY_SRC, TAINT_C_SSH_KEYS,
+    normalize_blake3_pin, DeclassifierRule, IntegrityLevel, ProgentRule, SinkClass, TaintPdp,
+    TAINT_C_CLEAN, TAINT_C_FIN_LEDGER, TAINT_C_HEALTH_PHI, TAINT_C_IAM_CREDS, TAINT_C_KMS_KEYS,
+    TAINT_C_PII, TAINT_C_PROD_DB, TAINT_C_PROPRIETARY_SRC, TAINT_C_SSH_KEYS,
 };
 use caplock_token::SpiffeId;
 use ed25519_dalek::VerifyingKey;
@@ -224,6 +224,18 @@ pub struct PolicyDeclassifier {
     /// Whether invoking this declassifier requires a human-anchored `IntentSeal/v1`.
     #[serde(default)]
     pub requires_intent_seal: bool,
+    /// Optional pinned `"blake3:<64-lowercase-hex>"` (or bare 64-lowercase-hex) digest of a
+    /// `CAISSON`-compiled zero-import C7 WASI `.wasm` declassifier (additive in v0.4.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_blake3: Option<String>,
+    /// Optional `"blake3:<64-lowercase-hex>"` (or bare 64-lowercase-hex) digest of the signed
+    /// `CaissonDeclassifierManifest/v1` (additive in v0.4.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caisson_manifest_digest: Option<String>,
+    /// Optional per-request deterministic Wasm fuel ceiling (`>= 1`; recommended `<= 50_000`;
+    /// additive in v0.4.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fuel: Option<u64>,
 }
 
 fn default_zero_hex() -> String {
@@ -661,7 +673,31 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
         }
         let allowed_input_c_mask = parse_taint_c_mask(&dec.allowed_input_c_mask)?;
         let output_c_mask = parse_taint_c_mask(&dec.output_c_mask)?;
-        pdp.register_declassifier(DeclassifierRule {
+        let wasm_blake3 = match dec.wasm_blake3.as_deref() {
+            Some(raw) => Some(normalize_blake3_pin(raw).ok_or_else(|| {
+                ProxyError::BadRequest(format!(
+                    "taint.declassifiers `{}` invalid wasm_blake3 `{raw}`: expected 64-lowercase-hex or `blake3:<64-lowercase-hex>`",
+                    dec.id
+                ))
+            })?),
+            None => None,
+        };
+        let caisson_manifest_digest = match dec.caisson_manifest_digest.as_deref() {
+            Some(raw) => Some(normalize_blake3_pin(raw).ok_or_else(|| {
+                ProxyError::BadRequest(format!(
+                    "taint.declassifiers `{}` invalid caisson_manifest_digest `{raw}`: expected 64-lowercase-hex or `blake3:<64-lowercase-hex>`",
+                    dec.id
+                ))
+            })?),
+            None => None,
+        };
+        if dec.max_fuel == Some(0) {
+            return Err(ProxyError::BadRequest(format!(
+                "taint.declassifiers `{}` max_fuel must be >= 1",
+                dec.id
+            )));
+        }
+        let rule = DeclassifierRule {
             id: dec.id.clone(),
             allowed_input_c_mask,
             output_c_mask,
@@ -669,7 +705,17 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
             max_calls_per_session: dec.max_calls_per_session,
             max_output_bytes: dec.max_output_bytes,
             requires_intent_seal: dec.requires_intent_seal,
-        });
+            wasm_blake3,
+            caisson_manifest_digest,
+            max_fuel: dec.max_fuel,
+        };
+        rule.validate_caisson_pins().map_err(|e| {
+            ProxyError::BadRequest(format!(
+                "taint.declassifiers `{}` invalid CAISSON pin: {e}",
+                dec.id
+            ))
+        })?;
+        pdp.register_declassifier(rule);
     }
 
     let mut canaries = Vec::with_capacity(doc.cheat.canaries.len());
@@ -1356,6 +1402,118 @@ peer_urls = ["https://user:pass@peer.internal:9091"]
             assert!(
                 parse_and_compile_policy_toml(bad).is_err(),
                 "invalid v0.3 policy case #{idx} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_toml_v04_caisson_declassifier_pins_and_v03_backward_compat() {
+        // Legacy v0.3 policy without CAISSON declassifier pin fields compiles cleanly with None pins
+        let v03 = parse_and_compile_policy_toml(SAMPLE_TOML).expect("v0.3 compat");
+        let legacy_rule = v03
+            .taint_pdp
+            .declassifier_rule("jcs-enum-classifier-v1")
+            .expect("legacy rule");
+        assert_eq!(legacy_rule.wasm_blake3, None);
+        assert_eq!(legacy_rule.caisson_manifest_digest, None);
+        assert_eq!(legacy_rule.max_fuel, None);
+
+        // v0.4 policy with canonical blake3:<64-hex> AND bare 64-hex normalizes cleanly
+        let hex_a = "1111111111111111111111111111111111111111111111111111111111111111";
+        let hex_b = "2222222222222222222222222222222222222222222222222222222222222222";
+        let v04_toml = format!(
+            r#"
+schema = "caplock.policy/v1"
+
+[[taint.declassifiers]]
+id = "caisson-c7-prefixed"
+allowed_input_c_mask = "0x00000000"
+output_c_mask = "0x00000000"
+endorses_untrusted_integrity = true
+max_calls_per_session = 10
+max_output_bytes = 256
+requires_intent_seal = false
+wasm_blake3 = "blake3:{hex_a}"
+caisson_manifest_digest = "blake3:{hex_b}"
+max_fuel = 50000
+
+[[taint.declassifiers]]
+id = "caisson-c7-bare-hex"
+allowed_input_c_mask = "0x00000000"
+output_c_mask = "0x00000000"
+endorses_untrusted_integrity = true
+max_calls_per_session = 5
+max_output_bytes = 128
+requires_intent_seal = false
+wasm_blake3 = "{hex_a}"
+caisson_manifest_digest = "{hex_b}"
+max_fuel = 25000
+"#
+        );
+        let compiled = parse_and_compile_policy_toml(&v04_toml).expect("v0.4 policy compiles");
+        assert_eq!(compiled.custom_declassifiers_count, 2);
+        let r1 = compiled
+            .taint_pdp
+            .declassifier_rule("caisson-c7-prefixed")
+            .expect("r1");
+        assert_eq!(
+            r1.wasm_blake3.as_deref(),
+            Some(format!("blake3:{hex_a}").as_str())
+        );
+        assert_eq!(
+            r1.caisson_manifest_digest.as_deref(),
+            Some(format!("blake3:{hex_b}").as_str())
+        );
+        assert_eq!(r1.max_fuel, Some(50_000));
+        let r2 = compiled
+            .taint_pdp
+            .declassifier_rule("caisson-c7-bare-hex")
+            .expect("r2");
+        assert_eq!(
+            r2.wasm_blake3.as_deref(),
+            Some(format!("blake3:{hex_a}").as_str())
+        );
+        assert_eq!(
+            r2.caisson_manifest_digest.as_deref(),
+            Some(format!("blake3:{hex_b}").as_str())
+        );
+        assert_eq!(r2.max_fuel, Some(25_000));
+
+        // Invalid CAISSON pin cases MUST fail closed
+        let invalid_cases = [
+            // Bad wasm_blake3 length
+            r#"
+schema = "caplock.policy/v1"
+[[taint.declassifiers]]
+id = "bad-1"
+wasm_blake3 = "blake3:deadbeef"
+"#,
+            // Uppercase wasm_blake3 rejected
+            r#"
+schema = "caplock.policy/v1"
+[[taint.declassifiers]]
+id = "bad-2"
+wasm_blake3 = "blake3:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"#,
+            // Wrong algorithm prefix
+            r#"
+schema = "caplock.policy/v1"
+[[taint.declassifiers]]
+id = "bad-3"
+caisson_manifest_digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+"#,
+            // Zero max_fuel rejected
+            r#"
+schema = "caplock.policy/v1"
+[[taint.declassifiers]]
+id = "bad-4"
+max_fuel = 0
+"#,
+        ];
+        for (idx, bad) in invalid_cases.iter().enumerate() {
+            assert!(
+                parse_and_compile_policy_toml(bad).is_err(),
+                "invalid v0.4 CAISSON declassifier pin case #{idx} must fail closed"
             );
         }
     }

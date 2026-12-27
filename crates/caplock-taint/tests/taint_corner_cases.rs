@@ -495,6 +495,9 @@ fn pdp_max_calls_zero_and_u32_max_do_not_pollute_or_overflow() {
         max_calls_per_session: 0,
         max_output_bytes: 128,
         requires_intent_seal: false,
+        wasm_blake3: None,
+        caisson_manifest_digest: None,
+        max_fuel: None,
     });
     for i in 0..50 {
         let sid = format!("decl-zero-{i}");
@@ -535,6 +538,9 @@ fn declassifier_atomicity_preserves_quota_on_downstream_denial() {
         max_calls_per_session: 1,
         max_output_bytes: 128,
         requires_intent_seal: false,
+        wasm_blake3: None,
+        caisson_manifest_digest: None,
+        max_fuel: None,
     });
 
     // Fails at sink integrity gate (signed < Root because no intent seal)
@@ -618,6 +624,9 @@ fn declassifier_compartments_seal_bytes_and_post_declassify_context_split() {
         max_calls_per_session: 5,
         max_output_bytes: 128,
         requires_intent_seal: false,
+        wasm_blake3: None,
+        caisson_manifest_digest: None,
+        max_fuel: None,
     });
     pdp.register_declassifier(DeclassifierRule {
         id: "decl-pii-seal".to_string(),
@@ -627,6 +636,9 @@ fn declassifier_compartments_seal_bytes_and_post_declassify_context_split() {
         max_calls_per_session: 5,
         max_output_bytes: 32,
         requires_intent_seal: true,
+        wasm_blake3: None,
+        caisson_manifest_digest: None,
+        max_fuel: None,
     });
 
     // Emitting C=PII while keeping I=UNTRUSTED MUST fail Hard Context Split

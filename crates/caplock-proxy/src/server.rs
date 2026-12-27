@@ -33,17 +33,19 @@ use caplock_epoch::{
     RevocationReasonCode, FRAME_FLAG_PROPAGATE_BULKHEAD, FRAME_FLAG_TIER0_FAIL_CLOSED,
 };
 use caplock_taint::{
-    parse_http_header, LineageTaintV1, TaintLabel, ToolInvocationRequest, FLAG_CANARY_ON,
-    FLAG_EBDP_OK, FLAG_OOB_SEAL, TAINT_C_CLEAN, TAINT_I_SIGNED, TAINT_I_UNTRUSTED,
+    is_canonical_blake3_digest, parse_http_header, LineageTaintV1, TaintLabel, TaintPdp,
+    ToolInvocationRequest, FLAG_CANARY_ON, FLAG_EBDP_OK, FLAG_OOB_SEAL, TAINT_C_CLEAN,
+    TAINT_I_SIGNED, TAINT_I_UNTRUSTED,
 };
 use caplock_token::{
     verify_ebdp_permit, AuthorizationQuery, CompiledCapToken, ContextClass, EbdpCallBinding,
-    EbdpPermit, SpiffeId, TokenError,
+    EbdpPermit, SpiffeId, TokenError, CAISSON_DECLASSIFIER_URI_PREFIX,
 };
 use http_body_util::{BodyExt as _, Full};
 use intentseal_verify::canonicalize_jcs_value;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -61,10 +63,11 @@ use crate::gossip_sync::{
 use crate::headers::{
     extract_single_baggage_lineage_member, merge_w3c_baggage, scrub_secret_bytes, scrub_secret_str,
     validate_incoming_headers, H_AGENT_CHECKSUM, H_ARG_TAINT_I, H_AUTHORIZATION, H_BAGGAGE,
-    H_CAPTOKEN, H_CONTENT_LENGTH, H_CONTENT_TYPE, H_CONTEXT_CLASS, H_DECLASSIFIER, H_EBDP,
-    H_EPOCH_PREFIX, H_ESTIMATED_COST, H_LINEAGE, H_MANIFEST_DIGEST, H_MCP_SERVER, H_MCP_SESSION_ID,
-    H_RECEIPT_REF, H_RETRY_AFTER, H_SPEND_MICROUSD, H_SPIFFE_ID, H_TAINT_C, H_TAINT_I,
-    H_TARGET_URI, H_TOOL, H_TRACEPARENT, H_TRACESTATE, H_TRACE_ID, H_UPSTREAM,
+    H_CAPTOKEN, H_CONTENT_LENGTH, H_CONTENT_TYPE, H_CONTEXT_CLASS, H_DECLASSIFIER,
+    H_DECLASSIFIER_DIGEST, H_EBDP, H_EPOCH_PREFIX, H_ESTIMATED_COST, H_LINEAGE, H_MANIFEST_DIGEST,
+    H_MCP_SERVER, H_MCP_SESSION_ID, H_RECEIPT_REF, H_RETRY_AFTER, H_SPEND_MICROUSD, H_SPIFFE_ID,
+    H_TAINT_C, H_TAINT_I, H_TARGET_URI, H_TOOL, H_TRACEPARENT, H_TRACESTATE, H_TRACE_ID,
+    H_UPSTREAM,
 };
 use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::policy::PolicyReloadRequest;
@@ -108,6 +111,8 @@ pub const HEADER_ARG_TAINT_I: &str = "X-Caplock-Arg-Taint-I";
 pub const HEADER_CONTEXT_CLASS: &str = "X-Caplock-Context-Class";
 /// HTTP header declaring a registered `TaintPdp` declassifier identifier.
 pub const HEADER_DECLASSIFIER: &str = "X-Caplock-Declassifier";
+/// HTTP header declaring the observed `CAISSON` C7 WASI declassifier `.wasm` BLAKE3 digest.
+pub const HEADER_DECLASSIFIER_DIGEST: &str = "X-Caplock-Declassifier-Digest";
 /// HTTP header optionally specifying a descendant 16-hex `epoch_prefix`.
 pub const HEADER_EPOCH_PREFIX: &str = "X-Caplock-Epoch-Prefix";
 /// HTTP header specifying the target URL in transparent forward-proxy mode.
@@ -3278,8 +3283,62 @@ async fn enforce_l7_pipeline(
     let session_id = format_epoch_prefix_stack(compiled.epoch_prefix & MANDATE_ROOT_MASK);
     let arg_slice = arg_label.as_slice();
     let declassifier_id = header_str_name(headers, &H_DECLASSIFIER);
+    let declassifier_digest = header_str_name(headers, &H_DECLASSIFIER_DIGEST);
     let has_valid_intent_seal = !compiled.root_seal_id.is_empty();
     let pdp = state.taint_pdp.load();
+
+    // Enforce CAISSON C7 declassifier BLAKE3 digest pinning BEFORE burning TaintPdp quota.
+    if declassifier_id.is_some() || declassifier_digest.is_some() {
+        if let Err(proxy_err) = verify_caisson_declassifier_header_pin(
+            state,
+            &pdp,
+            declassifier_id,
+            declassifier_digest,
+        ) {
+            if mode == ProxyMode::Enforce {
+                let ctx = DenyContext {
+                    route_kind: input.route_kind,
+                    method: input.method,
+                    target_uri: input.target_uri.to_string(),
+                    tool_name: Some(input.tool_name.to_string()),
+                    trace_ctx: input.trace_ctx.clone(),
+                    actor_spiffe_id: Some(spiffe_id.to_string()),
+                    epoch_prefix,
+                    agent_checksum: Some(agent_checksum.to_string()),
+                    taint_c: context_label.taint_c,
+                    taint_i: context_label.taint_i,
+                    class_uid: OCSF_CLASS_API_ACTIVITY,
+                };
+                let signed = record_deny_receipt(state, &ctx, &proxy_err, started);
+                let ocsf_sha = signed
+                    .as_ref()
+                    .map_or_else(fallback_ocsf_sha256, |s| s.ocsf_sha256.clone());
+                let _ = emit_containment_trigger(
+                    state,
+                    epoch_prefix,
+                    spiffe_id,
+                    0,
+                    ContainmentTriggerReason::ManifestDrift,
+                    &ocsf_sha,
+                )
+                .await;
+                return Err(build_error_response(
+                    &proxy_err,
+                    signed.as_ref(),
+                    Some(&ctx.trace_ctx),
+                ));
+            }
+            record_shadow(
+                state,
+                &input.trace_ctx.trace_id,
+                ShadowFindingKind::ManifestDrift,
+                input.route_kind,
+                input.target_uri,
+                proxy_err.to_string(),
+            );
+        }
+    }
+
     let taint_eval = pdp.evaluate_with_counters(
         &ToolInvocationRequest {
             session_id: session_id.as_str(),
@@ -3610,6 +3669,119 @@ fn resolve_expected_manifest_hash(
         }
     }
     Ok(permit.tool_manifest_hash.clone())
+}
+
+fn verify_caisson_declassifier_header_pin(
+    state: &ProxyState,
+    pdp: &TaintPdp,
+    declassifier_id: Option<&str>,
+    declassifier_digest: Option<&str>,
+) -> Result<(), ProxyError> {
+    let Some(decl_id) = declassifier_id else {
+        if let Some(observed) = declassifier_digest {
+            return Err(ProxyError::ManifestDrift {
+                server_uri: format!("{CAISSON_DECLASSIFIER_URI_PREFIX}<unspecified>"),
+                expected: "<none>".to_string(),
+                observed: observed.to_string(),
+            });
+        }
+        return Ok(());
+    };
+
+    let pin_uri = format!("{CAISSON_DECLASSIFIER_URI_PREFIX}{decl_id}");
+    let rule = pdp.declassifier_rule(decl_id);
+    let rule_pin = match rule.and_then(|r| r.wasm_blake3.as_deref()) {
+        Some(raw) => {
+            let Some(canon) = caplock_taint::normalize_blake3_pin(raw) else {
+                return Err(ProxyError::ManifestDrift {
+                    server_uri: pin_uri,
+                    expected: "<canonical-blake3>".to_string(),
+                    observed: raw.to_string(),
+                });
+            };
+            Some(canon)
+        }
+        None => None,
+    };
+
+    let pins_guard = state.mcp_pins.load();
+    let bundle_pin = pins_guard
+        .as_deref()
+        .and_then(|reg| reg.pinned_caisson_declassifier_digest(decl_id));
+
+    if let (Some(ref rpin), Some(bpin)) = (&rule_pin, bundle_pin) {
+        let same: bool = rpin.as_bytes().ct_eq(bpin.as_bytes()).into();
+        if !same {
+            return Err(ProxyError::ManifestDrift {
+                server_uri: pin_uri,
+                expected: bpin.to_string(),
+                observed: rpin.clone(),
+            });
+        }
+    }
+
+    let expected_pin = bundle_pin.or(rule_pin.as_deref());
+    let Some(expected) = expected_pin else {
+        if let Some(observed) = declassifier_digest {
+            return Err(ProxyError::ManifestDrift {
+                server_uri: pin_uri,
+                expected: "<unpinned>".to_string(),
+                observed: observed.to_string(),
+            });
+        }
+        return Ok(());
+    };
+
+    let Some(observed) = declassifier_digest else {
+        return Err(ProxyError::ManifestDrift {
+            server_uri: pin_uri,
+            expected: expected.to_string(),
+            observed: "<missing>".to_string(),
+        });
+    };
+
+    if !is_canonical_blake3_digest(observed) {
+        return Err(ProxyError::ManifestDrift {
+            server_uri: pin_uri,
+            expected: expected.to_string(),
+            observed: observed.to_string(),
+        });
+    }
+
+    if let Some(reg) = pins_guard.as_deref() {
+        if bundle_pin.is_some() {
+            reg.verify_caisson_declassifier_pin(decl_id, observed)
+                .map_err(|err| match err {
+                    TokenError::ManifestDrift {
+                        server_uri,
+                        expected,
+                        observed,
+                    } => ProxyError::ManifestDrift {
+                        server_uri,
+                        expected,
+                        observed,
+                    },
+                    other => ProxyError::ManifestDrift {
+                        server_uri: pin_uri.clone(),
+                        expected: expected.to_string(),
+                        observed: other.to_string(),
+                    },
+                })?;
+        }
+    }
+
+    if let Some(ref rpin) = rule_pin {
+        let matches: bool = rpin.as_bytes().ct_eq(observed.as_bytes()).into();
+        if !matches {
+            return Err(ProxyError::ManifestDrift {
+                server_uri: pin_uri,
+                expected: rpin.clone(),
+                observed: observed.to_string(),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 // ============================================================================

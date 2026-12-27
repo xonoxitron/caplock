@@ -33,6 +33,9 @@ pub const H_ARG_TAINT_I: HeaderName = HeaderName::from_static("x-caplock-arg-tai
 pub const H_CONTEXT_CLASS: HeaderName = HeaderName::from_static("x-caplock-context-class");
 /// Declassifier ID header name.
 pub const H_DECLASSIFIER: HeaderName = HeaderName::from_static("x-caplock-declassifier");
+/// Pinned `CAISSON` C7 WASI declassifier `.wasm` BLAKE3 digest header name (`X-Caplock-Declassifier-Digest`).
+pub const H_DECLASSIFIER_DIGEST: HeaderName =
+    HeaderName::from_static("x-caplock-declassifier-digest");
 /// Descendant `epoch_prefix` header name.
 pub const H_EPOCH_PREFIX: HeaderName = HeaderName::from_static("x-caplock-epoch-prefix");
 /// Transparent forward-proxy target header name.
@@ -80,7 +83,7 @@ pub const H_RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
 /// - Anti-smuggling `Transfer-Encoding` + `Content-Length` exclusion & `chunked`-only TE,
 /// - Anti-hop-by-hop `Connection` stripping of security headers,
 /// - `Proxy-Authorization` rejection (when `!allow_multi_auth`),
-/// - Strict single-valued UTF-8 enforcement across all 20 security headers via a `u32` seen bitmask,
+/// - Strict single-valued UTF-8 enforcement across all 22 security headers via a `u32` seen bitmask,
 /// - Zero conflicting `X-Caplock-Token` vs `Authorization: CapToken ...` values,
 /// - Zero duplicate `caplock-lineage` members across all W3C `baggage` headers (quoted-comma safe).
 ///
@@ -440,6 +443,8 @@ fn single_valued_header_bit(name: &HeaderName) -> Option<u32> {
         Some(19)
     } else if name == H_HOST {
         Some(20)
+    } else if name == H_DECLASSIFIER_DIGEST {
+        Some(21)
     } else {
         None
     }

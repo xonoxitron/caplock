@@ -49,8 +49,10 @@ CAPLOCK is designed for progressive rollout—audit your existing MCP configurat
 # 3. Initialize your own out-of-band 2-of-3 FROST Tier-0 keyset
 ./target/release/caplock seal init --tier0-oob --out /tmp/frost-keyset.json
 
-# 4. Validate a declarative caplock.toml policy (incl. [velocity] & [gossip]) & run the 12-benchmark suite
+# 4. Validate a declarative caplock.toml policy (incl. CAISSON C7 pins, [velocity] & [gossip]) & run the 12-benchmark suite
 ./target/release/caplock policy validate examples/caplock.toml
+# Cross-verify CAISSON C7 declassifier wasm_blake3 pins against an IRONFORGE BuildTrustBundle/v1:
+# ./target/release/caplock policy validate examples/caplock.toml --bundle bundle.dsse.json --bundle-pubkey <64-hex>
 ./target/release/caplock bench --json
 
 # 5. Wrap a local MCP/API/LLM upstream with Policy-as-Code, hash-chained receipts & optional epoch gossip sync
@@ -107,10 +109,12 @@ The container exposes:
 - `8787/tcp`: L7 MCP Streamable-HTTP / SSE / API / Keyless LLM proxy listener (also serves `/healthz`, `/_caplock/status`, Prometheus `/_caplock/metrics`, `/_caplock/receipts`, `/_caplock/findings`, opt-in `POST /_caplock/reload`, and opt-in fail-closed `GET /_caplock/epochs/root` + `POST /_caplock/epochs/sync` for multi-sidecar gossip convergence)
 - `/run/caplock/control.sock`: Node-local Unix socket for `BULKHEAD` `KillSignal/v1` ingestion (`0600` permissions)
 
-### Cross-Plane Interoperability
+### Cross-Plane Interoperability (5-Tool `xonoxitron` Sovereign Cyberdefense Suite)
 
-1. **With `IRONFORGE` (Build Plane):** Supply `--bundle <bundle.dsse.json> --bundle-pubkey <64-hex>` to `caplock wrap`, `caplock token mint`, `caplock ebdp mint`, or `caplock audit-mcp` to strictly verify `BuildTrustBundle/v1` DSSE signatures and auto-pin `agent_checksum`, MCP `tools/list` BLAKE3 Merkle roots, and default-deny Tier-0 `EBDP/v1` sinks.
-2. **With `BULKHEAD` (Linux Host/Kernel Plane):** Mount `--control-sock /run/caplock/control.sock` and `--bulkhead-sock /run/bulkhead/trigger.sock` with shared `--lineage-key <32-hex>` and `--bulkhead-pubkey <64-hex>`. CAPLOCK stamps the authenticated 32-char lowercase hex `X-Caplock-Lineage` header + W3C `baggage` so `BULKHEAD` can stamp eBPF `TASK_STORAGE`, emits signed `ContainmentTrigger/v1` on L7 violations, and executes `<50 ms` recursive subtree revocation on inbound `KillSignal/v1`.
+1. **With `BORESIGHT` (Offline Threat-Intel & Enrichment Plane):** Wrap `BORESIGHT`'s offline MCP `2025-06-18` server (`BORESIGHT_OFFLINE=1`) behind `CAPLOCK` as a pinned read-only internal route (`mcp://boresight`, see `examples/caplock.toml`), and pipe `caplock audit-mcp --config examples/vulnerable_mcp_config.json --json` (carrying stable `rule_id`, `cwe_id`, `severity`) into `boresight enrich` for 100% offline HackerOne prior-art & OWASP remediation guidance.
+2. **With `IRONFORGE` (Build & Merge Plane):** Supply `--bundle <bundle.dsse.json> --bundle-pubkey <64-hex>` to `caplock wrap`, `caplock policy validate`, `caplock token mint`, `caplock ebdp mint`, or `caplock audit-mcp` to strictly verify `BuildTrustBundle/v1` DSSE signatures and auto-pin `agent_checksum`, MCP `tools/list` BLAKE3 Merkle roots, `caisson://declassifier/<id>` C7 WASI digests, and default-deny Tier-0 `EBDP/v1` sinks.
+3. **With `CAISSON` (Compiled LangSec Guard & Declassifier Foundry):** Verify signed `CaissonDeclassifierManifest/v1` envelopes (`b"caisson.declassifier.manifest/v1\0"`, `wasi_import_count == 0`, `<= 1 MiB` memory, `<= 50,000` fuel, `dual_lineage_parity == true`) and pin `wasm_blake3` inside `[[taint.declassifiers]]` (`examples/caplock.toml`) and `BuildTrustBundle/v1`. At runtime, `CAPLOCK` enforces single-valued `X-Caplock-Declassifier-Digest` in constant time, failing closed with `403 MANIFEST_DRIFT` + signed `ContainmentTrigger/v1` on any tamper or header smuggling.
+4. **With `BULKHEAD` (Linux Host/Kernel Plane):** Mount `--control-sock /run/caplock/control.sock` and `--bulkhead-sock /run/bulkhead/trigger.sock` with shared `--lineage-key <32-hex>` and `--bulkhead-pubkey <64-hex>`. CAPLOCK stamps the authenticated 32-char lowercase hex `X-Caplock-Lineage` header + W3C `baggage` so `BULKHEAD` can stamp eBPF `TASK_STORAGE`, emits signed `ContainmentTrigger/v1` on L7 violations, and executes `<50 ms` recursive subtree revocation on inbound `KillSignal/v1`.
 
 ---
 

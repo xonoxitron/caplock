@@ -276,7 +276,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "caplock-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "caplock-epoch"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "caplock-proxy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "caplock-taint"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "hex",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "caplock-token"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "intentseal-verify"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",

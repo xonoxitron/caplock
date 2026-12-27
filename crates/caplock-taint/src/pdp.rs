@@ -122,6 +122,39 @@ pub enum SinkClass {
     SecretStore,
 }
 
+/// Returns `true` iff `raw` is strictly canonical `"blake3:<64-lowercase-hex>"`.
+#[must_use]
+pub fn is_canonical_blake3_digest(raw: &str) -> bool {
+    let Some(hex_part) = raw.strip_prefix("blake3:") else {
+        return false;
+    };
+    hex_part.len() == 64
+        && hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Normalizes a `"blake3:<64-lowercase-hex>"` or bare `"<64-lowercase-hex>"` digest into
+/// canonical `"blake3:<64-lowercase-hex>"`. Returns `None` on uppercase, wrong length,
+/// whitespace, control characters, or any unsupported algorithm prefix.
+#[must_use]
+pub fn normalize_blake3_pin(raw: &str) -> Option<String> {
+    if is_canonical_blake3_digest(raw) {
+        return Some(raw.to_string());
+    }
+    if raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Some(format!("blake3:{raw}"));
+    }
+    None
+}
+
+/// Returns `true` iff `raw` is a valid `CAISSON` BLAKE3 pin (`"blake3:<64-lowercase-hex>"` or
+/// bare `"<64-lowercase-hex>"`).
+#[must_use]
+pub fn is_valid_blake3_pin(raw: &str) -> bool {
+    normalize_blake3_pin(raw).is_some()
+}
+
 /// Deterministic, schema-bounded declassifier authorizing controlled taint transitions
 /// (e.g., low-entropy JCS enum extraction out of an untrusted worker).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +173,74 @@ pub struct DeclassifierRule {
     pub max_output_bytes: usize,
     /// Whether crossing this declassifier also requires a verified human `IntentSeal/v1`.
     pub requires_intent_seal: bool,
+    /// Optional pinned `"blake3:<64-lowercase-hex>"` (or bare 64-lowercase-hex) digest of a
+    /// `CAISSON`-compiled zero-import C7 WASI `.wasm` declassifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_blake3: Option<String>,
+    /// Optional `"blake3:<64-lowercase-hex>"` (or bare 64-lowercase-hex) digest of the signed
+    /// `CaissonDeclassifierManifest/v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caisson_manifest_digest: Option<String>,
+    /// Optional per-request deterministic Wasm fuel ceiling (`>= 1`; recommended `<= 50_000`;
+    /// `OutOfFuel` fails closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fuel: Option<u64>,
+}
+
+impl DeclassifierRule {
+    /// Validates optional `CAISSON` C7 WASI pinning fields fail-closed when present.
+    ///
+    /// - `wasm_blake3`, if `Some`, MUST be canonical `"blake3:<64-lowercase-hex>"` or bare 64-lowercase-hex.
+    /// - `caisson_manifest_digest`, if `Some`, MUST be canonical `"blake3:<64-lowercase-hex>"` or bare 64-lowercase-hex.
+    /// - `max_fuel`, if `Some`, MUST be strictly positive (`>= 1`).
+    ///
+    /// # Errors
+    /// Returns [`TaintError::DeclassifierDenied`] if any present pin field is malformed or zero.
+    pub fn validate_caisson_pins(&self) -> Result<(), TaintError> {
+        if let Some(ref digest) = self.wasm_blake3 {
+            if !is_valid_blake3_pin(digest) {
+                return Err(TaintError::DeclassifierDenied {
+                    declassifier_id: self.id.clone(),
+                    reason: format!(
+                        "invalid wasm_blake3 `{digest}`: expected 64-lowercase-hex or `blake3:<64-lowercase-hex>`"
+                    ),
+                });
+            }
+        }
+        if let Some(ref digest) = self.caisson_manifest_digest {
+            if !is_valid_blake3_pin(digest) {
+                return Err(TaintError::DeclassifierDenied {
+                    declassifier_id: self.id.clone(),
+                    reason: format!(
+                        "invalid caisson_manifest_digest `{digest}`: expected 64-lowercase-hex or `blake3:<64-lowercase-hex>`"
+                    ),
+                });
+            }
+        }
+        if self.max_fuel == Some(0) {
+            return Err(TaintError::DeclassifierDenied {
+                declassifier_id: self.id.clone(),
+                reason: "max_fuel must be >= 1 when specified".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the normalized canonical `"blake3:<64-lowercase-hex>"` digest of `wasm_blake3`,
+    /// if present and valid.
+    #[must_use]
+    pub fn canonical_wasm_blake3(&self) -> Option<String> {
+        self.wasm_blake3.as_deref().and_then(normalize_blake3_pin)
+    }
+
+    /// Returns the normalized canonical `"blake3:<64-lowercase-hex>"` digest of
+    /// `caisson_manifest_digest`, if present and valid.
+    #[must_use]
+    pub fn canonical_manifest_digest(&self) -> Option<String> {
+        self.caisson_manifest_digest
+            .as_deref()
+            .and_then(normalize_blake3_pin)
+    }
 }
 
 /// Monotonic `Progent`-style taint policy rule governing a tool or sink pattern.
@@ -442,6 +543,18 @@ impl TaintPdp {
     /// Registers a bounded [`DeclassifierRule`].
     pub fn register_declassifier(&mut self, rule: DeclassifierRule) {
         self.policy.declassifiers.insert(rule.id.clone(), rule);
+    }
+
+    /// Returns a read-only reference to a registered [`DeclassifierRule`] by identifier.
+    #[must_use]
+    pub fn declassifier_rule(&self, id: &str) -> Option<&DeclassifierRule> {
+        self.policy.declassifiers.get(id)
+    }
+
+    /// Returns a read-only reference to all registered [`DeclassifierRule`] entries.
+    #[must_use]
+    pub const fn declassifiers(&self) -> &BTreeMap<String, DeclassifierRule> {
+        &self.policy.declassifiers
     }
 
     /// Evaluates a proposed tool invocation against Hard Context Split, `Progent` taint rules,
@@ -921,6 +1034,8 @@ impl PolicyState {
                 reason: "unregistered declassifier".to_string(),
             });
         };
+
+        decl.validate_caisson_pins()?;
 
         if decl.requires_intent_seal && !req.has_valid_intent_seal {
             return Err(TaintError::DeclassifierDenied {

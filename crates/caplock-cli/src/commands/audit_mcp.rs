@@ -165,14 +165,14 @@ fn audit_config_file(
                         && (url_lower.starts_with("http://") || url_lower.starts_with("https://")))
                 {
                     report.auth_enforced = false;
-                    report.findings.push(McpAuditFinding {
-                        kind: McpFindingKind::UnauthenticatedEndpoint,
-                        severity: AuditSeverity::Critical,
-                        subject: Some(name.clone()),
-                        detail: format!(
+                    report.findings.push(McpAuditFinding::new(
+                        McpFindingKind::UnauthenticatedEndpoint,
+                        AuditSeverity::Critical,
+                        Some(name.clone()),
+                        format!(
                             "Remote MCP server `{name}` ({url}) declares no authentication (40.55% zero-auth exposure)"
                         ),
-                    });
+                    ));
                 }
             }
 
@@ -181,14 +181,14 @@ fn audit_config_file(
                 for (hk, hv) in headers {
                     if let Some(val) = hv.as_str() {
                         if looks_like_static_secret(val) {
-                            report.findings.push(McpAuditFinding {
-                                kind: McpFindingKind::UnauthenticatedEndpoint,
-                                severity: AuditSeverity::High,
-                                subject: Some(format!("{name}.headers.{hk}")),
-                                detail: format!(
+                            report.findings.push(McpAuditFinding::new(
+                                McpFindingKind::UnauthenticatedEndpoint,
+                                AuditSeverity::High,
+                                Some(format!("{name}.headers.{hk}")),
+                                format!(
                                     "Static API key hardcoded in MCP header `{hk}`; migrate to CAPLOCK keyless broker"
                                 ),
-                            });
+                            ));
                         }
                     }
                 }

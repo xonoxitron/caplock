@@ -285,6 +285,9 @@ fn evaluate_with_counters_enforces_rule_declassifier_caps_and_atomic_rollback() 
         max_calls_per_session: 2,
         max_output_bytes: 128,
         requires_intent_seal: false,
+        wasm_blake3: None,
+        caisson_manifest_digest: None,
+        max_fuel: None,
     });
 
     let counters = ConcurrentCounterStore::default();
@@ -356,6 +359,7 @@ fn evaluate_with_counters_enforces_rule_declassifier_caps_and_atomic_rollback() 
 // ============================================================================
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn evaluate_with_counters_enforces_session_cardinality_cap_fail_closed() {
     let mut pdp = TaintPdp::with_max_tracked_sessions(2);
     pdp.register_rule(make_rule(
@@ -384,6 +388,9 @@ fn evaluate_with_counters_enforces_session_cardinality_cap_fail_closed() {
         max_calls_per_session: 5,
         max_output_bytes: 64,
         requires_intent_seal: false,
+        wasm_blake3: None,
+        caisson_manifest_digest: None,
+        max_fuel: None,
     });
 
     let counters = ConcurrentCounterStore::default();
