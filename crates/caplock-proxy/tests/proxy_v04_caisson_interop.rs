@@ -239,7 +239,7 @@ async fn live_proxy_pinned_caisson_c7_declassifier_pass_and_tampered_digest_403_
         (tmp, rx, task)
     };
 
-    let mut cfg = ProxyConfig::new(
+    let cfg = ProxyConfig::new(
         PROXY_SEED,
         LINEAGE_KEY,
         ed25519_verifying_key_from_seed(&ROOT_SEED),
@@ -250,9 +250,7 @@ async fn live_proxy_pinned_caisson_c7_declassifier_pass_and_tampered_digest_403_
     .with_api_upstream(upstream_url.clone());
 
     #[cfg(unix)]
-    {
-        cfg = cfg.with_bulkhead_trigger_sock(trigger_tmp.path().join("bulkhead-trigger.sock"));
-    }
+    let cfg = cfg.with_bulkhead_trigger_sock(trigger_tmp.path().join("bulkhead-trigger.sock"));
 
     let state = ProxyState::new(cfg).expect("proxy state");
     state.register_taint_rule(ProgentRule {
