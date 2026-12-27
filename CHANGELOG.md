@@ -16,8 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`BORESIGHT` Offline Threat-Intel Enricher & Pinned MCP Interop (`caplock-proxy`, `examples/caplock.toml`):**
   - Added strictly optional additive `rule_id` (`CAPLOCK-MCP-001..009`), `cwe_id`, and `cve_ids` fields on `McpAuditFinding` (`caplock audit-mcp --json`) for zero-friction `boresight enrich` ingestion while preserving 100% compatibility with `v0.1`–`v0.3` JSON output.
   - Added golden `mcp://boresight` read-only internal MCP routing/rule and pinned `CAISSON` C7 declassifier declarations to `examples/caplock.toml`.
-- **5-Tool `xonoxitron` Sovereign Cyberdefense Suite Harmonization & Test Expansion (`364 -> 377` Workspace Tests, ZERO New External Crates):**
-  - Aligned `README.md`, `docs/GETTING_STARTED.md`, `docker-compose.yml`, `examples/caplock.toml`, and `llms.txt` around the unified 5-repository suite (`BORESIGHT`, `IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`).
+- **Unified 7-Tool `xonoxitron` Cybersecurity Suite Harmonization & Test Expansion (`364 -> 377` Workspace Tests, ZERO New External Crates):**
+  - Aligned `README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, `docs/GETTING_STARTED.md`, `docker-compose.yml`, `examples/caplock.toml`, and `llms.txt` around the Unified 7-Tool `xonoxitron` Cybersecurity Suite (`ASMIE` `v0.4.1`, `BORESIGHT` `v0.6.0`, `METAMORPH` `v3.2.0`, `IRONFORGE` `v0.4.0`, `CAISSON` `v0.1.0`, `CAPLOCK` `v0.4.0`, `BULKHEAD` `v0.4.0`).
   - Added **+13 new unit, live async proxy, and CLI e2e tests** (`intentseal-verify`: 41 [27 `#![no_std]`], `caplock-token`: 59, `caplock-taint`: 43, `caplock-epoch`: 83, `caplock-proxy`: 123, `caplock-cli`: 28).
 
 ## [0.3.0] - 2026-12-26

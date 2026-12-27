@@ -7,7 +7,7 @@
 1. **Compact, Memory-Safe Deterministic TCB (~20.5K LoC Rust):** Assume every LLM, prompt context, external document, and untrusted agent worker is 100% adversarial. All security decisions execute inside audited pure Rust (`#![forbid(unsafe_code)]` enforced across all 6 workspace crates).
 2. **Zero Runtime LLMs in Any Blocking Path:** No probabilistic judge or prompt classifier sits inline. Authorization, taint joins, and revocation execute in **0.05 ms – 3.0 ms** with **0%** runtime inference tax.
 3. **Zero Kernel Drivers (Cross-OS User-Space Portability):** Runs identically on Linux, macOS, Windows, Docker, Kubernetes, AWS Lambda/Fargate, and SaaS boundaries without Ring-0 kernel modules or kernel-version matrices.
-4. **Open Wire Interoperability:** Runs 100% standalone on Day 1 while interoperating natively with build-plane verification (`IRONFORGE`) and Linux host/kernel containment (`BULKHEAD`) via four Apache-2.0 wire contracts.
+4. **Open Wire Interoperability:** Runs 100% standalone on Day 1 while composing natively across the Unified 7-Tool `xonoxitron` Cybersecurity Suite (`ASMIE` & `METAMORPH` outside the zero-LLM defense TCB, `BORESIGHT`, `IRONFORGE`, `CAISSON`, `CAPLOCK`, and `BULKHEAD`) via open Apache-2.0 wire contracts.
 
 ---
 
@@ -78,6 +78,59 @@ Naive fail-open revocation invites 27-second lateral breakouts; naive global fai
 | **`BuildTrustBundle/v1`** | `IRONFORGE` → `CAPLOCK` | `in-toto` v1 / Sigstore OCI attestation | Seeds pinned `agent_checksum`, MCP `tools/list` BLAKE3 roots, and default-deny Tier-0 `EBDP` sinks |
 | **`LineageTaint/v1` (16B `X-Caplock-Lineage`)** | `CAPLOCK` → `BULKHEAD` | 32-char lowercase hex in HTTP/gRPC/MCP headers, W3C `baggage`, or env | Stamps 8B `epoch_prefix`, 4B `taint_C`, 2B `taint_I`, and 2B `flags` + 12-bit SipHash-2-4 MAC directly into Linux eBPF `TASK_STORAGE` |
 | **`KillSignal/v1` & `ContainmentTrigger/v1`** | `BULKHEAD` ↔ `CAPLOCK` | `/run/caplock/control.sock` & `/run/bulkhead/trigger.sock` + mTLS gRPC | `<50 ms` global subtree revocation on host containment; `<5 ms` host soft-fence on L7 `CHeaT`/taint/EBDP violation |
+
+### 5.1 Unified 7-Tool `xonoxitron` Cybersecurity Suite
+
+`CAPLOCK` is Pillar 3 (Cross-OS L7 Capability, `FIDES` `(C,I)` Taint & Keyless LLM/MCP Broker) of the Unified 7-Tool `xonoxitron` Cybersecurity Suite. `ASMIE` (`v0.4.1`), `BORESIGHT` (`v0.6.0`), and `METAMORPH` (`v3.2.0`) operate strictly outside the zero-LLM deterministic runtime defense TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`):
+
+```mermaid
+flowchart TB
+    subgraph AI_OFF["Local AI Substrate, Offline Intel & Authorized Offense (Outside Zero-LLM Defense TCB)"]
+        AS["ASMIE (v0.4.1, MIT) - Bare-Metal Assembly/C99 LLM Substrate (2.9KB MCU to 671B MoE, :11434 Sidecar)"]
+        BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Recon, Int8 Vectors & SARIF/SBOM/OCSF Enricher"]
+        MM["METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research, Variant Hunting & PoV Factory"]
+    end
+
+    subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
+        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog SBM/v1, ProofLock, BuildTrustBundle/v1"]
+        CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
+    end
+
+    subgraph RUNTIME["Deterministic Runtime Defense Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
+        CL["CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit, FIDES (C,I) Taint, C7 Declassifiers, <50ms Epoch Kill"]
+        BH["BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Airlock Min-Cut, RAM-KEV, .bee Watchdog"]
+    end
+
+    OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
+
+    AS -->|"Embedded libasmie Submodule (ASPX Prefix, LoRA)"| BS
+    AS -->|"Air-Gapped Local Sidecar (:11434)"| MM
+    BS <-->|"xonoxitron.metamorph.prior-art.v1"| MM
+    BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
+    BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
+    BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
+    BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
+    MM -->|"OASIS SARIF 2.1.0 Findings"| IF
+    MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
+    CL -.->|"Zero-Trust L7 Broker & FIDES Sandboxing"| AS
+    CL -.->|"L7 Broker & FIDES Sandboxing"| MM
+    MM -.->|"Authorized Purple-Team Chains & Stage H Detections"| BH
+
+    OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
+    OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS
+    OP -->|"IntentSeal/v1 (Hop-0 Mandate & Policy)"| CL
+
+    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6 + SARIF"| IF
+    IF -->|"BuildTrustBundle/v1 (Pinned MCP & C7 WASI Roots)"| CL
+    IF -->|"BuildTrustBundle/v1 (ELF Build-IDs, Edges, KEV Map)"| BH
+    CS -->|"Signed C7 Zero-Import WASI Declassifiers"| CL
+    CS -->|"Signed EnvoyWasm .bee Capsules (ttl<=14d)"| BH
+
+    CL -->|"16B X-Caplock-Lineage + ContainmentTrigger/v1"| BH
+    BH -->|"KillSignal/v1 (<50ms EpochTree Subtree Revoke)"| CL
+    BH -->|"OCSF ObservedEdgeV1 & Sanitized Reproducers"| IF
+    BH -->|"Signed EuCraIncidentBundleV1 + Reproducer"| CS
+```
 
 ---
 
