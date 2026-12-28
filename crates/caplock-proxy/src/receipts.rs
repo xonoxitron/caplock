@@ -12,6 +12,7 @@ use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -570,7 +571,9 @@ enum ReceiptWorkerCmd {
     },
     SignSync {
         receipt: ActionReceiptV1,
-        reply: SyncSender<SignedActionReceipt>,
+        precomputed_ref: Option<String>,
+        require_durable_flush: bool,
+        reply: SyncSender<Result<SignedActionReceipt, ProxyError>>,
     },
     Flush(SyncSender<()>),
     LastDigest(SyncSender<String>),
@@ -588,34 +591,105 @@ struct ReceiptWorkerState {
     ring: Arc<Mutex<VecDeque<SignedActionReceipt>>>,
     sink_path: Option<PathBuf>,
     writer: Option<BufWriter<File>>,
+    write_errors_total: Arc<AtomicU64>,
+    last_write_error: Arc<Mutex<Option<String>>>,
 }
 
 impl ReceiptWorkerState {
-    fn ensure_writer(&mut self) {
-        if self.writer.is_none() {
-            if let Some(ref path) = self.sink_path {
-                if let Some(file) = open_regular_file_append(path) {
-                    let mut buf = BufWriter::new(file);
-                    if self.needs_leading_newline && buf.write_all(b"\n").is_ok() {
-                        self.needs_leading_newline = false;
+    fn record_write_error(&self, err_msg: &str) {
+        let count = self.write_errors_total.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.last_write_error.lock() = Some(err_msg.to_string());
+        if count <= 10 || count.is_power_of_two() || count % 64 == 0 {
+            tracing::error!(
+                receipt_write_errors_total = count,
+                error = %err_msg,
+                "CAPLOCK audit receipt persistence failed"
+            );
+        }
+    }
+
+    fn ensure_writer(&mut self) -> Result<(), String> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        let Some(ref path) = self.sink_path else {
+            return Ok(());
+        };
+        match open_regular_file_append(path) {
+            Ok(file) => {
+                let mut buf = BufWriter::new(file);
+                if self.needs_leading_newline {
+                    if let Err(err) = buf.write_all(b"\n") {
+                        let msg = format!(
+                            "failed writing leading newline to receipt log `{}`: {err}",
+                            path.display()
+                        );
+                        self.record_write_error(&msg);
+                        return Err(msg);
                     }
-                    self.writer = Some(buf);
+                    self.needs_leading_newline = false;
                 }
+                self.writer = Some(buf);
+                Ok(())
+            }
+            Err(err) => {
+                let msg = format!("failed opening receipt log `{}`: {err}", path.display());
+                self.record_write_error(&msg);
+                Err(msg)
             }
         }
     }
 
-    fn flush_writer(&mut self) {
+    fn flush_writer(&mut self) -> Result<(), String> {
         if let Some(ref mut w) = self.writer {
-            let _ = w.flush();
+            if let Err(err) = w.flush() {
+                self.writer = None;
+                let msg = format!("failed flushing receipt log: {err}");
+                self.record_write_error(&msg);
+                return Err(msg);
+            }
         }
+        Ok(())
+    }
+
+    fn persist_signed_receipt(
+        &mut self,
+        signed: &SignedActionReceipt,
+        durable_flush: bool,
+    ) -> Result<(), String> {
+        if self.sink_path.is_none() {
+            return Ok(());
+        }
+        self.ensure_writer()?;
+        let mut line = serde_json::to_string(signed)
+            .map_err(|e| format!("failed serializing signed receipt to NDJSON: {e}"))?;
+        line.push('\n');
+        let write_res = if let Some(ref mut w) = self.writer {
+            w.write_all(line.as_bytes())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "receipt writer unavailable",
+            ))
+        };
+        if let Err(err) = write_res {
+            self.writer = None;
+            let msg = format!("failed writing audit receipt record: {err}");
+            self.record_write_error(&msg);
+            return Err(msg);
+        }
+        if durable_flush {
+            self.flush_writer()?;
+        }
+        Ok(())
     }
 
     fn process_sign(
         &mut self,
         mut receipt: ActionReceiptV1,
         precomputed_ref: Option<String>,
-    ) -> SignedActionReceipt {
+        durable_flush: bool,
+    ) -> (SignedActionReceipt, Result<(), String>) {
         if let Some(seq) = self.next_chain_seq {
             receipt.chain_seq = Some(seq);
             receipt.prev_receipt_digest = Some(self.prev_receipt_digest.clone());
@@ -634,16 +708,7 @@ impl ReceiptWorkerState {
         );
 
         self.prev_receipt_digest = next_digest;
-
-        if self.sink_path.is_some() {
-            self.ensure_writer();
-            if let Some(ref mut w) = self.writer {
-                if let Ok(mut line) = serde_json::to_string(&signed) {
-                    line.push('\n');
-                    let _ = w.write_all(line.as_bytes());
-                }
-            }
-        }
+        let persist_res = self.persist_signed_receipt(&signed, durable_flush);
 
         {
             let mut guard = self.ring.lock();
@@ -653,7 +718,7 @@ impl ReceiptWorkerState {
             guard.push_back(signed.clone());
         }
 
-        signed
+        (signed, persist_res)
     }
 }
 
@@ -690,39 +755,50 @@ fn open_regular_file_readonly(path: &Path) -> Result<File, std::io::Error> {
 
 /// Opens `path` for append ONLY if it is a regular file or does not yet exist (creating atomically
 /// with `create_new` so symlinks, FIFOs, sockets, directories, and devices are never opened).
-fn open_regular_file_append(path: &Path) -> Option<File> {
+fn open_regular_file_append(path: &Path) -> Result<File, std::io::Error> {
     match std::fs::symlink_metadata(path) {
         Ok(lstat) => {
             if !lstat.file_type().is_file() {
-                return None;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "receipt log path must be a regular file (symlinks and special files rejected)",
+                ));
             }
-            let file = OpenOptions::new().append(true).open(path).ok()?;
-            let fd_meta = file.metadata().ok()?;
+            let file = OpenOptions::new().append(true).open(path)?;
+            let fd_meta = file.metadata()?;
             if !fd_meta.is_file() {
-                return None;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "opened receipt log descriptor is not a regular file",
+                ));
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt as _;
                 if lstat.dev() != fd_meta.dev() || lstat.ino() != fd_meta.ino() {
-                    return None;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "receipt log path changed concurrently during open (TOCTOU rejected)",
+                    ));
                 }
             }
-            Some(file)
+            Ok(file)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let file = OpenOptions::new()
                 .create_new(true)
                 .append(true)
-                .open(path)
-                .ok()?;
-            let fd_meta = file.metadata().ok()?;
+                .open(path)?;
+            let fd_meta = file.metadata()?;
             if !fd_meta.is_file() {
-                return None;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "newly created receipt log descriptor is not a regular file",
+                ));
             }
-            Some(file)
+            Ok(file)
         }
-        Err(_) => None,
+        Err(err) => Err(err),
     }
 }
 
@@ -833,6 +909,9 @@ pub struct ActionReceiptLogger {
     max_entries: usize,
     sink_path: Option<PathBuf>,
     fail_closed_backpressure: bool,
+    fail_closed_on_write_error: Arc<AtomicBool>,
+    write_errors_total: Arc<AtomicU64>,
+    last_write_error: Arc<Mutex<Option<String>>>,
     tx: SyncSender<ReceiptWorkerCmd>,
     ring: Arc<Mutex<VecDeque<SignedActionReceipt>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -847,6 +926,14 @@ impl fmt::Debug for ActionReceiptLogger {
             .field("max_entries", &self.max_entries)
             .field("sink_path", &self.sink_path)
             .field("fail_closed_backpressure", &self.fail_closed_backpressure)
+            .field(
+                "fail_closed_on_write_error",
+                &self.fail_closed_on_write_error.load(Ordering::Acquire),
+            )
+            .field(
+                "write_errors_total",
+                &self.write_errors_total.load(Ordering::Acquire),
+            )
             .field("buffered_entries", &self.ring.lock().len())
             .finish_non_exhaustive()
     }
@@ -890,6 +977,9 @@ impl ActionReceiptLogger {
         );
 
         let (tx, rx) = mpsc::sync_channel::<ReceiptWorkerCmd>(RECEIPT_WORKER_QUEUE_CAPACITY);
+        let write_errors_total = Arc::new(AtomicU64::new(0));
+        let last_write_error = Arc::new(Mutex::new(None));
+        let fail_closed_on_write_error = Arc::new(AtomicBool::new(false));
         let state = ReceiptWorkerState {
             signing_key,
             keyid: keyid.clone(),
@@ -901,6 +991,8 @@ impl ActionReceiptLogger {
             ring: Arc::clone(&ring),
             sink_path: sink_path.clone(),
             writer: None,
+            write_errors_total: Arc::clone(&write_errors_total),
+            last_write_error: Arc::clone(&last_write_error),
         };
 
         let worker = std::thread::Builder::new()
@@ -914,10 +1006,44 @@ impl ActionReceiptLogger {
             max_entries: clamped_max,
             sink_path,
             fail_closed_backpressure: false,
+            fail_closed_on_write_error,
+            write_errors_total,
+            last_write_error,
             tx,
             ring,
             worker: Mutex::new(worker),
         }
+    }
+
+    /// Configures whether failed NDJSON audit journal writes fail closed on request enforcement.
+    pub fn set_fail_closed_on_write_error(&self, enabled: bool) {
+        self.fail_closed_on_write_error
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Returns `true` when fail-closed audit persistence enforcement is enabled.
+    #[must_use]
+    pub fn is_fail_closed_on_write_error(&self) -> bool {
+        self.fail_closed_on_write_error.load(Ordering::Acquire)
+    }
+
+    /// Returns the total cumulative count of failed audit receipt persistence attempts
+    /// (open, write, flush, or symlink/TOCTOU rejections).
+    #[must_use]
+    pub fn write_error_count(&self) -> u64 {
+        self.write_errors_total.load(Ordering::Acquire)
+    }
+
+    /// Returns the shared atomic write-error counter for lock-free Prometheus exposition.
+    #[must_use]
+    pub fn write_error_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.write_errors_total)
+    }
+
+    /// Returns the most recent audit persistence error diagnostic, if any.
+    #[must_use]
+    pub fn last_write_error(&self) -> Option<String> {
+        self.last_write_error.lock().clone()
     }
 
     /// Configures backpressure handling on [`Self::enqueue_with_ref`].
@@ -935,12 +1061,13 @@ impl ActionReceiptLogger {
     /// inline (~1-2 µs) and enqueues `receipt` onto the single-owner signing + hash-chaining
     /// background worker.
     ///
-    /// The `SignedActionReceipt.receipt_ref` recorded in memory and NDJSON matches the returned
-    /// HTTP header value byte-for-byte.
+    /// When fail-closed audit persistence is enabled (`set_fail_closed_on_write_error(true)`)
+    /// and a file sink is configured, this path synchronously verifies disk write + flush so
+    /// zero requests are permitted when the audit journal cannot persist.
     ///
     /// # Errors
-    /// Returns [`ProxyError::Io`] if fail-closed backpressure is enabled and the queue is full,
-    /// or if the background signer thread has terminated.
+    /// Returns [`ProxyError::AuditPersistenceFailure`] if fail-closed audit persistence is active
+    /// and writing/flushing to disk fails, or [`ProxyError::Io`] if backpressure/worker fails.
     pub fn enqueue_with_ref(&self, receipt: ActionReceiptV1) -> Result<String, ProxyError> {
         let pre_sha = compute_pre_chain_sha256(&receipt);
         let receipt_ref = compute_receipt_ref(
@@ -949,6 +1076,27 @@ impl ActionReceiptLogger {
             receipt.lineage_hex.as_deref(),
             &self.session_key,
         );
+        if self.sink_path.is_some() && self.is_fail_closed_on_write_error() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.tx
+                .send(ReceiptWorkerCmd::SignSync {
+                    receipt,
+                    precomputed_ref: Some(receipt_ref.clone()),
+                    require_durable_flush: true,
+                    reply: reply_tx,
+                })
+                .map_err(|_| {
+                    ProxyError::AuditPersistenceFailure(
+                        "receipt signing worker disconnected".to_string(),
+                    )
+                })?;
+            let _signed = reply_rx.recv().map_err(|_| {
+                ProxyError::AuditPersistenceFailure(
+                    "receipt signing worker dropped reply".to_string(),
+                )
+            })??;
+            return Ok(receipt_ref);
+        }
         let cmd = ReceiptWorkerCmd::SignAsync {
             receipt,
             precomputed_ref: receipt_ref.clone(),
@@ -980,18 +1128,22 @@ impl ActionReceiptLogger {
     /// `chain_seq = 0, 1, 2, ...` and `prev_receipt_digest` continuity.
     ///
     /// # Errors
-    /// Returns [`ProxyError::Io`] if the background signing worker has terminated.
+    /// Returns [`ProxyError::AuditPersistenceFailure`] when fail-closed persistence is active and
+    /// disk persistence fails, or [`ProxyError::Io`] if the background signing worker terminated.
     pub fn record(&self, receipt: ActionReceiptV1) -> Result<SignedActionReceipt, ProxyError> {
+        let durable = self.sink_path.is_some() && self.is_fail_closed_on_write_error();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(ReceiptWorkerCmd::SignSync {
                 receipt,
+                precomputed_ref: None,
+                require_durable_flush: durable,
                 reply: reply_tx,
             })
             .map_err(|_| ProxyError::Io("receipt signing worker disconnected".to_string()))?;
         reply_rx
             .recv()
-            .map_err(|_| ProxyError::Io("receipt signing worker dropped reply".to_string()))
+            .map_err(|_| ProxyError::Io("receipt signing worker dropped reply".to_string()))?
     }
 
     /// Synchronously drains all queued signing work and flushes the background NDJSON file sink.
@@ -1085,24 +1237,37 @@ fn run_receipt_worker(mut state: ReceiptWorkerState, rx: &mpsc::Receiver<Receipt
                 receipt,
                 precomputed_ref,
             } => {
-                let _ = state.process_sign(receipt, Some(precomputed_ref));
+                let _ = state.process_sign(receipt, Some(precomputed_ref), false);
                 dirty_writer = true;
             }
-            ReceiptWorkerCmd::SignSync { receipt, reply } => {
-                let signed = state.process_sign(receipt, None);
-                let _ = reply.send(signed);
-                dirty_writer = true;
+            ReceiptWorkerCmd::SignSync {
+                receipt,
+                precomputed_ref,
+                require_durable_flush,
+                reply,
+            } => {
+                let (signed, persist_res) =
+                    state.process_sign(receipt, precomputed_ref, require_durable_flush);
+                let out = if require_durable_flush {
+                    persist_res
+                        .map(|()| signed)
+                        .map_err(ProxyError::AuditPersistenceFailure)
+                } else {
+                    Ok(signed)
+                };
+                let _ = reply.send(out);
+                dirty_writer = !require_durable_flush;
             }
             ReceiptWorkerCmd::Flush(ack) => {
-                state.flush_writer();
+                let _ = state.flush_writer();
                 let _ = ack.send(());
             }
             ReceiptWorkerCmd::LastDigest(reply) => {
-                state.flush_writer();
+                let _ = state.flush_writer();
                 let _ = reply.send(state.prev_receipt_digest.clone());
             }
             ReceiptWorkerCmd::Shutdown(ack) => {
-                state.flush_writer();
+                let _ = state.flush_writer();
                 let _ = ack.send(());
                 break;
             }
@@ -1115,26 +1280,39 @@ fn run_receipt_worker(mut state: ReceiptWorkerState, rx: &mpsc::Receiver<Receipt
                     receipt,
                     precomputed_ref,
                 } => {
-                    let _ = state.process_sign(receipt, Some(precomputed_ref));
+                    let _ = state.process_sign(receipt, Some(precomputed_ref), false);
                     dirty_writer = true;
                 }
-                ReceiptWorkerCmd::SignSync { receipt, reply } => {
-                    let signed = state.process_sign(receipt, None);
-                    let _ = reply.send(signed);
-                    dirty_writer = true;
+                ReceiptWorkerCmd::SignSync {
+                    receipt,
+                    precomputed_ref,
+                    require_durable_flush,
+                    reply,
+                } => {
+                    let (signed, persist_res) =
+                        state.process_sign(receipt, precomputed_ref, require_durable_flush);
+                    let out = if require_durable_flush {
+                        persist_res
+                            .map(|()| signed)
+                            .map_err(ProxyError::AuditPersistenceFailure)
+                    } else {
+                        Ok(signed)
+                    };
+                    let _ = reply.send(out);
+                    dirty_writer = !require_durable_flush;
                 }
                 ReceiptWorkerCmd::Flush(ack) => {
-                    state.flush_writer();
+                    let _ = state.flush_writer();
                     dirty_writer = false;
                     let _ = ack.send(());
                 }
                 ReceiptWorkerCmd::LastDigest(reply) => {
-                    state.flush_writer();
+                    let _ = state.flush_writer();
                     dirty_writer = false;
                     let _ = reply.send(state.prev_receipt_digest.clone());
                 }
                 ReceiptWorkerCmd::Shutdown(ack) => {
-                    state.flush_writer();
+                    let _ = state.flush_writer();
                     dirty_writer = false;
                     let _ = ack.send(());
                     should_shutdown = true;
@@ -1144,7 +1322,7 @@ fn run_receipt_worker(mut state: ReceiptWorkerState, rx: &mpsc::Receiver<Receipt
         }
 
         if dirty_writer {
-            state.flush_writer();
+            let _ = state.flush_writer();
         }
         if should_shutdown {
             break;
@@ -1278,7 +1456,7 @@ enum BoundedReadOutcome {
 }
 
 /// Reads at most [`MAX_RECEIPT_NDJSON_LINE_BYTES`] into `out` using `BufRead::fill_buf`/`consume`
-/// (strictly bounded, anti-OOM — never calls unbounded `BufRead::read_line`).
+/// (strictly bounded, anti-OOM - never calls unbounded `BufRead::read_line`).
 fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut Vec<u8>,

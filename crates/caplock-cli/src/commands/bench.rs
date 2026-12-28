@@ -1,4 +1,4 @@
-//! `caplock bench` — Built-in zero-dependency micro-benchmark & live loopback proxy latency suite.
+//! `caplock bench` - Built-in zero-dependency micro-benchmark & live loopback proxy latency suite.
 //!
 //! Measures exact ops/sec and p50/p95/p99 latency across all 12 CAPLOCK hot-path primitives:
 //! cold & hot `CapToken`, single & 32-way batch `EBDP/v1`, 1,000-record receipt hash-chain verify,

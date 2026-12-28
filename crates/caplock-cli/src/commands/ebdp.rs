@@ -1,4 +1,4 @@
-//! `caplock ebdp mint|verify` — Single-use execution-bound `EBDP/v1` canonical call-hash permits.
+//! `caplock ebdp mint|verify` - Single-use execution-bound `EBDP/v1` canonical call-hash permits.
 
 use std::fs;
 use std::path::Path;

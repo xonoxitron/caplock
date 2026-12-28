@@ -1,4 +1,4 @@
-//! `caplock lineage encode|inspect` — 16-byte `X-Caplock-Lineage` (`LineageTaint/v1`) codec.
+//! `caplock lineage encode|inspect` - 16-byte `X-Caplock-Lineage` (`LineageTaint/v1`) codec.
 
 use anyhow::{anyhow, Context as _, Result};
 use caplock_epoch::{format_epoch_prefix, parse_epoch_prefix_hex};
@@ -112,7 +112,7 @@ fn run_encode(args: &LineageEncodeArgs, theme: Theme) -> Result<()> {
     if context_split_violation {
         theme.warn_line(
             "SPLIT VIOLATION",
-            "C=SECRET and I=UNTRUSTED co-occur — Hard Context Split PDP will DENY",
+            "C=SECRET and I=UNTRUSTED co-occur - Hard Context Split PDP will DENY",
         );
     } else {
         theme.pass("Hard Context Split invariant satisfied");

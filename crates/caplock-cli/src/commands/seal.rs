@@ -1,4 +1,4 @@
-//! `caplock seal init|sign|verify` — Ed25519 & RFC 9591 2-of-3 FROST `IntentSeal/v1` governance.
+//! `caplock seal init|sign|verify` - Ed25519 & RFC 9591 2-of-3 FROST `IntentSeal/v1` governance.
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -2,6 +2,8 @@
 //! atomic hot-reload engine (`SIGHUP` + `POST /_caplock/reload`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 use caplock_epoch::{
     parse_epoch_prefix_hex, CanaryKind, CapLeasePolicy, TIER0_MAX_LEASE_STALE_MS,
@@ -22,9 +24,15 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::{ModelPricing, SpendLimit};
+use crate::caisson::{
+    verify_caisson_declassifier_manifest, CaissonDeclassifierManifestV1,
+    CAISSON_MAX_DECLASSIFIER_FUEL, CAISSON_MAX_DECLASSIFIER_MEMORY_BYTES,
+};
 use crate::error::ProxyError;
+use crate::ssrf::{is_cloud_imds_host, EgressMode, EgressPolicy, Ipv4Cidr, Ipv6Cidr};
 use crate::state::{ProxyMode, UpstreamTargets};
 use crate::velocity::VelocityPolicy;
+use crate::wasm_declassifier::{CompiledC7Declassifier, CAISSON_MAX_DECLASSIFIER_WASM_BYTES};
 
 /// Canonical schema version string required at the top of `caplock.toml`.
 pub const POLICY_SCHEMA_V1: &str = "caplock.policy/v1";
@@ -32,14 +40,18 @@ pub const POLICY_SCHEMA_V1: &str = "caplock.policy/v1";
 /// Maximum tracked `IntentSeal/v1` policy reload nonces/seal IDs retained against rollback replay.
 pub const MAX_POLICY_REPLAY_ENTRIES: usize = 16_384;
 
-/// Root declarative `caplock.toml` Policy-as-Code document.
+/// Root declarative `caplock.toml` Policy-as-Code document (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyDocument {
     /// Required schema version; MUST equal `"caplock.policy/v1"`.
     pub schema: String,
     /// Optional `[proxy]` settings.
     #[serde(default)]
     pub proxy: PolicyProxySection,
+    /// Optional `[egress]` DNS-rebinding & Cloud IMDS SSRF policy (additive in v0.5.0, aligned with `SHEARWALL`).
+    #[serde(default)]
+    pub egress: Option<PolicyEgressSection>,
     /// Optional `[lease]` Tiered CAP Lease thresholds.
     #[serde(default)]
     pub lease: Option<PolicyLeaseSection>,
@@ -65,6 +77,7 @@ pub struct PolicyDocument {
 
 /// `[proxy]` section of `caplock.toml`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyProxySection {
     /// Operational mode (`"observe"` or `"enforce"`).
     #[serde(default)]
@@ -90,10 +103,64 @@ pub struct PolicyProxySection {
     /// Optional 64-hex Ed25519 / FROST group verifying key authenticating policy reload seals.
     #[serde(default)]
     pub reload_seal_pubkey: Option<String>,
+    /// When `true`, fail closed (`503 AUDIT_PERSISTENCE_FAILURE`) if audit receipt writes cannot persist.
+    #[serde(default)]
+    pub fail_closed_on_receipt_error: Option<bool>,
+}
+
+/// Flexible IMDS blocklist specification accepting either a boolean toggle (`true`) or an explicit
+/// list of CIDR strings (`["169.254.169.254/32", "169.254.170.2/32"]`), matching `SHEARWALL v0.2.0`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PolicyImdsBlockSpec {
+    /// Boolean enable/disable flag for standard Cloud IMDS ranges.
+    Enabled(bool),
+    /// Explicit list of CIDR or IP literal strings to block.
+    Cidrs(Vec<String>),
+}
+
+impl Default for PolicyImdsBlockSpec {
+    fn default() -> Self {
+        Self::Enabled(true)
+    }
+}
+
+/// `[egress]` section of `caplock.toml` (additive in v0.5.0; wire-aligned with `SHEARWALL v0.2.0`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyEgressSection {
+    /// Egress enforcement mode (`"strict_allowlist"`, `"airgapped_deny_all"`, or `"public_only"`).
+    #[serde(default)]
+    pub mode: EgressMode,
+    /// IPv4 Cloud IMDS block toggle or explicit CIDR list (default `true`).
+    #[serde(default)]
+    pub block_imds_ipv4: PolicyImdsBlockSpec,
+    /// IPv6 Cloud IMDS block toggle or explicit CIDR list (default `true`).
+    #[serde(default)]
+    pub block_imds_ipv6: PolicyImdsBlockSpec,
+    /// Block RFC1918 private networks, IPv6 ULA (`fc00::/7`), and CGNAT (`100.64.0.0/10`) (default `true`).
+    #[serde(default = "default_true")]
+    pub block_private_rfc1918_from_agents: bool,
+    /// Allowlisted domain names or explicit non-IMDS literal IPs when `mode = "strict_allowlist"`.
+    #[serde(default)]
+    pub allow_domains: Vec<String>,
+}
+
+impl Default for PolicyEgressSection {
+    fn default() -> Self {
+        Self {
+            mode: EgressMode::StrictAllowlist,
+            block_imds_ipv4: PolicyImdsBlockSpec::Enabled(true),
+            block_imds_ipv6: PolicyImdsBlockSpec::Enabled(true),
+            block_private_rfc1918_from_agents: true,
+            allow_domains: Vec::new(),
+        }
+    }
 }
 
 /// `[lease]` section of `caplock.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyLeaseSection {
     /// Maximum staleness in ms for Tier-0 critical sinks (default `2_000`).
     #[serde(default = "default_tier0_ms")]
@@ -118,6 +185,7 @@ const fn default_tier2_ms() -> u64 {
 
 /// `[spend]` section of `caplock.toml`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicySpendSection {
     /// Default per-lineage USD spend cap.
     #[serde(default)]
@@ -135,6 +203,7 @@ pub struct PolicySpendSection {
 
 /// `[upstreams]` section of `caplock.toml`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyUpstreamsSection {
     /// Default MCP upstream base URL.
     #[serde(default)]
@@ -161,6 +230,7 @@ pub struct PolicyUpstreamsSection {
 
 /// `[taint]` section of `caplock.toml`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyTaintSection {
     /// Whether to seed CAPLOCK's built-in enterprise secure defaults before applying custom rules (default `true`).
     #[serde(default = "default_true")]
@@ -179,6 +249,7 @@ const fn default_true() -> bool {
 
 /// Single `[[taint.rules]]` entry in `caplock.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyTaintRule {
     /// Exact tool/sink pattern or trailing `*` prefix pattern (e.g., `"shell:*"`).
     pub tool_pattern: String,
@@ -203,6 +274,7 @@ pub struct PolicyTaintRule {
 
 /// Single `[[taint.declassifiers]]` entry in `caplock.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyDeclassifier {
     /// Unique declassifier identifier referenced via `X-Caplock-Declassifier`.
     pub id: String,
@@ -236,6 +308,16 @@ pub struct PolicyDeclassifier {
     /// additive in v0.4.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fuel: Option<u64>,
+    /// Optional filesystem path to the compiled zero-import `CAISSON` C7 `.wasm` binary to load
+    /// and execute in-process via `wasmi` (additive in v0.5.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_path: Option<String>,
+    /// Optional filesystem path to the signed `CaissonDeclassifierManifest/v1` JSON file (additive in v0.5.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caisson_manifest_path: Option<String>,
+    /// Optional 64-hex Ed25519 verifying key authenticating `caisson_manifest_path` (additive in v0.5.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caisson_manifest_pubkey: Option<String>,
 }
 
 fn default_zero_hex() -> String {
@@ -256,6 +338,7 @@ const fn default_declassifier_bytes() -> usize {
 
 /// `[cheat]` section of `caplock.toml`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyCheatSection {
     /// Declarative passive `CHeaT` honeytoken canaries (`[[cheat.canaries]]`).
     #[serde(default)]
@@ -264,6 +347,7 @@ pub struct PolicyCheatSection {
 
 /// Single `[[cheat.canaries]]` entry in `caplock.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyCanary {
     /// Human-readable label identifying the canary deployment slot.
     pub label: String,
@@ -294,6 +378,7 @@ const fn default_kill_bits() -> u8 {
 
 /// `[velocity]` section of `caplock.toml` (additive in v0.3.0).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyVelocitySection {
     /// Enables per-agent and per-tenant sliding-window velocity enforcement when `true`.
     #[serde(default)]
@@ -338,6 +423,7 @@ pub struct PolicyVelocitySection {
 
 /// `[gossip]` section of `caplock.toml` for multi-sidecar Epoch-Tree sync (additive in v0.3.0).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyGossipSection {
     /// Enables authenticated `/_caplock/epochs/root` and `/_caplock/epochs/sync` endpoints.
     #[serde(default)]
@@ -397,6 +483,10 @@ pub struct CompiledPolicy {
     pub reload_relying_party_origin: Option<String>,
     /// Optional 32-byte verifying key authenticating reload `IntentSeal/v1` envelopes.
     pub reload_seal_pubkey: Option<[u8; 32]>,
+    /// Optional fail-closed audit receipt persistence toggle (`proxy.fail_closed_on_receipt_error`).
+    pub fail_closed_on_receipt_error: Option<bool>,
+    /// Optional validated `[egress]` DNS-rebinding & Cloud IMDS SSRF defense policy.
+    pub egress_policy: Option<EgressPolicy>,
     /// Optional validated Tiered CAP Lease policy.
     pub lease_policy: Option<CapLeasePolicy>,
     /// Optional validated default spend limit.
@@ -407,6 +497,8 @@ pub struct CompiledPolicy {
     pub upstream_targets: Option<UpstreamTargets>,
     /// Compiled `TaintPdp` ready for wait-free `ArcSwap` publication.
     pub taint_pdp: TaintPdp,
+    /// Eagerly verified & compiled in-process `CAISSON` C7 Wasm declassifiers loaded from `wasm_path`.
+    pub compiled_c7_declassifiers: BTreeMap<String, Arc<CompiledC7Declassifier>>,
     /// Number of custom taint rules declared in the policy file.
     pub custom_rules_count: usize,
     /// Number of custom declassifiers declared in the policy file.
@@ -517,10 +609,25 @@ pub fn compute_policy_digest(raw_toml: &str) -> String {
 /// [`CompiledPolicy`] without mutating any live proxy state.
 ///
 /// # Errors
-/// Returns [`ProxyError::BadRequest`] if the TOML syntax, schema version, URLs, SPIFFE IDs,
-/// taint masks, lease thresholds, spend caps, or canary specs fail validation.
-#[allow(clippy::too_many_lines)]
+/// Returns [`ProxyError::BadRequest`] if the TOML syntax, schema version, unknown fields, URLs,
+/// SPIFFE IDs, taint masks, lease thresholds, spend caps, egress CIDRs, Wasm declassifiers, or
+/// canary specs fail validation.
 pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, ProxyError> {
+    parse_and_compile_policy_toml_with_base_dir(raw_toml, None)
+}
+
+/// Parses and strictly validates a declarative `caplock.toml` policy document, resolving any
+/// relative `[[taint.declassifiers]]` `wasm_path` / `caisson_manifest_path` entries against
+/// `base_dir` (when provided).
+///
+/// # Errors
+/// Returns [`ProxyError::BadRequest`] or [`ProxyError::ManifestDrift`] / [`ProxyError::Crypto`]
+/// if policy compilation or pinned C7 Wasm verification fails.
+#[allow(clippy::too_many_lines)]
+pub fn parse_and_compile_policy_toml_with_base_dir(
+    raw_toml: &str,
+    base_dir: Option<&Path>,
+) -> Result<CompiledPolicy, ProxyError> {
     let doc: PolicyDocument = toml::from_str(raw_toml)
         .map_err(|e| ProxyError::BadRequest(format!("invalid caplock.toml policy syntax: {e}")))?;
 
@@ -665,6 +772,8 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
         });
     }
 
+    let mut compiled_c7_declassifiers: BTreeMap<String, Arc<CompiledC7Declassifier>> =
+        BTreeMap::new();
     for dec in &doc.taint.declassifiers {
         if dec.id.trim().is_empty() {
             return Err(ProxyError::BadRequest(
@@ -673,7 +782,7 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
         }
         let allowed_input_c_mask = parse_taint_c_mask(&dec.allowed_input_c_mask)?;
         let output_c_mask = parse_taint_c_mask(&dec.output_c_mask)?;
-        let wasm_blake3 = match dec.wasm_blake3.as_deref() {
+        let mut wasm_blake3 = match dec.wasm_blake3.as_deref() {
             Some(raw) => Some(normalize_blake3_pin(raw).ok_or_else(|| {
                 ProxyError::BadRequest(format!(
                     "taint.declassifiers `{}` invalid wasm_blake3 `{raw}`: expected 64-lowercase-hex or `blake3:<64-lowercase-hex>`",
@@ -682,7 +791,7 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
             })?),
             None => None,
         };
-        let caisson_manifest_digest = match dec.caisson_manifest_digest.as_deref() {
+        let mut caisson_manifest_digest = match dec.caisson_manifest_digest.as_deref() {
             Some(raw) => Some(normalize_blake3_pin(raw).ok_or_else(|| {
                 ProxyError::BadRequest(format!(
                     "taint.declassifiers `{}` invalid caisson_manifest_digest `{raw}`: expected 64-lowercase-hex or `blake3:<64-lowercase-hex>`",
@@ -697,6 +806,84 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
                 dec.id
             )));
         }
+
+        // Optional CAISSON C7 signed manifest verification & in-process Wasm loading:
+        let mut manifest_max_mem = CAISSON_MAX_DECLASSIFIER_MEMORY_BYTES;
+        let mut effective_max_fuel = dec.max_fuel.unwrap_or(CAISSON_MAX_DECLASSIFIER_FUEL);
+        if let Some(ref m_path_str) = dec.caisson_manifest_path {
+            let pk_hex = dec.caisson_manifest_pubkey.as_deref().ok_or_else(|| {
+                ProxyError::BadRequest(format!(
+                    "taint.declassifiers `{}` sets caisson_manifest_path without caisson_manifest_pubkey",
+                    dec.id
+                ))
+            })?;
+            let pk = decode_hex_32("taint.declassifiers.caisson_manifest_pubkey", pk_hex)?;
+            let m_bytes = read_bounded_policy_asset(base_dir, m_path_str, 256 * 1024, "manifest")?;
+            let manifest: CaissonDeclassifierManifestV1 = serde_json::from_slice(&m_bytes)
+                .map_err(|e| {
+                    ProxyError::BadRequest(format!(
+                        "invalid CaissonDeclassifierManifestV1 JSON in `{m_path_str}`: {e}"
+                    ))
+                })?;
+            let verified = verify_caisson_declassifier_manifest(&manifest, &pk)?;
+            if verified.manifest.declassifier_id != dec.id {
+                return Err(ProxyError::BadRequest(format!(
+                    "manifest declassifier_id `{}` does not match policy id `{}`",
+                    verified.manifest.declassifier_id, dec.id
+                )));
+            }
+            if let Some(ref pinned_wasm) = wasm_blake3 {
+                if pinned_wasm != &verified.manifest.wasm_blake3 {
+                    return Err(ProxyError::ManifestDrift {
+                        server_uri: verified.manifest.pin_uri.clone(),
+                        expected: verified.manifest.wasm_blake3.clone(),
+                        observed: pinned_wasm.clone(),
+                    });
+                }
+            } else {
+                wasm_blake3 = Some(verified.manifest.wasm_blake3.clone());
+            }
+            if let Some(ref pinned_md) = caisson_manifest_digest {
+                if pinned_md != &verified.manifest_digest {
+                    return Err(ProxyError::ManifestDrift {
+                        server_uri: verified.manifest.pin_uri.clone(),
+                        expected: verified.manifest_digest.clone(),
+                        observed: pinned_md.clone(),
+                    });
+                }
+            } else {
+                caisson_manifest_digest = Some(verified.manifest_digest.clone());
+            }
+            manifest_max_mem = verified.manifest.max_memory_bytes;
+            effective_max_fuel = effective_max_fuel.min(verified.manifest.max_fuel);
+        } else if dec.caisson_manifest_pubkey.is_some() {
+            return Err(ProxyError::BadRequest(format!(
+                "taint.declassifiers `{}` sets caisson_manifest_pubkey without caisson_manifest_path",
+                dec.id
+            )));
+        }
+
+        if let Some(ref w_path_str) = dec.wasm_path {
+            let wasm_bytes = read_bounded_policy_asset(
+                base_dir,
+                w_path_str,
+                CAISSON_MAX_DECLASSIFIER_WASM_BYTES,
+                "C7 wasm binary",
+            )?;
+            let compiled_wasm = CompiledC7Declassifier::compile(
+                dec.id.clone(),
+                &wasm_bytes,
+                wasm_blake3.as_deref(),
+                dec.max_output_bytes,
+                manifest_max_mem,
+                effective_max_fuel,
+            )?;
+            if wasm_blake3.is_none() {
+                wasm_blake3 = Some(compiled_wasm.wasm_blake3().to_string());
+            }
+            compiled_c7_declassifiers.insert(dec.id.clone(), Arc::new(compiled_wasm));
+        }
+
         let rule = DeclassifierRule {
             id: dec.id.clone(),
             allowed_input_c_mask,
@@ -747,6 +934,11 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
         });
     }
 
+    let egress_policy = match doc.egress {
+        Some(ref eg) => Some(compile_egress_section(eg)?),
+        None => None,
+    };
+
     let velocity_policy = match doc.velocity {
         Some(ref v) => Some(compile_velocity_section(v)?),
         None => None,
@@ -767,16 +959,139 @@ pub fn parse_and_compile_policy_toml(raw_toml: &str) -> Result<CompiledPolicy, P
         require_signed_reload: doc.proxy.require_signed_reload,
         reload_relying_party_origin: doc.proxy.reload_relying_party_origin,
         reload_seal_pubkey,
+        fail_closed_on_receipt_error: doc.proxy.fail_closed_on_receipt_error,
+        egress_policy,
         lease_policy,
         spend_limit,
         model_pricing,
         upstream_targets,
         taint_pdp: pdp,
+        compiled_c7_declassifiers,
         custom_rules_count: doc.taint.rules.len(),
         custom_declassifiers_count: doc.taint.declassifiers.len(),
         canaries,
         velocity_policy,
         gossip_policy,
+    })
+}
+
+fn read_bounded_policy_asset(
+    base_dir: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, ProxyError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ProxyError::BadRequest(format!(
+            "invalid {label} path `{raw_path}`"
+        )));
+    }
+    let candidate = Path::new(trimmed);
+    let resolved = if candidate.is_relative() {
+        match base_dir {
+            Some(dir) => dir.join(candidate),
+            None => candidate.to_path_buf(),
+        }
+    } else {
+        candidate.to_path_buf()
+    };
+    let lstat = std::fs::symlink_metadata(&resolved).map_err(|e| {
+        ProxyError::BadRequest(format!(
+            "failed inspecting {label} `{}`: {e}",
+            resolved.display()
+        ))
+    })?;
+    if !lstat.file_type().is_file() {
+        return Err(ProxyError::BadRequest(format!(
+            "{label} `{}` must be a regular file (symlinks/directories rejected)",
+            resolved.display()
+        )));
+    }
+    if usize::try_from(lstat.len()).unwrap_or(usize::MAX) > max_bytes {
+        return Err(ProxyError::BadRequest(format!(
+            "{label} `{}` exceeds {max_bytes}-byte limit",
+            resolved.display()
+        )));
+    }
+    let data = std::fs::read(&resolved).map_err(|e| {
+        ProxyError::BadRequest(format!(
+            "failed reading {label} `{}`: {e}",
+            resolved.display()
+        ))
+    })?;
+    if data.len() > max_bytes {
+        return Err(ProxyError::BadRequest(format!(
+            "{label} `{}` exceeded {max_bytes}-byte limit during read",
+            resolved.display()
+        )));
+    }
+    Ok(data)
+}
+
+fn compile_egress_section(eg: &PolicyEgressSection) -> Result<EgressPolicy, ProxyError> {
+    let (block_imds_ipv4, extra_imds_ipv4_cidrs) = match &eg.block_imds_ipv4 {
+        PolicyImdsBlockSpec::Enabled(flag) => (*flag, Vec::new()),
+        PolicyImdsBlockSpec::Cidrs(list) => {
+            let mut cidrs = Vec::with_capacity(list.len());
+            for item in list {
+                cidrs.push(Ipv4Cidr::parse(item)?);
+            }
+            (true, cidrs)
+        }
+    };
+    let (block_imds_ipv6, extra_imds_ipv6_cidrs) = match &eg.block_imds_ipv6 {
+        PolicyImdsBlockSpec::Enabled(flag) => (*flag, Vec::new()),
+        PolicyImdsBlockSpec::Cidrs(list) => {
+            let mut cidrs = Vec::with_capacity(list.len());
+            for item in list {
+                cidrs.push(Ipv6Cidr::parse(item)?);
+            }
+            (true, cidrs)
+        }
+    };
+
+    let mut allow_domains = Vec::with_capacity(eg.allow_domains.len());
+    let temp_policy = EgressPolicy {
+        mode: eg.mode,
+        explicit_egress_section: true,
+        block_imds_ipv4,
+        extra_imds_ipv4_cidrs: extra_imds_ipv4_cidrs.clone(),
+        block_imds_ipv6,
+        extra_imds_ipv6_cidrs: extra_imds_ipv6_cidrs.clone(),
+        block_private_rfc1918_from_agents: eg.block_private_rfc1918_from_agents,
+        allow_domains: Vec::new(),
+    };
+    for domain in &eg.allow_domains {
+        let trimmed = domain.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            || trimmed.contains('/')
+            || trimmed.contains('@')
+        {
+            return Err(ProxyError::BadRequest(format!(
+                "invalid host/domain `{domain}` in `egress.allow_domains`"
+            )));
+        }
+        if is_cloud_imds_host(trimmed, &temp_policy) {
+            return Err(ProxyError::BadRequest(format!(
+                "Cloud IMDS host `{domain}` is forbidden in `egress.allow_domains`"
+            )));
+        }
+        allow_domains.push(trimmed.to_string());
+    }
+
+    Ok(EgressPolicy {
+        mode: eg.mode,
+        explicit_egress_section: true,
+        block_imds_ipv4,
+        extra_imds_ipv4_cidrs,
+        block_imds_ipv6,
+        extra_imds_ipv6_cidrs,
+        block_private_rfc1918_from_agents: eg.block_private_rfc1918_from_agents,
+        allow_domains,
     })
 }
 
@@ -994,9 +1309,14 @@ fn validate_policy_url(field: &str, raw: &str) -> Result<(), ProxyError> {
             "URL in `{field}` must not contain embedded credentials"
         )));
     }
-    if parsed.host_str().is_none_or(str::is_empty) {
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         return Err(ProxyError::BadRequest(format!(
             "URL in `{field}` is missing host"
+        )));
+    };
+    if is_cloud_imds_host(host, &EgressPolicy::default()) {
+        return Err(ProxyError::BadRequest(format!(
+            "URL in `{field}` targets forbidden Cloud IMDS / link-local metadata address `{host}`"
         )));
     }
     Ok(())

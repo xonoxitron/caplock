@@ -3,12 +3,9 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines)]
 
-#[cfg(unix)]
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::PathBuf;
-use std::process::Command;
-#[cfg(unix)]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -45,11 +42,12 @@ fn cli_demo_end_to_end_text_and_json() {
         String::from_utf8_lossy(&text_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&text_out.stdout);
-    assert!(stdout.contains("ALL 7/7 LIVE CAPLOCK DEFENSES PROVED"));
+    assert!(stdout.contains("ALL 9/9 LIVE CAPLOCK DEFENSES PROVED"));
     assert!(stdout.contains("MANIFEST_DRIFT"));
     assert!(stdout.contains("TAINT_VIOLATION"));
     assert!(stdout.contains("SPEND_CAP_EXCEEDED"));
     assert!(stdout.contains("REVOKED_EPOCH"));
+    assert!(stdout.contains("SSRF_BLOCKED"));
 
     // 2. Machine-readable --json demo
     let json_out = run_caplock(&["demo", "--json"]);
@@ -62,6 +60,13 @@ fn cli_demo_end_to_end_text_and_json() {
     let parsed: Value =
         serde_json::from_slice(&json_out.stdout).expect("demo --json must output valid JSON");
     assert_eq!(parsed["all_defenses_passed"], Value::Bool(true));
+    assert!(
+        parsed["total_elapsed_ms"]
+            .as_f64()
+            .expect("total_elapsed_ms")
+            < 5_000.0,
+        "demo should finish rapidly (target <1s in release)"
+    );
     assert_eq!(
         parsed["defense_1_frost_seal"]["host_tpm_spoof_rejected"],
         true
@@ -104,6 +109,42 @@ fn cli_demo_end_to_end_text_and_json() {
     assert_eq!(
         parsed["defense_7_live_kill_signal"]["sibling_after_kill_status"],
         200
+    );
+    assert_eq!(
+        parsed["defense_8_wasmi_c7_declassifier"]["spoofed_header_bypass_status"],
+        403
+    );
+    assert_eq!(
+        parsed["defense_8_wasmi_c7_declassifier"]["spoofed_header_bypass_error"],
+        "MANIFEST_DRIFT"
+    );
+    assert_eq!(
+        parsed["defense_8_wasmi_c7_declassifier"]["malicious_payload_wasm_status"],
+        403
+    );
+    assert_eq!(
+        parsed["defense_8_wasmi_c7_declassifier"]["verified_wasm_ok_status"],
+        200
+    );
+    assert_eq!(
+        parsed["defense_8_wasmi_c7_declassifier"]["upstream_received_canonical_jcs"],
+        r#"{"category":"billing_inquiry"}"#
+    );
+    assert_eq!(
+        parsed["defense_9_ssrf_imds_defense"]["imds_ipv4_status"],
+        403
+    );
+    assert_eq!(
+        parsed["defense_9_ssrf_imds_defense"]["imds_ipv4_error"],
+        "SSRF_BLOCKED"
+    );
+    assert_eq!(
+        parsed["defense_9_ssrf_imds_defense"]["imds_ipv6_status"],
+        403
+    );
+    assert_eq!(
+        parsed["defense_9_ssrf_imds_defense"]["imds_ipv6_error"],
+        "SSRF_BLOCKED"
     );
 }
 
@@ -2247,4 +2288,435 @@ max_fuel = 50000
         ],
         "--bundle without --bundle-pubkey",
     );
+}
+
+#[test]
+fn cli_init_all_four_presets_and_strict_deny_unknown_fields() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Every starter preset generates a valid, self-verified caplock.toml!
+    for preset in ["ai-agent", "mcp-host", "k8s-egress", "zero-trust-dev"] {
+        let out_path = tmp.path().join(format!("{preset}.toml"));
+        let init_out = run_caplock(&[
+            "init",
+            "--preset",
+            preset,
+            "--out",
+            out_path.to_str().expect("utf8"),
+            "--json",
+        ]);
+        assert!(
+            init_out.status.success(),
+            "caplock init --preset {preset} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&init_out.stdout),
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+        let ij: Value = serde_json::from_slice(&init_out.stdout).expect("init json");
+        assert_eq!(ij["preset"], preset);
+        assert!(out_path.exists());
+
+        // Generated file MUST validate cleanly with `caplock policy validate`
+        let val_out = run_caplock(&[
+            "policy",
+            "validate",
+            out_path.to_str().expect("utf8"),
+            "--json",
+        ]);
+        assert!(
+            val_out.status.success(),
+            "policy validate failed for preset {preset}: {}",
+            String::from_utf8_lossy(&val_out.stdout)
+        );
+        let vj: Value = serde_json::from_slice(&val_out.stdout).expect("validate json");
+        assert_eq!(vj["valid"], true);
+    }
+
+    // 2. Refuses to overwrite existing file without --force
+    let existing = tmp.path().join("ai-agent.toml");
+    let no_force = assert_json_failure(
+        &[
+            "init",
+            "--preset",
+            "ai-agent",
+            "--out",
+            existing.to_str().expect("utf8"),
+            "--json",
+        ],
+        "init without --force on existing file",
+    );
+    assert!(no_force["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("refusing to overwrite"));
+
+    // 3. Strict #[serde(deny_unknown_fields)] rejects misspelled keys fail-closed!
+    let typo_policy = tmp.path().join("typo_policy.toml");
+    std::fs::write(
+        &typo_policy,
+        r#"
+schema = "caplock.policy/v1"
+
+[proxy]
+mode = "enforce"
+fail_clsoed_on_receipt_error = true
+"#,
+    )
+    .expect("write typo policy");
+    let typo_err = assert_json_failure(
+        &[
+            "policy",
+            "validate",
+            typo_policy.to_str().expect("utf8"),
+            "--json",
+        ],
+        "deny_unknown_fields typo in [proxy]",
+    );
+    assert!(typo_err["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("unknown field"));
+}
+
+#[test]
+fn cli_report_html_and_receipt_verify_html_out_zero_js() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seed = [0x55_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let (ndjson, _) = generate_chained_receipt_log(seed, 4);
+    let log_path = tmp.path().join("receipts.ndjson");
+    std::fs::write(&log_path, &ndjson).expect("write receipts");
+
+    // 1. `caplock report --html` combining policy + receipt ledger + MCP audit
+    let report_html_path = tmp.path().join("caplock-report.html");
+    let rep_out = run_caplock(&[
+        "report",
+        "--html",
+        "--policy",
+        "examples/caplock.toml",
+        "--receipts",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--mcp-config",
+        "examples/vulnerable_mcp_config.json",
+        "--out",
+        report_html_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(
+        rep_out.status.success(),
+        "caplock report --html failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep_out.stdout),
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    let rj: Value = serde_json::from_slice(&rep_out.stdout).expect("report json");
+    assert_eq!(rj["zero_js"], true);
+    assert_eq!(rj["receipts_verified"], true);
+
+    let html = std::fs::read_to_string(&report_html_path).expect("read report.html");
+    assert!(html.contains("script-src 'none'"));
+    assert!(html.contains("<svg "));
+    assert!(html.contains("caplock-theme-toggle"));
+    let lower = html.to_ascii_lowercase();
+    assert!(!lower.contains("<script"), "HTML report must be zero-JS");
+    assert!(!lower.contains("javascript:"));
+
+    // 2. `caplock receipt verify --html-out` emits zero-JS ledger report directly!
+    let ledger_html_path = tmp.path().join("ledger.html");
+    let ver_out = run_caplock(&[
+        "receipt",
+        "verify",
+        log_path.to_str().expect("utf8"),
+        "--pubkey",
+        &pk_hex,
+        "--html-out",
+        ledger_html_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(
+        ver_out.status.success(),
+        "receipt verify --html-out failed: stdout={}",
+        String::from_utf8_lossy(&ver_out.stdout)
+    );
+    let ledger_html = std::fs::read_to_string(&ledger_html_path).expect("read ledger.html");
+    assert!(ledger_html.contains("script-src 'none'"));
+    assert!(ledger_html.contains("<svg "));
+    assert!(!ledger_html.to_ascii_lowercase().contains("<script"));
+}
+
+#[test]
+fn cli_mcp_stdio_server_live_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seed = [0x55_u8; 32];
+    let pk_hex = hex::encode(ed25519_verifying_key_from_seed(&seed));
+    let (ndjson, _) = generate_chained_receipt_log(seed, 3);
+    let receipts_path = tmp.path().join("receipts.ndjson");
+    std::fs::write(&receipts_path, &ndjson).expect("write receipts");
+
+    // Copy golden policy and vulnerable MCP config inside the confined workspace
+    let policy_dest = tmp.path().join("caplock.toml");
+    std::fs::copy(repo_root().join("examples/caplock.toml"), &policy_dest).expect("copy policy");
+    let mcp_cfg_dest = tmp.path().join("vulnerable_mcp.json");
+    std::fs::copy(
+        repo_root().join("examples/vulnerable_mcp_config.json"),
+        &mcp_cfg_dest,
+    )
+    .expect("copy mcp cfg");
+
+    // Mint a real CapToken for `inspect_biscuit`
+    let token_path = tmp.path().join("hop0.tok");
+    let root_seed_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    let root_pk_hex = hex::encode(ed25519_verifying_key_from_seed(&[0x11; 32]));
+    let mint = run_caplock(&[
+        "token",
+        "mint",
+        "--root-key",
+        root_seed_hex,
+        "--agent-checksum",
+        "blake3:9ced235689a6ca753f0e85bf45103e244bdd2080ad6537e987bfa200713916fe",
+        "--allowed-tool",
+        "mcp://github-readonly/issues:read",
+        "--max-spend-usd",
+        "10.0",
+        "--out",
+        token_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(mint.status.success());
+    let raw_token = std::fs::read_to_string(&token_path)
+        .expect("read token")
+        .trim()
+        .to_string();
+
+    let mut child = Command::new(caplock_bin())
+        .args(["mcp", "--workspace", tmp.path().to_str().expect("utf8")])
+        .current_dir(repo_root())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn caplock mcp");
+
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let stdout = child.stdout.take().expect("mcp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let send_recv = |stdin: &mut std::process::ChildStdin,
+                     reader: &mut BufReader<std::process::ChildStdout>,
+                     req: Value|
+     -> Value {
+        let mut line = serde_json::to_string(&req).expect("serialize req");
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).expect("write mcp req");
+        stdin.flush().expect("flush mcp req");
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).expect("read mcp resp");
+        serde_json::from_str(resp_line.trim()).expect("parse mcp json-rpc resp")
+    };
+
+    // 1. initialize
+    let init = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "e2e", "version": "1.0" } }
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(init["result"]["serverInfo"]["name"], "caplock");
+
+    // notifications/initialized (no response emitted)
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .expect("write initialized notif");
+    stdin.flush().expect("flush");
+
+    // 2. tools/list -> all 6 required tools
+    let tools = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    );
+    let tool_names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "validate_policy",
+        "simulate_request",
+        "audit_mcp_config",
+        "inspect_biscuit",
+        "verify_receipt_chain",
+        "init_policy",
+    ] {
+        assert!(
+            tool_names.contains(&expected),
+            "missing MCP tool `{expected}` in {tool_names:?}"
+        );
+    }
+
+    // 3. resources/list & resources/read
+    let res_list = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {} }),
+    );
+    assert!(
+        res_list["result"]["resources"]
+            .as_array()
+            .expect("resources")
+            .len()
+            >= 6
+    );
+    let res_read = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "caplock://protocol/summary" }
+        }),
+    );
+    assert!(res_read["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("in_process_wasmi_c7"));
+
+    // 4. validate_policy (valid + path traversal blocked!)
+    let vp = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "validate_policy", "arguments": { "path": "caplock.toml" } }
+        }),
+    );
+    assert_eq!(vp["result"]["isError"], false);
+    assert_eq!(vp["result"]["structuredContent"]["valid"], true);
+
+    let traversal = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "validate_policy", "arguments": { "path": "../../Cargo.toml" } }
+        }),
+    );
+    assert_eq!(
+        traversal["result"]["isError"], true,
+        "workspace escape MUST be blocked"
+    );
+
+    // 5. simulate_request (IMDS SSRF denied!)
+    let sim = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "simulate_request",
+                "arguments": {
+                    "path": "caplock.toml",
+                    "tool_name": "http:get",
+                    "target_uri": "http://169.254.169.254/latest/meta-data/"
+                }
+            }
+        }),
+    );
+    assert_eq!(sim["result"]["isError"], false);
+    assert_eq!(sim["result"]["structuredContent"]["decision"], "DENY");
+    assert_eq!(
+        sim["result"]["structuredContent"]["reason_code"],
+        "SSRF_BLOCKED"
+    );
+
+    // 6. audit_mcp_config
+    let audit = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "audit_mcp_config", "arguments": { "path": "vulnerable_mcp.json" } }
+        }),
+    );
+    assert_eq!(audit["result"]["isError"], false);
+    assert_eq!(audit["result"]["structuredContent"]["risk_score"], 100);
+
+    // 7. inspect_biscuit
+    let insp = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_biscuit",
+                "arguments": {
+                    "token": raw_token,
+                    "root_pubkey": root_pk_hex,
+                    "tool": "mcp://github-readonly/issues:read"
+                }
+            }
+        }),
+    );
+    assert_eq!(insp["result"]["isError"], false);
+    assert_eq!(
+        insp["result"]["structuredContent"]["signature_verified"],
+        true
+    );
+    assert_eq!(insp["result"]["structuredContent"]["authorized"], true);
+
+    // 8. verify_receipt_chain
+    let rcpt = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_receipt_chain",
+                "arguments": { "path": "receipts.ndjson", "pubkey": pk_hex }
+            }
+        }),
+    );
+    assert_eq!(rcpt["result"]["isError"], false);
+    assert_eq!(rcpt["result"]["structuredContent"]["valid"], true);
+    assert_eq!(rcpt["result"]["structuredContent"]["total_records"], 3);
+
+    // 9. init_policy
+    let ip = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "init_policy", "arguments": { "preset": "k8s-egress" } }
+        }),
+    );
+    assert_eq!(ip["result"]["isError"], false);
+    assert_eq!(ip["result"]["structuredContent"]["preset"], "k8s-egress");
+
+    drop(stdin);
+    let status = child.wait().expect("wait caplock mcp");
+    assert!(status.success(), "caplock mcp exited cleanly on stdin EOF");
 }

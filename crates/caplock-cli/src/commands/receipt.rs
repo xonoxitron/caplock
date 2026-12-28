@@ -1,4 +1,4 @@
-//! `caplock receipt verify` — Offline `O(N)` batch-verified Ed25519 & BLAKE3 forensic
+//! `caplock receipt verify` - Offline `O(N)` batch-verified Ed25519 & BLAKE3 forensic
 //! audit-ledger verifier for tamper-evident hash-chained `ActionReceipt/v1` NDJSON logs.
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -7,6 +7,7 @@ use caplock_proxy::{
 };
 
 use crate::cli::{ReceiptCommand, ReceiptVerifyArgs};
+use crate::commands::report::{load_receipts_for_report, render_zero_js_html_report, ReportBundle};
 use crate::crypto::load_pubkey_32;
 use crate::theme::{AlreadyReportedError, Theme};
 
@@ -21,6 +22,7 @@ pub fn run(action: ReceiptCommand, theme: Theme) -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_verify(args: ReceiptVerifyArgs, theme: Theme) -> Result<()> {
     let pubkey = load_pubkey_32(&args.pubkey).context("invalid --pubkey")?;
     let meta = std::fs::metadata(&args.path)
@@ -45,6 +47,25 @@ fn run_verify(args: ReceiptVerifyArgs, theme: Theme) -> Result<()> {
             args.path.display()
         )
     })?;
+
+    if let Some(ref html_path) = args.html_out {
+        let sampled = load_receipts_for_report(&args.path, 250).unwrap_or_default();
+        let bundle = ReportBundle {
+            title: format!("CAPLOCK Receipt Audit Ledger: {}", args.path.display()),
+            receipt_log_path: Some(args.path.display().to_string()),
+            receipt_chain: Some(report.clone()),
+            receipts: sampled,
+            ..ReportBundle::default()
+        };
+        let html = render_zero_js_html_report(&bundle);
+        if let Some(parent) = html_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(html_path, html)
+            .with_context(|| format!("failed writing HTML report `{}`", html_path.display()))?;
+    }
 
     if report.valid {
         if theme.json {

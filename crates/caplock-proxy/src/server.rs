@@ -42,6 +42,7 @@ use caplock_token::{
     EbdpPermit, SpiffeId, TokenError, CAISSON_DECLASSIFIER_URI_PREFIX,
 };
 use http_body_util::{BodyExt as _, Full};
+use hyper_util::rt::TokioIo;
 use intentseal_verify::canonicalize_jcs_value;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -64,10 +65,10 @@ use crate::headers::{
     extract_single_baggage_lineage_member, merge_w3c_baggage, scrub_secret_bytes, scrub_secret_str,
     validate_incoming_headers, H_AGENT_CHECKSUM, H_ARG_TAINT_I, H_AUTHORIZATION, H_BAGGAGE,
     H_CAPTOKEN, H_CONTENT_LENGTH, H_CONTENT_TYPE, H_CONTEXT_CLASS, H_DECLASSIFIER,
-    H_DECLASSIFIER_DIGEST, H_EBDP, H_EPOCH_PREFIX, H_ESTIMATED_COST, H_LINEAGE, H_MANIFEST_DIGEST,
-    H_MCP_SERVER, H_MCP_SESSION_ID, H_RECEIPT_REF, H_RETRY_AFTER, H_SPEND_MICROUSD, H_SPIFFE_ID,
-    H_TAINT_C, H_TAINT_I, H_TARGET_URI, H_TOOL, H_TRACEPARENT, H_TRACESTATE, H_TRACE_ID,
-    H_UPSTREAM,
+    H_DECLASSIFIER_DIGEST, H_DECLASSIFIER_VERIFIED, H_EBDP, H_EPOCH_PREFIX, H_ESTIMATED_COST,
+    H_LINEAGE, H_MANIFEST_DIGEST, H_MCP_SERVER, H_MCP_SESSION_ID, H_RECEIPT_REF, H_RETRY_AFTER,
+    H_SPEND_MICROUSD, H_SPIFFE_ID, H_TAINT_C, H_TAINT_I, H_TARGET_URI, H_TOOL, H_TRACEPARENT,
+    H_TRACESTATE, H_TRACE_ID, H_UPSTREAM,
 };
 use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::policy::PolicyReloadRequest;
@@ -75,6 +76,7 @@ use crate::receipts::{
     ActionReceiptV1, ReceiptDecision, SignedActionReceipt, ACTION_RECEIPT_SCHEMA_V1,
     OCSF_CLASS_API_ACTIVITY, OCSF_CLASS_AUTHENTICATION, OCSF_VERSION,
 };
+use crate::ssrf::{is_cloud_imds_host, PinnedOutboundTarget};
 use crate::state::{ProxyMode, ProxyState, ShadowFinding, ShadowFindingKind};
 use crate::stream::{
     extract_mcp_tools_list_from_sse, is_event_stream, is_http_event_stream,
@@ -86,6 +88,7 @@ use crate::uds::{
     emit_containment_trigger, emit_signed_containment_trigger, spawn_kill_signal_listener,
     UdsControlHandle,
 };
+use crate::wasm_declassifier::C7TransduceOutcome;
 
 /// HTTP header carrying the unpadded base64url-encoded `CapToken`.
 pub const HEADER_CAPTOKEN: &str = "X-Caplock-Token";
@@ -113,6 +116,8 @@ pub const HEADER_CONTEXT_CLASS: &str = "X-Caplock-Context-Class";
 pub const HEADER_DECLASSIFIER: &str = "X-Caplock-Declassifier";
 /// HTTP header declaring the observed `CAISSON` C7 WASI declassifier `.wasm` BLAKE3 digest.
 pub const HEADER_DECLASSIFIER_DIGEST: &str = "X-Caplock-Declassifier-Digest";
+/// Proxy-authenticated header stamped ONLY after real in-process `wasmi` C7 Wasm execution.
+pub const HEADER_DECLASSIFIER_VERIFIED: &str = "X-Caplock-Declassifier-Verified";
 /// HTTP header optionally specifying a descendant 16-hex `epoch_prefix`.
 pub const HEADER_EPOCH_PREFIX: &str = "X-Caplock-Epoch-Prefix";
 /// HTTP header specifying the target URL in transparent forward-proxy mode.
@@ -354,6 +359,10 @@ async fn handle_status(State(state): State<Arc<ProxyState>>) -> impl IntoRespons
             "policy": lease.policy,
         },
         "receipts_recorded": state.receipt_logger.len(),
+        "receipt_write_errors": state.receipt_logger.write_error_count(),
+        "fail_closed_on_receipt_error": state.receipt_logger.is_fail_closed_on_write_error(),
+        "c7_wasm_declassifiers_loaded": state.c7_declassifiers.load().len(),
+        "egress_mode": state.ssrf_guard.policy().mode.as_str(),
         "shadow_findings": state.shadow_findings().len(),
         "total_spend_microusd": state.spend_ledger.total_spend_microusd(),
         "canaries_armed": state.cheat_tripwire.canary_count(),
@@ -363,6 +372,9 @@ async fn handle_status(State(state): State<Arc<ProxyState>>) -> impl IntoRespons
 }
 
 async fn handle_metrics(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
+    state
+        .metrics
+        .set_receipt_write_errors_total(state.receipt_logger.write_error_count());
     let body = state.metrics.render_prometheus(
         state.spend_ledger.total_spend_microusd(),
         state.epoch_tree.revoked_prefix_count(),
@@ -772,7 +784,7 @@ async fn process_mcp_sse_get(
             .encode_hex_stack(&state.config.lineage_session_key);
     let lineage_hex = (epoch_prefix != 0).then(|| lineage_hex_stack.as_str().to_string());
 
-    let receipt_ref = enqueue_allow_receipt(
+    let receipt_ref = match enqueue_allow_receipt(
         &state,
         &AllowReceiptInput {
             route_kind: "mcp",
@@ -792,7 +804,34 @@ async fn process_mcp_sse_get(
             reason_code: "ALLOW",
         },
         started,
-    );
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            return build_error_response(&err, None, Some(&trace_ctx));
+        }
+    };
+
+    let pinned_target = match resolve_outbound_ssrf(
+        &state,
+        &upstream_url,
+        true,
+        false,
+        "mcp",
+        "GET",
+        &mcp_server_uri,
+        &trace_ctx,
+        started,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Some(ref p) = pinned_target {
+        if !p.is_ip_literal {
+            state.ssrf_guard.push_reqwest_pin(&p.host, p.addrs.clone());
+        }
+    }
 
     let mut req_builder = state
         .http_client
@@ -1111,6 +1150,23 @@ async fn handle_mcp_tools_list(
         }
     };
 
+    let pinned_target = match resolve_outbound_ssrf(
+        &state,
+        upstream_url,
+        true,
+        false,
+        "mcp",
+        "POST",
+        mcp_server_uri,
+        &trace_ctx,
+        started,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
     // Fail-closed: buffer tools/list up to MAX_BODY_BYTES even when SSE-encoded so
     // McpManifestPinRegistry verifies the BLAKE3 manifest BEFORE releasing bytes to the agent!
     let (status, is_sse, content_type, resp_session_id, resp_bytes) = if upstream_url
@@ -1151,26 +1207,13 @@ async fn handle_mcp_tools_list(
         };
         stamp_hyper_lineage_headers(hyper_req.headers_mut(), &headers, None, None, &trace_ctx);
 
-        let hyper_resp = match tokio::time::timeout(
-            HYPER_UPSTREAM_TIMEOUT,
-            state.hyper_http_client.request(hyper_req),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
+        let hyper_resp = match send_http_request(&state, hyper_req, pinned_target.as_ref()).await {
+            Ok(r) => r,
+            Err(err) => {
                 return deny_response(
                     &state,
                     &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
-                    &ProxyError::UpstreamFailure(e.to_string()),
-                    started,
-                );
-            }
-            Err(_) => {
-                return deny_response(
-                    &state,
-                    &DenyContext::minimal("mcp", "POST", mcp_server_uri, trace_ctx),
-                    &ProxyError::UpstreamFailure("upstream MCP tools/list timed out".to_string()),
+                    &err,
                     started,
                 );
             }
@@ -1209,6 +1252,11 @@ async fn handle_mcp_tools_list(
         };
         (status, is_sse, content_type, resp_session_id, resp_bytes)
     } else {
+        if let Some(ref p) = pinned_target {
+            if !p.is_ip_literal {
+                state.ssrf_guard.push_reqwest_pin(&p.host, p.addrs.clone());
+            }
+        }
         let mut req_builder = state
             .http_client
             .post(upstream_url)
@@ -1395,7 +1443,7 @@ async fn handle_mcp_tools_list(
         );
     }
 
-    let receipt_ref = enqueue_allow_receipt(
+    let receipt_ref = match enqueue_allow_receipt(
         &state,
         &AllowReceiptInput {
             route_kind: "mcp",
@@ -1415,7 +1463,12 @@ async fn handle_mcp_tools_list(
             reason_code: "ALLOW",
         },
         started,
-    );
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            return build_error_response(&err, None, Some(&trace_ctx));
+        }
+    };
 
     // When the upstream encoded `tools/list` as SSE, emit ONLY the single verified canonical
     // SSE event so zero unverified framing/comments/bytes can slip past `McpManifestPinRegistry`.
@@ -1572,7 +1625,36 @@ async fn handle_mcp_tools_call(
         Err(resp) => return resp,
     };
 
-    let canonical_body = match canonicalize_jcs_value(rpc_json) {
+    // If a verified CAISSON C7 Wasm declassifier executed, replace untrusted tool arguments
+    // with the canonical RFC 8785 JCS output so ZERO raw attacker bytes ever cross upstream!
+    let effective_rpc_json;
+    let rpc_to_forward: &Value = if let Some(ref clean_jcs) = enforced.declassified_body {
+        let parsed_clean: Value = match serde_json::from_slice(clean_jcs) {
+            Ok(v) => v,
+            Err(e) => {
+                return deny_response(
+                    &state,
+                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
+                    &ProxyError::TaintViolation(format!("invalid C7 declassified JSON: {e}")),
+                    started,
+                );
+            }
+        };
+        let mut cloned = rpc_json.clone();
+        if rpc_method == "tools/call" {
+            if let Some(params_obj) = cloned.get_mut("params").and_then(Value::as_object_mut) {
+                params_obj.insert("arguments".to_string(), parsed_clean);
+            }
+        } else if let Some(root_obj) = cloned.as_object_mut() {
+            root_obj.insert("params".to_string(), parsed_clean);
+        }
+        effective_rpc_json = cloned;
+        &effective_rpc_json
+    } else {
+        rpc_json
+    };
+
+    let canonical_body = match canonicalize_jcs_value(rpc_to_forward) {
         Ok(s) => s,
         Err(e) => {
             return deny_response(
@@ -1582,6 +1664,23 @@ async fn handle_mcp_tools_call(
                 started,
             );
         }
+    };
+
+    let pinned_target = match resolve_outbound_ssrf(
+        &state,
+        upstream_url,
+        true,
+        false,
+        "mcp",
+        "POST",
+        &target_uri,
+        &trace_ctx,
+        started,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let (status, resp_session_id, content_type, resp_bytes) = if upstream_url.starts_with("http://")
@@ -1627,27 +1726,19 @@ async fn handle_mcp_tools_call(
             enforced.receipt_ref.as_deref(),
             &trace_ctx,
         );
-
-        let hyper_resp = match tokio::time::timeout(
-            HYPER_UPSTREAM_TIMEOUT,
-            state.hyper_http_client.request(hyper_req),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                return deny_response(
-                    &state,
-                    &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
-                    &ProxyError::UpstreamFailure(e.to_string()),
-                    started,
-                );
+        if let Some(ref verified_digest) = enforced.declassifier_verified_digest {
+            if let Ok(hv) = HeaderValue::from_str(verified_digest) {
+                hyper_req.headers_mut().insert(H_DECLASSIFIER_VERIFIED, hv);
             }
-            Err(_) => {
+        }
+
+        let hyper_resp = match send_http_request(&state, hyper_req, pinned_target.as_ref()).await {
+            Ok(r) => r,
+            Err(err) => {
                 return deny_response(
                     &state,
                     &DenyContext::minimal("mcp", "POST", &target_uri, trace_ctx),
-                    &ProxyError::UpstreamFailure("upstream MCP call timed out".to_string()),
+                    &err,
                     started,
                 );
             }
@@ -1702,12 +1793,20 @@ async fn handle_mcp_tools_call(
         };
         (status, resp_session_id, content_type, resp_bytes)
     } else {
+        if let Some(ref p) = pinned_target {
+            if !p.is_ip_literal {
+                state.ssrf_guard.push_reqwest_pin(&p.host, p.addrs.clone());
+            }
+        }
         let mut req_builder = state
             .http_client
             .post(upstream_url)
             .header(&H_CONTENT_TYPE, "application/json");
         if let Some(sid) = header_str_name(&headers, &H_MCP_SESSION_ID) {
             req_builder = req_builder.header(&H_MCP_SESSION_ID, sid);
+        }
+        if let Some(ref verified_digest) = enforced.declassifier_verified_digest {
+            req_builder = req_builder.header(&H_DECLASSIFIER_VERIFIED, verified_digest.as_str());
         }
         req_builder = stamp_lineage_headers(
             req_builder,
@@ -1805,6 +1904,9 @@ async fn handle_mcp_tools_call(
     }
     if let Some(ref rcpt_ref) = enforced.receipt_ref {
         attach_header(&mut response, &H_RECEIPT_REF, rcpt_ref);
+    }
+    if let Some(ref verified_digest) = enforced.declassifier_verified_digest {
+        attach_header(&mut response, &H_DECLASSIFIER_VERIFIED, verified_digest);
     }
     attach_trace_headers(&mut response, &trace_ctx);
     response
@@ -2189,6 +2291,33 @@ async fn process_llm_request(
         .filter(|c| !c.secret_str().is_empty())
         .map(|c| Zeroizing::new(c.secret_str().to_string()));
 
+    let pinned_target = match resolve_outbound_ssrf(
+        &state,
+        &target_uri,
+        true,
+        false,
+        "llm",
+        "POST",
+        &safe_target_uri,
+        &trace_ctx,
+        started,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => {
+            if let Some(res) = reservation {
+                state.spend_ledger.release_reservation(res);
+            }
+            return resp;
+        }
+    };
+    if let Some(ref p) = pinned_target {
+        if !p.is_ip_literal {
+            state.ssrf_guard.push_reqwest_pin(&p.host, p.addrs.clone());
+        }
+    }
+
     let mut req_builder = state
         .http_client
         .post(&target_uri)
@@ -2327,7 +2456,10 @@ async fn process_llm_request(
     };
 
     let receipt_ref = if breached_after_reconcile && mode == ProxyMode::Enforce {
-        let signed = record_allow_receipt_sync(&state, &allow_input, started);
+        let signed = match record_allow_receipt_sync(&state, &allow_input, started) {
+            Ok(s) => s,
+            Err(err) => return build_error_response(&err, None, Some(&trace_ctx)),
+        };
         let ocsf_sha = signed
             .as_ref()
             .map_or_else(fallback_ocsf_sha256, |s| s.ocsf_sha256.clone());
@@ -2342,7 +2474,10 @@ async fn process_llm_request(
         .await;
         signed.map(|s| s.receipt_ref)
     } else {
-        enqueue_allow_receipt(&state, &allow_input, started)
+        match enqueue_allow_receipt(&state, &allow_input, started) {
+            Ok(r) => r,
+            Err(err) => return build_error_response(&err, None, Some(&trace_ctx)),
+        }
     };
 
     let mut response = (
@@ -2710,6 +2845,31 @@ async fn process_api_request(
         Err(resp) => return resp,
     };
 
+    // If a verified CAISSON C7 Wasm declassifier executed, forward ONLY the canonical JCS bytes!
+    let outbound_body_bytes = enforced.declassified_body.clone().unwrap_or(body_bytes);
+
+    let allow_operator_pinned_literal = if is_forward_mode {
+        !state.active_upstreams_guard().forward_allowlist.is_empty()
+    } else {
+        true
+    };
+    let pinned_target = match resolve_outbound_ssrf(
+        &state,
+        &upstream_url,
+        allow_operator_pinned_literal,
+        is_forward_mode,
+        route_kind,
+        method.as_str(),
+        &safe_upstream_url,
+        &trace_ctx,
+        started,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
     let (status, content_type, resp_bytes) = if upstream_url.starts_with("http://") {
         let hyper_uri: axum::http::Uri = match upstream_url.parse() {
             Ok(u) => u,
@@ -2730,14 +2890,17 @@ async fn process_api_request(
         let mut req_builder = axum::http::Request::builder()
             .method(method.clone())
             .uri(hyper_uri);
-        if let Some(ct) = headers.get(&H_CONTENT_TYPE) {
+        if enforced.declassified_body.is_some() {
+            req_builder =
+                req_builder.header(H_CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        } else if let Some(ct) = headers.get(&H_CONTENT_TYPE) {
             if let Ok(ct_str) = ct.to_str() {
                 if !ct_str.bytes().any(|b| b.is_ascii_control()) {
                     req_builder = req_builder.header(H_CONTENT_TYPE, ct.clone());
                 }
             }
         }
-        let mut hyper_req = match req_builder.body(Full::new(body_bytes)) {
+        let mut hyper_req = match req_builder.body(Full::new(outbound_body_bytes)) {
             Ok(r) => r,
             Err(e) => {
                 return deny_response(
@@ -2760,28 +2923,15 @@ async fn process_api_request(
             enforced.receipt_ref.as_deref(),
             &trace_ctx,
         );
-
-        let hyper_resp = match tokio::time::timeout(
-            HYPER_UPSTREAM_TIMEOUT,
-            state.hyper_http_client.request(hyper_req),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                return deny_response(
-                    &state,
-                    &DenyContext::minimal(
-                        route_kind,
-                        method.as_str(),
-                        &safe_upstream_url,
-                        trace_ctx,
-                    ),
-                    &ProxyError::UpstreamFailure(e.to_string()),
-                    started,
-                );
+        if let Some(ref verified_digest) = enforced.declassifier_verified_digest {
+            if let Ok(hv) = HeaderValue::from_str(verified_digest) {
+                hyper_req.headers_mut().insert(H_DECLASSIFIER_VERIFIED, hv);
             }
-            Err(_) => {
+        }
+
+        let hyper_resp = match send_http_request(&state, hyper_req, pinned_target.as_ref()).await {
+            Ok(r) => r,
+            Err(err) => {
                 return deny_response(
                     &state,
                     &DenyContext::minimal(
@@ -2790,7 +2940,7 @@ async fn process_api_request(
                         &safe_upstream_url,
                         trace_ctx,
                     ),
-                    &ProxyError::UpstreamFailure("upstream request timed out".to_string()),
+                    &err,
                     started,
                 );
             }
@@ -2835,6 +2985,11 @@ async fn process_api_request(
         };
         (status, content_type, resp_bytes)
     } else {
+        if let Some(ref p) = pinned_target {
+            if !p.is_ip_literal {
+                state.ssrf_guard.push_reqwest_pin(&p.host, p.addrs.clone());
+            }
+        }
         let Ok(reqwest_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
             return deny_response(
                 &state,
@@ -2845,12 +3000,17 @@ async fn process_api_request(
         };
 
         let mut req_builder = state.http_client.request(reqwest_method, &upstream_url);
-        if let Some(ct) = headers.get(&H_CONTENT_TYPE) {
+        if enforced.declassified_body.is_some() {
+            req_builder = req_builder.header(&H_CONTENT_TYPE, "application/json");
+        } else if let Some(ct) = headers.get(&H_CONTENT_TYPE) {
             if let Ok(ct_str) = ct.to_str() {
                 if !ct_str.bytes().any(|b| b.is_ascii_control()) {
                     req_builder = req_builder.header(&H_CONTENT_TYPE, ct_str);
                 }
             }
+        }
+        if let Some(ref verified_digest) = enforced.declassifier_verified_digest {
+            req_builder = req_builder.header(&H_DECLASSIFIER_VERIFIED, verified_digest.as_str());
         }
         req_builder = stamp_lineage_headers(
             req_builder,
@@ -2860,7 +3020,7 @@ async fn process_api_request(
             &trace_ctx,
         );
 
-        let upstream_resp = match req_builder.body(body_bytes).send().await {
+        let upstream_resp = match req_builder.body(outbound_body_bytes).send().await {
             Ok(r) => r,
             Err(e) => {
                 return deny_response(
@@ -2936,6 +3096,9 @@ async fn process_api_request(
     if let Some(ref rcpt_ref) = enforced.receipt_ref {
         attach_header(&mut response, &H_RECEIPT_REF, rcpt_ref);
     }
+    if let Some(ref verified_digest) = enforced.declassifier_verified_digest {
+        attach_header(&mut response, &H_DECLASSIFIER_VERIFIED, verified_digest);
+    }
     attach_trace_headers(&mut response, &trace_ctx);
     response
 }
@@ -2963,6 +3126,8 @@ struct L7EnforcementOutcome {
     compiled: Option<Arc<CompiledCapToken>>,
     lineage_hex: Option<String>,
     receipt_ref: Option<String>,
+    declassified_body: Option<Bytes>,
+    declassifier_verified_digest: Option<String>,
 }
 
 impl L7EnforcementOutcome {
@@ -3287,57 +3452,86 @@ async fn enforce_l7_pipeline(
     let has_valid_intent_seal = !compiled.root_seal_id.is_empty();
     let pdp = state.taint_pdp.load();
 
-    // Enforce CAISSON C7 declassifier BLAKE3 digest pinning BEFORE burning TaintPdp quota.
+    // Execute real pinned CAISSON C7 Wasm declassifier via `wasmi` BEFORE burning TaintPdp quota.
+    // NEVER trust a bare spoofable `X-Caplock-Declassifier-Digest` header without verified Wasm execution!
+    let c7_input_bytes_owned;
+    let c7_input_slice: &[u8] = if let Some(raw) = input.raw_body {
+        raw
+    } else {
+        c7_input_bytes_owned = serde_json::to_vec(input.canonical_args).unwrap_or_default();
+        &c7_input_bytes_owned
+    };
+    let mut c7_outcome: Option<C7TransduceOutcome> = None;
     if declassifier_id.is_some() || declassifier_digest.is_some() {
-        if let Err(proxy_err) = verify_caisson_declassifier_header_pin(
+        match execute_pinned_c7_declassifier(
             state,
             &pdp,
             declassifier_id,
             declassifier_digest,
+            c7_input_slice,
         ) {
-            if mode == ProxyMode::Enforce {
-                let ctx = DenyContext {
-                    route_kind: input.route_kind,
-                    method: input.method,
-                    target_uri: input.target_uri.to_string(),
-                    tool_name: Some(input.tool_name.to_string()),
-                    trace_ctx: input.trace_ctx.clone(),
-                    actor_spiffe_id: Some(spiffe_id.to_string()),
-                    epoch_prefix,
-                    agent_checksum: Some(agent_checksum.to_string()),
-                    taint_c: context_label.taint_c,
-                    taint_i: context_label.taint_i,
-                    class_uid: OCSF_CLASS_API_ACTIVITY,
-                };
-                let signed = record_deny_receipt(state, &ctx, &proxy_err, started);
-                let ocsf_sha = signed
-                    .as_ref()
-                    .map_or_else(fallback_ocsf_sha256, |s| s.ocsf_sha256.clone());
-                let _ = emit_containment_trigger(
-                    state,
-                    epoch_prefix,
-                    spiffe_id,
-                    0,
-                    ContainmentTriggerReason::ManifestDrift,
-                    &ocsf_sha,
-                )
-                .await;
-                return Err(build_error_response(
-                    &proxy_err,
-                    signed.as_ref(),
-                    Some(&ctx.trace_ctx),
-                ));
+            Ok(outcome) => {
+                c7_outcome = outcome;
             }
-            record_shadow(
-                state,
-                &input.trace_ctx.trace_id,
-                ShadowFindingKind::ManifestDrift,
-                input.route_kind,
-                input.target_uri,
-                proxy_err.to_string(),
-            );
+            Err(proxy_err) => {
+                let (trigger_reason, shadow_kind) = match proxy_err {
+                    ProxyError::ManifestDrift { .. } => (
+                        ContainmentTriggerReason::ManifestDrift,
+                        ShadowFindingKind::ManifestDrift,
+                    ),
+                    _ => (
+                        ContainmentTriggerReason::TaintViolation,
+                        ShadowFindingKind::TaintViolation,
+                    ),
+                };
+                if mode == ProxyMode::Enforce {
+                    let ctx = DenyContext {
+                        route_kind: input.route_kind,
+                        method: input.method,
+                        target_uri: input.target_uri.to_string(),
+                        tool_name: Some(input.tool_name.to_string()),
+                        trace_ctx: input.trace_ctx.clone(),
+                        actor_spiffe_id: Some(spiffe_id.to_string()),
+                        epoch_prefix,
+                        agent_checksum: Some(agent_checksum.to_string()),
+                        taint_c: context_label.taint_c,
+                        taint_i: context_label.taint_i,
+                        class_uid: OCSF_CLASS_API_ACTIVITY,
+                    };
+                    let signed = record_deny_receipt(state, &ctx, &proxy_err, started);
+                    let ocsf_sha = signed
+                        .as_ref()
+                        .map_or_else(fallback_ocsf_sha256, |s| s.ocsf_sha256.clone());
+                    let _ = emit_containment_trigger(
+                        state,
+                        epoch_prefix,
+                        spiffe_id,
+                        0,
+                        trigger_reason,
+                        &ocsf_sha,
+                    )
+                    .await;
+                    return Err(build_error_response(
+                        &proxy_err,
+                        signed.as_ref(),
+                        Some(&ctx.trace_ctx),
+                    ));
+                }
+                record_shadow(
+                    state,
+                    &input.trace_ctx.trace_id,
+                    shadow_kind,
+                    input.route_kind,
+                    input.target_uri,
+                    proxy_err.to_string(),
+                );
+            }
         }
     }
+
+    let effective_payload_bytes = c7_outcome
+        .as_ref()
+        .map_or(input.payload_bytes, |out| out.canonical_jcs.len());
 
     let taint_eval = pdp.evaluate_with_counters(
         &ToolInvocationRequest {
@@ -3346,7 +3540,7 @@ async fn enforce_l7_pipeline(
             arg_labels: arg_slice,
             tool_name: input.tool_name,
             sink_uri: input.target_uri,
-            payload_bytes: input.payload_bytes,
+            payload_bytes: effective_payload_bytes,
             declassifier_id,
             has_valid_intent_seal,
         },
@@ -3517,7 +3711,7 @@ async fn enforce_l7_pipeline(
     let lineage_hex_stack = lineage.encode_hex_stack(&state.config.lineage_session_key);
     let lineage_hex = lineage_hex_stack.as_str().to_string();
 
-    let receipt_ref = enqueue_allow_receipt(
+    let receipt_ref = match enqueue_allow_receipt(
         state,
         &AllowReceiptInput {
             route_kind: input.route_kind,
@@ -3537,15 +3731,26 @@ async fn enforce_l7_pipeline(
             reason_code: "ALLOW",
         },
         started,
-    );
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            return Err(build_error_response(&err, None, Some(input.trace_ctx)));
+        }
+    };
 
     let authority_epoch_prefix = compiled.epoch_prefix;
+    let (declassified_body, declassifier_verified_digest) = match c7_outcome {
+        Some(out) => (Some(out.canonical_jcs), Some(out.wasm_blake3)),
+        None => (None, None),
+    };
     Ok(L7EnforcementOutcome {
         epoch_prefix,
         authority_epoch_prefix,
         compiled: Some(compiled),
         lineage_hex: Some(lineage_hex),
         receipt_ref,
+        declassified_body,
+        declassifier_verified_digest,
     })
 }
 
@@ -3671,12 +3876,20 @@ fn resolve_expected_manifest_hash(
     Ok(permit.tool_manifest_hash.clone())
 }
 
-fn verify_caisson_declassifier_header_pin(
+/// Executes a verified in-process `CAISSON` C7 zero-import Wasm declassifier via `wasmi`,
+/// cryptographically cross-checking the loaded binary digest against `DeclassifierRule::wasm_blake3`,
+/// `BuildTrustBundle/v1`, and any optional `X-Caplock-Declassifier-Digest` header.
+///
+/// Security invariant (P0 fix): NEVER trust a bare spoofable `X-Caplock-Declassifier-Digest` HTTP
+/// header to endorse untrusted taint without actual in-process verified Wasm execution!
+#[allow(clippy::too_many_lines)]
+fn execute_pinned_c7_declassifier(
     state: &ProxyState,
     pdp: &TaintPdp,
     declassifier_id: Option<&str>,
     declassifier_digest: Option<&str>,
-) -> Result<(), ProxyError> {
+    payload_bytes: &[u8],
+) -> Result<Option<C7TransduceOutcome>, ProxyError> {
     let Some(decl_id) = declassifier_id else {
         if let Some(observed) = declassifier_digest {
             return Err(ProxyError::ManifestDrift {
@@ -3685,7 +3898,7 @@ fn verify_caisson_declassifier_header_pin(
                 observed: observed.to_string(),
             });
         }
-        return Ok(());
+        return Ok(None);
     };
 
     let pin_uri = format!("{CAISSON_DECLASSIFIER_URI_PREFIX}{decl_id}");
@@ -3720,8 +3933,18 @@ fn verify_caisson_declassifier_header_pin(
         }
     }
 
-    let expected_pin = bundle_pin.or(rule_pin.as_deref());
+    let compiled_wasm = state.c7_declassifier(decl_id);
+    let expected_pin: Option<String> = bundle_pin
+        .map(ToString::to_string)
+        .or_else(|| rule_pin.clone())
+        .or_else(|| {
+            compiled_wasm
+                .as_deref()
+                .map(|c| c.wasm_blake3().to_string())
+        });
+
     let Some(expected) = expected_pin else {
+        // Legacy unpinned v0.3 declassifier: reject spoofed X-Caplock-Declassifier-Digest headers.
         if let Some(observed) = declassifier_digest {
             return Err(ProxyError::ManifestDrift {
                 server_uri: pin_uri,
@@ -3729,28 +3952,25 @@ fn verify_caisson_declassifier_header_pin(
                 observed: observed.to_string(),
             });
         }
-        return Ok(());
+        return Ok(None);
     };
 
-    let Some(observed) = declassifier_digest else {
+    // Fail-closed: a pinned C7 declassifier MUST have its verified `.wasm` binary loaded in-process!
+    // A bare client-supplied `X-Caplock-Declassifier-Digest` header can NEVER substitute for execution.
+    let Some(compiled) = compiled_wasm else {
         return Err(ProxyError::ManifestDrift {
             server_uri: pin_uri,
-            expected: expected.to_string(),
-            observed: "<missing>".to_string(),
+            expected,
+            observed: "<unloaded-wasm-header-only-bypass-rejected>".to_string(),
         });
     };
 
-    if !is_canonical_blake3_digest(observed) {
-        return Err(ProxyError::ManifestDrift {
-            server_uri: pin_uri,
-            expected: expected.to_string(),
-            observed: observed.to_string(),
-        });
-    }
+    let actual_wasm_digest = compiled.wasm_blake3();
 
+    // Cross-verify the compiled in-process `.wasm` digest against BuildTrustBundle/v1.
     if let Some(reg) = pins_guard.as_deref() {
         if bundle_pin.is_some() {
-            reg.verify_caisson_declassifier_pin(decl_id, observed)
+            reg.verify_caisson_declassifier_pin(decl_id, actual_wasm_digest)
                 .map_err(|err| match err {
                     TokenError::ManifestDrift {
                         server_uri,
@@ -3763,25 +3983,52 @@ fn verify_caisson_declassifier_header_pin(
                     },
                     other => ProxyError::ManifestDrift {
                         server_uri: pin_uri.clone(),
-                        expected: expected.to_string(),
+                        expected: expected.clone(),
                         observed: other.to_string(),
                     },
                 })?;
         }
     }
 
+    // Cross-verify against policy `wasm_blake3`.
     if let Some(ref rpin) = rule_pin {
-        let matches: bool = rpin.as_bytes().ct_eq(observed.as_bytes()).into();
+        let matches: bool = rpin.as_bytes().ct_eq(actual_wasm_digest.as_bytes()).into();
         if !matches {
             return Err(ProxyError::ManifestDrift {
                 server_uri: pin_uri,
                 expected: rpin.clone(),
+                observed: actual_wasm_digest.to_string(),
+            });
+        }
+    }
+
+    // If the caller ALSO provided X-Caplock-Declassifier-Digest, require strict canonical match
+    // (rejecting malformed, comma-smuggled, or mismatched claims).
+    if let Some(observed) = declassifier_digest {
+        if !is_canonical_blake3_digest(observed) {
+            return Err(ProxyError::ManifestDrift {
+                server_uri: pin_uri,
+                expected: actual_wasm_digest.to_string(),
+                observed: observed.to_string(),
+            });
+        }
+        let matches: bool = actual_wasm_digest
+            .as_bytes()
+            .ct_eq(observed.as_bytes())
+            .into();
+        if !matches {
+            return Err(ProxyError::ManifestDrift {
+                server_uri: pin_uri,
+                expected: actual_wasm_digest.to_string(),
                 observed: observed.to_string(),
             });
         }
     }
 
-    Ok(())
+    // Execute the verified zero-import Wasm C7 transducer in-process with deterministic fuel/memory limits!
+    let outcome = compiled.transduce(payload_bytes)?;
+    state.metrics.record_c7_wasm_execution();
+    Ok(Some(outcome))
 }
 
 // ============================================================================
@@ -4499,9 +4746,15 @@ fn validate_forward_target(target: &str, allowlist: &[String]) -> Result<String,
         )));
     }
 
+    if is_cloud_imds_host(host, &crate::ssrf::EgressPolicy::default()) {
+        return Err(ProxyError::SsrfBlocked(format!(
+            "forward target host `{host}` targets forbidden Cloud IMDS / link-local metadata address"
+        )));
+    }
+
     if allowlist.is_empty() {
         if is_disallowed_internal_host(host) {
-            return Err(ProxyError::UpstreamNotConfigured(format!(
+            return Err(ProxyError::SsrfBlocked(format!(
                 "forward target host `{host}` is a disallowed loopback/private/link-local address"
             )));
         }
@@ -4735,7 +4988,16 @@ fn payload_too_large_response(
         prev_receipt_digest: None,
         sig: String::new(),
     };
-    let signed = state.receipt_logger.record(receipt).ok();
+    let signed = match state.receipt_logger.record(receipt) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::error!(error = %err, "failed persisting PAYLOAD_TOO_LARGE audit receipt");
+            state
+                .metrics
+                .set_receipt_write_errors_total(state.receipt_logger.write_error_count());
+            None
+        }
+    };
     state.metrics.record_decision(
         ctx.route_kind,
         StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
@@ -4970,6 +5232,112 @@ fn record_shadow(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn resolve_outbound_ssrf(
+    state: &ProxyState,
+    upstream_url: &str,
+    allow_operator_pinned_literal: bool,
+    enforce_egress_allow_domains: bool,
+    route_kind: &str,
+    method: &str,
+    safe_target_uri: &str,
+    trace_ctx: &TraceContext,
+    started: Instant,
+) -> Result<Option<PinnedOutboundTarget>, Response> {
+    match state
+        .ssrf_guard
+        .resolve_and_validate_url(
+            upstream_url,
+            allow_operator_pinned_literal,
+            enforce_egress_allow_domains,
+        )
+        .await
+    {
+        Ok(pinned) => Ok(Some(pinned)),
+        Err(err) => {
+            if state.active_mode() == ProxyMode::Enforce {
+                let ctx =
+                    DenyContext::minimal(route_kind, method, safe_target_uri, trace_ctx.clone());
+                return Err(deny_response(state, &ctx, &err, started));
+            }
+            record_shadow(
+                state,
+                &trace_ctx.trace_id,
+                ShadowFindingKind::SsrfBlocked,
+                route_kind,
+                safe_target_uri,
+                err.to_string(),
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Sends an outbound plain `http://` request:
+/// - For literal IP upstreams, uses the pooled `hyper_http_client` (`TCP_NODELAY`, `http1_writev`).
+/// - For DNS-resolved hostnames, dials the exact verified `SocketAddr` directly with
+///   `tokio::net::TcpStream::connect(pinned_addr)` so DNS is NEVER re-queried (zero TOCTOU rebinding!).
+async fn send_http_request(
+    state: &ProxyState,
+    mut req: axum::http::Request<Full<Bytes>>,
+    pinned: Option<&PinnedOutboundTarget>,
+) -> Result<axum::http::Response<hyper::body::Incoming>, ProxyError> {
+    if let Some(target) = pinned.filter(|p| !p.is_ip_literal) {
+        let addr = target.primary_addr();
+        let host_header = if target.port == 80 {
+            target.host.clone()
+        } else {
+            format!("{}:{}", target.host, target.port)
+        };
+        if let Ok(hv) = HeaderValue::from_str(&host_header) {
+            req.headers_mut().insert(axum::http::header::HOST, hv);
+        }
+        let origin_uri = req
+            .uri()
+            .path_and_query()
+            .map_or("/", axum::http::uri::PathAndQuery::as_str);
+        if let Ok(parsed_origin) = origin_uri.parse::<axum::http::Uri>() {
+            *req.uri_mut() = parsed_origin;
+        }
+        let connect_fut = tokio::net::TcpStream::connect(addr);
+        let stream = tokio::time::timeout(Duration::from_secs(5), connect_fut)
+            .await
+            .map_err(|_| {
+                ProxyError::UpstreamFailure("pinned upstream connect timed out".to_string())
+            })?
+            .map_err(|e| {
+                ProxyError::UpstreamFailure(format!("pinned upstream connect failed: {e}"))
+            })?;
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = tokio::time::timeout(
+            Duration::from_secs(5),
+            hyper::client::conn::http1::handshake(io),
+        )
+        .await
+        .map_err(|_| {
+            ProxyError::UpstreamFailure("pinned upstream HTTP/1.1 handshake timed out".to_string())
+        })?
+        .map_err(|e| {
+            ProxyError::UpstreamFailure(format!("pinned upstream HTTP/1.1 handshake failed: {e}"))
+        })?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        return tokio::time::timeout(HYPER_UPSTREAM_TIMEOUT, sender.send_request(req))
+            .await
+            .map_err(|_| {
+                ProxyError::UpstreamFailure("pinned upstream request timed out".to_string())
+            })?
+            .map_err(|e| ProxyError::UpstreamFailure(e.to_string()));
+    }
+
+    tokio::time::timeout(HYPER_UPSTREAM_TIMEOUT, state.hyper_http_client.request(req))
+        .await
+        .map_err(|_| ProxyError::UpstreamFailure("upstream request timed out".to_string()))?
+        .map_err(|e| ProxyError::UpstreamFailure(e.to_string()))
+}
+
 fn observe_passthrough_receipt(
     state: &ProxyState,
     input: &L7EnforcementInput<'_>,
@@ -4995,13 +5363,17 @@ fn observe_passthrough_receipt(
             reason_code: "OBSERVE_SHADOW_PASSTHROUGH",
         },
         started,
-    );
+    )
+    .ok()
+    .flatten();
     L7EnforcementOutcome {
         epoch_prefix: 0,
         authority_epoch_prefix: 0,
         compiled: None,
         lineage_hex: None,
         receipt_ref,
+        declassified_body: None,
+        declassifier_verified_digest: None,
     }
 }
 
@@ -5101,20 +5473,54 @@ fn build_allow_receipt(
 
 /// Zero-Ed25519 async fast path for `ALLOW` / shadow-passthrough receipts where only
 /// `X-Caplock-Receipt-Ref` is needed on the HTTP response critical path.
+///
+/// Surfaces [`ProxyError::AuditPersistenceFailure`] when `fail_closed_on_receipt_error` is enabled
+/// and the audit journal cannot persist to disk.
 fn enqueue_allow_receipt(
     state: &ProxyState,
     input: &AllowReceiptInput<'_>,
     started: Instant,
-) -> Option<String> {
+) -> Result<Option<String>, ProxyError> {
     let (receipt, latency_us) = build_allow_receipt(state, input, started);
-    state.metrics.record_decision(
-        input.route_kind,
-        input.http_status,
-        input.decision,
-        input.reason_code,
-        latency_us,
-    );
-    state.receipt_logger.enqueue_with_ref(receipt).ok()
+    match state.receipt_logger.enqueue_with_ref(receipt) {
+        Ok(rcpt_ref) => {
+            state.metrics.record_decision(
+                input.route_kind,
+                input.http_status,
+                input.decision,
+                input.reason_code,
+                latency_us,
+            );
+            Ok(Some(rcpt_ref))
+        }
+        Err(err @ ProxyError::AuditPersistenceFailure(_)) => {
+            state
+                .metrics
+                .set_receipt_write_errors_total(state.receipt_logger.write_error_count());
+            state.metrics.record_decision(
+                input.route_kind,
+                err.http_status().as_u16(),
+                ReceiptDecision::Deny,
+                err.error_code(),
+                latency_us,
+            );
+            Err(err)
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed enqueueing allow receipt");
+            state
+                .metrics
+                .set_receipt_write_errors_total(state.receipt_logger.write_error_count());
+            state.metrics.record_decision(
+                input.route_kind,
+                input.http_status,
+                input.decision,
+                input.reason_code,
+                latency_us,
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Synchronous barrier path for allow receipts that also need `signed.ocsf_sha256` immediately
@@ -5123,16 +5529,47 @@ fn record_allow_receipt_sync(
     state: &ProxyState,
     input: &AllowReceiptInput<'_>,
     started: Instant,
-) -> Option<SignedActionReceipt> {
+) -> Result<Option<SignedActionReceipt>, ProxyError> {
     let (receipt, latency_us) = build_allow_receipt(state, input, started);
-    state.metrics.record_decision(
-        input.route_kind,
-        input.http_status,
-        input.decision,
-        input.reason_code,
-        latency_us,
-    );
-    state.receipt_logger.record(receipt).ok()
+    match state.receipt_logger.record(receipt) {
+        Ok(signed) => {
+            state.metrics.record_decision(
+                input.route_kind,
+                input.http_status,
+                input.decision,
+                input.reason_code,
+                latency_us,
+            );
+            Ok(Some(signed))
+        }
+        Err(err @ ProxyError::AuditPersistenceFailure(_)) => {
+            state
+                .metrics
+                .set_receipt_write_errors_total(state.receipt_logger.write_error_count());
+            state.metrics.record_decision(
+                input.route_kind,
+                err.http_status().as_u16(),
+                ReceiptDecision::Deny,
+                err.error_code(),
+                latency_us,
+            );
+            Err(err)
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed recording allow receipt synchronously");
+            state
+                .metrics
+                .set_receipt_write_errors_total(state.receipt_logger.write_error_count());
+            state.metrics.record_decision(
+                input.route_kind,
+                input.http_status,
+                input.decision,
+                input.reason_code,
+                latency_us,
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn record_deny_receipt(
@@ -5181,7 +5618,16 @@ fn record_deny_receipt(
         reason_code,
         latency_us,
     );
-    state.receipt_logger.record(receipt).ok()
+    match state.receipt_logger.record(receipt) {
+        Ok(signed) => Some(signed),
+        Err(persist_err) => {
+            tracing::error!(error = %persist_err, "failed persisting deny audit receipt");
+            state
+                .metrics
+                .set_receipt_write_errors_total(state.receipt_logger.write_error_count());
+            None
+        }
+    }
 }
 
 fn deny_response(

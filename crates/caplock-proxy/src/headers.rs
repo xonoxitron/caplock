@@ -36,6 +36,9 @@ pub const H_DECLASSIFIER: HeaderName = HeaderName::from_static("x-caplock-declas
 /// Pinned `CAISSON` C7 WASI declassifier `.wasm` BLAKE3 digest header name (`X-Caplock-Declassifier-Digest`).
 pub const H_DECLASSIFIER_DIGEST: HeaderName =
     HeaderName::from_static("x-caplock-declassifier-digest");
+/// Proxy-authenticated header stamped ONLY after real in-process `wasmi` C7 declassifier execution.
+pub const H_DECLASSIFIER_VERIFIED: HeaderName =
+    HeaderName::from_static("x-caplock-declassifier-verified");
 /// Descendant `epoch_prefix` header name.
 pub const H_EPOCH_PREFIX: HeaderName = HeaderName::from_static("x-caplock-epoch-prefix");
 /// Transparent forward-proxy target header name.

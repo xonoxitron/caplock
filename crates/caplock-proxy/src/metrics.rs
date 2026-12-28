@@ -21,7 +21,7 @@ pub const LATENCY_BUCKET_BOUNDS_US: [u64; 12] = [
 const NUM_ROUTES: usize = 5;
 const NUM_STATUS_CLASSES: usize = 3;
 const NUM_DECISIONS: usize = 3;
-const NUM_REASONS: usize = 32;
+const NUM_REASONS: usize = 34;
 const NUM_LATENCY_SLOTS: usize = LATENCY_BUCKET_BOUNDS_US.len() + 1;
 const BAD_REQUEST_REASON_INDEX: usize = 24;
 
@@ -69,6 +69,8 @@ const REASON_LABELS: [&str; NUM_REASONS] = [
     "UDS_ERROR",
     "IO_ERROR",
     "VELOCITY_LIMIT_EXCEEDED",
+    "SSRF_BLOCKED",
+    "AUDIT_PERSISTENCE_FAILURE",
 ];
 
 /// Lock-free atomic Prometheus metrics registry embedded in [`crate::ProxyState`].
@@ -83,6 +85,8 @@ pub struct ProxyMetrics {
     sse_streams_active: AtomicU64,
     velocity_trips: [AtomicU64; 4],
     epoch_sync_frames: [AtomicU64; 3],
+    receipt_write_errors: AtomicU64,
+    c7_wasm_executions: AtomicU64,
 }
 
 impl Default for ProxyMetrics {
@@ -105,7 +109,19 @@ impl ProxyMetrics {
             sse_streams_active: AtomicU64::new(0),
             velocity_trips: std::array::from_fn(|_| AtomicU64::new(0)),
             epoch_sync_frames: std::array::from_fn(|_| AtomicU64::new(0)),
+            receipt_write_errors: AtomicU64::new(0),
+            c7_wasm_executions: AtomicU64::new(0),
         }
+    }
+
+    /// Synchronizes the Prometheus `caplock_receipt_write_errors_total` counter from the receipt logger.
+    pub fn set_receipt_write_errors_total(&self, count: u64) {
+        self.receipt_write_errors.store(count, Ordering::Relaxed);
+    }
+
+    /// Increments the Prometheus `caplock_c7_wasm_executions_total` counter for verified in-process C7 runs.
+    pub fn record_c7_wasm_execution(&self) {
+        self.c7_wasm_executions.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records a single velocity circuit-breaker trip for `(scope, kind)` where `scope` is
@@ -313,6 +329,22 @@ impl ProxyMetrics {
                 "caplock_epoch_sync_frames_total{{outcome=\"{outcome}\"}} {count}"
             );
         }
+
+        out.push_str("# HELP caplock_receipt_write_errors_total Total failed audit receipt journal persistence attempts.\n");
+        out.push_str("# TYPE caplock_receipt_write_errors_total counter\n");
+        let _ = writeln!(
+            out,
+            "caplock_receipt_write_errors_total {}",
+            self.receipt_write_errors.load(Ordering::Relaxed)
+        );
+
+        out.push_str("# HELP caplock_c7_wasm_executions_total Total verified in-process CAISSON C7 Wasm declassifier executions.\n");
+        out.push_str("# TYPE caplock_c7_wasm_executions_total counter\n");
+        let _ = writeln!(
+            out,
+            "caplock_c7_wasm_executions_total {}",
+            self.c7_wasm_executions.load(Ordering::Relaxed)
+        );
 
         out
     }

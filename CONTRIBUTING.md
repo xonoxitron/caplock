@@ -1,6 +1,6 @@
 # Contributing to CAPLOCK
 
-Thank you for your interest in contributing to **CAPLOCK** — the cross-OS cryptographic agentic authority, taint IFC, and keyless inference mesh.
+Thank you for your interest in contributing to **CAPLOCK** - the cross-OS cryptographic agentic authority, taint IFC, and keyless inference mesh.
 
 ## Non-Negotiable Architectural Invariants
 

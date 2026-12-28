@@ -1,4 +1,4 @@
-//! `caplock wrap` — Live cross-OS L7 HTTP/MCP/LLM reverse proxy & UDS `KillSignal/v1` listener.
+//! `caplock wrap` - Live cross-OS L7 HTTP/MCP/LLM reverse proxy & UDS `KillSignal/v1` listener.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context as _, Result};
 use caplock_epoch::CanaryKind;
 use caplock_proxy::{
-    parse_and_compile_policy_toml, CaplockProxy, ProxyConfig, ProxyMode, ProxyState, SpendLimit,
-    VelocityPolicy,
+    parse_and_compile_policy_toml_with_base_dir, CaplockProxy, ProxyConfig, ProxyMode, ProxyState,
+    SpendLimit, VelocityPolicy,
 };
 use caplock_token::SpiffeId;
 use intentseal_verify::{ed25519_verifying_key_from_seed, IntentSealV1};
@@ -69,7 +69,7 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
     let initial_policy = if let Some(ref policy_path) = args.policy {
         let raw_toml = std::fs::read_to_string(policy_path)
             .with_context(|| format!("failed reading --policy file `{}`", policy_path.display()))?;
-        let compiled = parse_and_compile_policy_toml(&raw_toml)
+        let compiled = parse_and_compile_policy_toml_with_base_dir(&raw_toml, policy_path.parent())
             .map_err(|e| anyhow!("invalid --policy `{}`: {e}", policy_path.display()))?;
         let initial_seal = match args.policy_seal {
             Some(ref seal_path) => {
@@ -86,7 +86,12 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
             }
             None => None,
         };
-        Some((raw_toml, compiled, initial_seal))
+        Some((
+            raw_toml,
+            compiled,
+            initial_seal,
+            policy_path.parent().map(std::path::Path::to_path_buf),
+        ))
     } else {
         if args.policy_seal.is_some() {
             bail!("--policy-seal was supplied without --policy <path>");
@@ -94,7 +99,7 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         None
     };
 
-    let policy_has_upstream = initial_policy.as_ref().is_some_and(|(_, c, _)| {
+    let policy_has_upstream = initial_policy.as_ref().is_some_and(|(_, c, _, _)| {
         c.upstream_targets.as_ref().is_some_and(|u| {
             u.mcp_upstream.is_some() || u.llm_upstream.is_some() || u.api_upstream.is_some()
         })
@@ -104,7 +109,7 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
         ProxyMode::Observe
     } else if args.enforce {
         ProxyMode::Enforce
-    } else if let Some(m) = initial_policy.as_ref().and_then(|(_, c, _)| c.mode) {
+    } else if let Some(m) = initial_policy.as_ref().and_then(|(_, c, _, _)| c.mode) {
         m
     } else if let Ok(raw_mode) = std::env::var("CAPLOCK_MODE") {
         let trimmed = raw_mode.trim();
@@ -130,17 +135,17 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
     }
     let effective_spiffe = initial_policy
         .as_ref()
-        .and_then(|(_, c, _)| c.proxy_spiffe_id.clone())
+        .and_then(|(_, c, _, _)| c.proxy_spiffe_id.clone())
         .unwrap_or_else(|| args.proxy_spiffe_id.clone());
     let _ = SpiffeId::parse(&effective_spiffe)
         .map_err(|e| anyhow!("invalid proxy SPIFFE ID `{effective_spiffe}`: {e}"))?;
     let effective_tenant_id = initial_policy
         .as_ref()
-        .and_then(|(_, c, _)| c.tenant_id)
+        .and_then(|(_, c, _, _)| c.tenant_id)
         .unwrap_or(args.tenant_id);
     let effective_kill_bits = initial_policy
         .as_ref()
-        .and_then(|(_, c, _)| c.kill_prefix_bits)
+        .and_then(|(_, c, _, _)| c.kill_prefix_bits)
         .unwrap_or(args.kill_prefix_bits);
     if !(1..=64).contains(&effective_kill_bits) {
         bail!("--kill-prefix-bits must be in 1..=64, got {effective_kill_bits}");
@@ -287,9 +292,14 @@ pub async fn run(args: WrapArgs, theme: Theme) -> Result<()> {
 
     // Apply declarative `caplock.toml` policy atomically (including optional IntentSeal/v1 check).
     let mut active_policy_digest = None;
-    if let Some((raw_toml, _compiled, initial_seal)) = initial_policy {
+    if let Some((raw_toml, _compiled, initial_seal, base_dir)) = initial_policy {
         let summary = state
-            .apply_policy_toml(&raw_toml, initial_seal.as_ref(), Some(state.now_unix_sec()))
+            .apply_policy_toml_with_base_dir(
+                &raw_toml,
+                base_dir.as_deref(),
+                initial_seal.as_ref(),
+                Some(state.now_unix_sec()),
+            )
             .map_err(|e| anyhow!("failed applying initial --policy: {e}"))?;
         active_policy_digest = Some(summary.policy_digest);
     }
@@ -597,7 +607,12 @@ fn reload_policy_from_disk(
         None
     };
 
-    match state.apply_policy_toml(&raw_toml, seal.as_ref(), Some(state.now_unix_sec())) {
+    match state.apply_policy_toml_with_base_dir(
+        &raw_toml,
+        policy_path.parent(),
+        seal.as_ref(),
+        Some(state.now_unix_sec()),
+    ) {
         Ok(summary) => {
             if !theme.json {
                 theme.pass(&format!(

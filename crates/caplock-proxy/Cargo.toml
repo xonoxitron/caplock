@@ -42,12 +42,15 @@ toml.workspace = true
 tower.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+wasmi.workspace = true
+wasmparser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 rand_chacha.workspace = true
 tempfile.workspace = true
+wasm-encoder.workspace = true
 
 [lints]
 workspace = true

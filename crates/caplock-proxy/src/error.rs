@@ -145,6 +145,14 @@ pub enum ProxyError {
     #[error("UDS control-plane error: {0}")]
     Uds(String),
 
+    /// Outbound HTTP/DNS target violated SSRF / Cloud IMDS / RFC1918 / egress policy.
+    #[error("SSRF / egress policy blocked target: {0}")]
+    SsrfBlocked(String),
+
+    /// Audit receipt journal failed to persist to disk while fail-closed persistence is enabled.
+    #[error("fail-closed audit receipt persistence failure: {0}")]
+    AuditPersistenceFailure(String),
+
     /// Local filesystem or network bind I/O error.
     #[error("I/O error: {0}")]
     Io(String),
@@ -179,6 +187,8 @@ impl ProxyError {
             Self::Canonicalization(_) => "CANONICALIZATION_ERROR",
             Self::Crypto(_) => "CRYPTO_ERROR",
             Self::Uds(_) => "UDS_ERROR",
+            Self::SsrfBlocked(_) => "SSRF_BLOCKED",
+            Self::AuditPersistenceFailure(_) => "AUDIT_PERSISTENCE_FAILURE",
             Self::Io(_) => "IO_ERROR",
         }
     }
@@ -198,11 +208,14 @@ impl ProxyError {
             | Self::EbdpInvalid(_)
             | Self::TaintViolation(_)
             | Self::CheatCanaryHit { .. }
-            | Self::StaticKeyLeaked { .. } => StatusCode::FORBIDDEN,
+            | Self::StaticKeyLeaked { .. }
+            | Self::SsrfBlocked(_) => StatusCode::FORBIDDEN,
             Self::SpendCapExceeded { .. } | Self::VelocityLimitExceeded { .. } => {
                 StatusCode::TOO_MANY_REQUESTS
             }
-            Self::LeaseExpired(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::LeaseExpired(_) | Self::AuditPersistenceFailure(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::BadRequest(_) | Self::Canonicalization(_) => StatusCode::BAD_REQUEST,
             Self::UpstreamNotConfigured(_)
             | Self::UpstreamFailure(_)
@@ -389,6 +402,16 @@ mod tests {
                 ProxyError::Uds("sock".to_string()),
                 "UDS_ERROR",
                 StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                ProxyError::SsrfBlocked("imds".to_string()),
+                "SSRF_BLOCKED",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                ProxyError::AuditPersistenceFailure("enospc".to_string()),
+                "AUDIT_PERSISTENCE_FAILURE",
+                StatusCode::SERVICE_UNAVAILABLE,
             ),
             (
                 ProxyError::Io("io".to_string()),

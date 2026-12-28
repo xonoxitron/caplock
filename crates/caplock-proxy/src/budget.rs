@@ -70,6 +70,7 @@ pub const MANDATE_ROOT_MASK: u64 = !0xFFFF_u64;
 
 /// Per-model token pricing expressed in integer micro-USD per `1,000` tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelPricing {
     /// Micro-USD charged per `1,000` prompt/input tokens.
     pub input_microusd_per_1k: u64,

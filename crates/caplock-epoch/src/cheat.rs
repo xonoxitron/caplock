@@ -2,9 +2,9 @@
 //!
 //! Deterministically mints high-realism decoy keys, dormant MCP parameters, and decoy records
 //! authenticated with keyed `BLAKE3` tags, scans raw bytes, tool arguments, HTTP headers, prompt
-//! contexts, and MCP responses in `O(1)` per candidate match — defeating case-folding, hex
+//! contexts, and MCP responses in `O(1)` per candidate match - defeating case-folding, hex
 //! encoding, single/double URL percent-encoding, and standard/URL-safe Base64 (with or without
-//! padding and across all 0/1/2-byte alignment shifts) — and on ANY hit immediately:
+//! padding and across all 0/1/2-byte alignment shifts) - and on ANY hit immediately:
 //! 1. Revokes the offending lineage subtree inside [`EpochTree`] (and broadcasts a signed 92-byte
 //!    [`EpochRevocationFrameV1`] over [`EpochGossipHub`] when attached), AND
 //! 2. Mints and signs a [`ContainmentTriggerV1`] (`CHEAT_CANARY_HIT`) ready for `BULKHEAD`.

@@ -1,6 +1,7 @@
-# CAPLOCK v0.4.0 Declarative Policy-as-Code Golden Example
+# CAPLOCK v0.5.0 Declarative Policy-as-Code Golden Example
 # Validate offline:         caplock policy validate examples/caplock.toml
 # Cross-check with bundle:  caplock policy validate examples/caplock.toml --bundle <dsse.json> --bundle-pubkey <64-hex>
+# Generate HTML+SVG report: caplock report --html --policy examples/caplock.toml --out caplock-report.html
 # Run live proxy:           caplock wrap --policy examples/caplock.toml --listen 127.0.0.1:8787
 # Hot-reload live:          kill -HUP <pid>  (Unix) or POST /_caplock/reload (when enabled)
 
@@ -12,10 +13,22 @@ proxy_spiffe_id = "spiffe://acme.prod/ns/sec/sa/caplock-proxy"
 tenant_id = 42
 kill_prefix_bits = 48
 canonicalize_llm_tool_ipc = true
+fail_closed_on_receipt_error = true
 require_signed_reload = true
 reload_relying_party_origin = "https://caplock-pdp.acme.internal"
 # Optional 64-hex Ed25519 or FROST group verifying key authenticating CAPLOCK_POLICY_UPDATE IntentSeals:
 reload_seal_pubkey = "292a9edb3b62cbbefd5c99cfa5622e804ff1fb0fa57509b164b2024007535013"
+
+# DNS-rebinding & Cloud IMDS SSRF defense (compatible with SHEARWALL v0.2.0 caplock.toml schema)
+[egress]
+mode = "strict_allowlist"
+block_imds_ipv4 = ["169.254.169.254/32", "169.254.170.2/32"]
+block_imds_ipv6 = ["fd00:ec2::254/128"]
+block_private_rfc1918_from_agents = true
+allow_domains = [
+    "api.openai.com",
+    "api.github.com",
+]
 
 [lease]
 tier0_max_stale_ms = 2000
@@ -92,7 +105,11 @@ max_calls_per_session = 5
 max_output_bytes = 256
 requires_intent_seal = false
 
-# Optional v0.4.0 CAISSON C7 zero-import WASI pinned declassifier (enforced via X-Caplock-Declassifier-Digest):
+# CAISSON C7 zero-import Wasm declassifier (v0.5.0: executes real pinned .wasm in-process via wasmi!)
+# To load a local .wasm binary at startup, also set:
+#   wasm_path = "./declassifiers/caisson_c7_enum.wasm"
+#   caisson_manifest_path = "./declassifiers/caisson_c7_enum.manifest.json"
+#   caisson_manifest_pubkey = "<64-hex-ed25519-pubkey>"
 [[taint.declassifiers]]
 id = "caisson-c7-jcs-enum-v1"
 allowed_input_c_mask = "0x00000000"

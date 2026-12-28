@@ -50,7 +50,7 @@ Every intercepted MCP tool invocation, API call, or LLM egress request passes th
 
 1. **Workload Identity & Manifest Pinning:** Verify SPIFFE/WIMSE mTLS SVID + Proof-of-Possession Ed25519 signature and assert `agent_checksum` matches the pinned live MCP `tools/list` BLAKE3 Merkle root (seeded from `IRONFORGE`'s `BuildTrustBundle/v1` or local lockfile).
 2. **O(1) Epoch-Tree Revocation Check (`<5 µs`):** Match the request's 64-bit `epoch_prefix` against the local Sparse Epoch-Tree prefix bitmap and enforce the Tiered CAP Lease freshness policy.
-3. **Offline Capability Attenuation (`~0.05 ms`):** Verify the Biscuit-style `IBCT` authority chain offline—confirming monotonic narrowing across `max_depth`, `max_spend_microusd`, `allowed_tools`, `forbidden_sinks`, and `context_class`.
+3. **Offline Capability Attenuation (`~0.05 ms`):** Verify the Biscuit-style `IBCT` authority chain offline - confirming monotonic narrowing across `max_depth`, `max_spend_microusd`, `allowed_tools`, `forbidden_sinks`, and `context_class`.
 4. **Dynamic `(C,I)` Taint IFC & `CHeaT` Canary Evaluation:** Update session taint labels via `FIDES` lattice joins, verify the Hard Context Split invariant (`!(C=SECRET && I=UNTRUSTED)`), and inspect passive `CHeaT` dormant parameters/honeytokens. Any canary touch fires instant `<50 ms` epoch revocation plus `ContainmentTrigger/v1` without mutating benign state.
 5. **Single-Use `EBDP/v1` Verification (Tier-2/3 Mutating & Egress Calls):** Canonicalize `(target_uri || tool_name || canonical_args)` via RFC 8785 JCS, validate the short-lived (5–30 s) HSM-signed `EBDP/v1` call-hash permit, and atomically record `permit_id` / `nonce` in the bounded replay ring.
 6. **Least-Privilege Execution Dispatch:**

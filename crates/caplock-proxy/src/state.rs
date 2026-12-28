@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,17 +37,20 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::budget::{SpendLedger, SpendLimit};
+use crate::caisson::CAISSON_MAX_DECLASSIFIER_FUEL;
 use crate::error::ProxyError;
 use crate::metrics::ProxyMetrics;
 use crate::policy::{
-    parse_and_compile_policy_toml, verify_policy_intent_seal, PolicyReloadSummary,
+    parse_and_compile_policy_toml_with_base_dir, verify_policy_intent_seal, PolicyReloadSummary,
     PolicySealReplayGuard,
 };
 use crate::receipts::{
     generate_trace_id, ActionReceiptLogger, ActionReceiptV1, ReceiptDecision,
     ACTION_RECEIPT_SCHEMA_V1, OCSF_CLASS_AUTHENTICATION, OCSF_VERSION,
 };
+use crate::ssrf::{DnsLookup, EgressPolicy, SsrfGuard};
 use crate::velocity::{VelocityLimiter, VelocityPolicy};
+use crate::wasm_declassifier::CompiledC7Declassifier;
 
 /// Environment variable overriding the inbound `KillSignal/v1` UDS socket path.
 pub const ENV_CAPLOCK_CONTROL_SOCK: &str = "CAPLOCK_CONTROL_SOCK";
@@ -147,6 +150,9 @@ pub enum ShadowFindingKind {
     /// Per-agent or per-tenant sliding-window velocity circuit breaker would trip.
     #[serde(rename = "VELOCITY_LIMIT_EXCEEDED")]
     VelocityLimitExceeded,
+    /// Outbound target violated SSRF, Cloud IMDS, DNS-rebinding, or `[egress]` policy.
+    #[serde(rename = "SSRF_BLOCKED")]
+    SsrfBlocked,
 }
 
 /// Shadow finding recorded in [`ProxyMode::Observe`] for `<5 min` wedge visibility.
@@ -374,6 +380,12 @@ pub struct ProxyConfig {
     /// Additional trusted 32-byte Ed25519 peer verifying keys for multi-sidecar Epoch gossip sync
     /// (the proxy's own verifying key is always trusted in addition to these).
     pub trusted_gossip_pubkeys: Vec<[u8; 32]>,
+    /// Declarative `[egress]` DNS-rebinding & Cloud IMDS SSRF defense policy.
+    pub egress_policy: EgressPolicy,
+    /// Optional injectable DNS lookup backend (defaults to [`crate::ssrf::SystemDnsLookup`]).
+    pub dns_lookup: Option<Arc<dyn DnsLookup>>,
+    /// When `true`, fail closed (`503 AUDIT_PERSISTENCE_FAILURE`) if audit receipt writes fail.
+    pub fail_closed_on_receipt_error: bool,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -439,6 +451,9 @@ impl ProxyConfig {
             enable_epoch_sync_endpoints: false,
             epoch_sync_bearer_token: None,
             trusted_gossip_pubkeys: Vec::new(),
+            egress_policy: EgressPolicy::default(),
+            dns_lookup: None,
+            fail_closed_on_receipt_error: false,
         }
     }
 
@@ -646,6 +661,27 @@ impl ProxyConfig {
                 self.trusted_gossip_pubkeys.push(pk);
             }
         }
+        self
+    }
+
+    /// Configures the `[egress]` DNS-rebinding & Cloud IMDS SSRF defense policy.
+    #[must_use]
+    pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.egress_policy = policy;
+        self
+    }
+
+    /// Overrides the DNS resolver used by [`SsrfGuard`] (useful for deterministic DNS-rebinding tests).
+    #[must_use]
+    pub fn with_dns_lookup(mut self, lookup: Arc<dyn DnsLookup>) -> Self {
+        self.dns_lookup = Some(lookup);
+        self
+    }
+
+    /// Enables or disables fail-closed request blocking when audit receipt journal persistence fails.
+    #[must_use]
+    pub const fn with_fail_closed_on_receipt_error(mut self, enabled: bool) -> Self {
+        self.fail_closed_on_receipt_error = enabled;
         self
     }
 }
@@ -860,6 +896,10 @@ pub struct ProxyState {
     pub kill_replay_guard: Arc<KillSignalReplayGuard>,
     /// Wait-free `ArcSwap` dynamic `FIDES` `(C,I)` taint lattice & pre-indexed `Progent` PDP.
     pub taint_pdp: Arc<ArcSwap<TaintPdp>>,
+    /// Wait-free registry of verified, eagerly compiled zero-import `CAISSON` C7 Wasm declassifiers.
+    pub c7_declassifiers: Arc<ArcSwap<BTreeMap<String, Arc<CompiledC7Declassifier>>>>,
+    /// DNS-rebinding-immune SSRF guard and `SocketAddr`-pinning outbound resolution engine.
+    pub ssrf_guard: Arc<SsrfGuard>,
     /// Lock-free sharded per-session call/declassifier counters backing `taint_pdp`.
     pub taint_counters: Arc<DashMapSessionCounters>,
     /// Passive zero-fake-state `CHeaT` honeytoken tripwire engine with L1 4B-prefix bitset.
@@ -923,6 +963,11 @@ impl ProxyState {
     pub fn new(config: ProxyConfig) -> Result<Arc<Self>, ProxyError> {
         config.velocity_policy.validate()?;
 
+        let ssrf_guard = Arc::new(match config.dns_lookup.clone() {
+            Some(lookup) => SsrfGuard::with_dns_lookup(lookup, config.egress_policy.clone()),
+            None => SsrfGuard::new(config.egress_policy.clone()),
+        });
+
         let http_client = Client::builder()
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(60))
@@ -931,6 +976,7 @@ impl ProxyState {
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(ssrf_guard.reqwest_resolver())
             .build()
             .map_err(|e| {
                 ProxyError::Io(format!("failed to initialize reqwest rustls client: {e}"))
@@ -955,6 +1001,7 @@ impl ProxyState {
             config.lineage_session_key,
             config.receipt_log_path.clone(),
         ));
+        receipt_logger.set_fail_closed_on_write_error(config.fail_closed_on_receipt_error);
         let spend_ledger = Arc::new(SpendLedger::new(config.default_spend_limit));
         let velocity_limiter = Arc::new(VelocityLimiter::new(config.velocity_policy));
         let cheat_tripwire = Arc::new(CheatTripwire::new(config.cheat_master_key));
@@ -988,6 +1035,8 @@ impl ProxyState {
             ebdp_replay_guard: Arc::new(EbdpReplayGuard::new()),
             kill_replay_guard: Arc::new(KillSignalReplayGuard::new()),
             taint_pdp: Arc::new(ArcSwap::from_pointee(TaintPdp::with_secure_defaults())),
+            c7_declassifiers: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            ssrf_guard,
             taint_counters: Arc::new(DashMapSessionCounters::new()),
             cheat_tripwire,
             mcp_pins: Arc::new(ArcSwapOption::empty()),
@@ -1110,10 +1159,26 @@ impl ProxyState {
     /// # Errors
     /// Returns [`ProxyError::BadRequest`] on invalid TOML/schema/URLs/rules or [`ProxyError::Crypto`]
     /// on missing/invalid/replayed `IntentSeal/v1`.
-    #[allow(clippy::too_many_lines)]
     pub fn apply_policy_toml(
         &self,
         raw_toml: &str,
+        intent_seal: Option<&IntentSealV1>,
+        now_unix_sec: Option<u64>,
+    ) -> Result<PolicyReloadSummary, ProxyError> {
+        self.apply_policy_toml_with_base_dir(raw_toml, None, intent_seal, now_unix_sec)
+    }
+
+    /// Atomically compiles and hot-swaps a declarative `caplock.toml` policy, resolving relative
+    /// `[[taint.declassifiers]]` `wasm_path` / `caisson_manifest_path` entries against `base_dir`.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError::BadRequest`], [`ProxyError::ManifestDrift`], or [`ProxyError::Crypto`]
+    /// if validation, Wasm bytecode gating, digest pinning, or `IntentSeal/v1` verification fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_policy_toml_with_base_dir(
+        &self,
+        raw_toml: &str,
+        base_dir: Option<&Path>,
         intent_seal: Option<&IntentSealV1>,
         now_unix_sec: Option<u64>,
     ) -> Result<PolicyReloadSummary, ProxyError> {
@@ -1185,7 +1250,7 @@ impl ProxyState {
         }
 
         // 2. Parse & validate ALL policy sections completely before touching live state.
-        let compiled = match parse_and_compile_policy_toml(raw_toml) {
+        let compiled = match parse_and_compile_policy_toml_with_base_dir(raw_toml, base_dir) {
             Ok(c) => c,
             Err(err) => {
                 self.record_policy_reload_receipt(
@@ -1238,6 +1303,20 @@ impl ProxyState {
 
         // 3. Atomic all-or-nothing publication into live wait-free pointers & atomics!
         self.taint_pdp.store(Arc::new(compiled.taint_pdp));
+        if !compiled.compiled_c7_declassifiers.is_empty() {
+            let mut merged = (**self.c7_declassifiers.load()).clone();
+            for (id, dec) in compiled.compiled_c7_declassifiers {
+                merged.insert(id, dec);
+            }
+            self.c7_declassifiers.store(Arc::new(merged));
+        }
+        if let Some(egress_policy) = compiled.egress_policy {
+            self.ssrf_guard.update_policy(egress_policy);
+        }
+        if let Some(fail_closed_rcpt) = compiled.fail_closed_on_receipt_error {
+            self.receipt_logger
+                .set_fail_closed_on_write_error(fail_closed_rcpt);
+        }
 
         if let Some(mode) = compiled.mode {
             self.active_mode.store(encode_mode(mode), Ordering::Release);
@@ -1459,6 +1538,55 @@ impl ProxyState {
         let mut pdp = (**self.taint_pdp.load()).clone();
         pdp.register_declassifier(rule);
         self.taint_pdp.store(Arc::new(pdp));
+    }
+
+    /// Compiles, cryptographically pins, statically gates (zero WASI imports, pure MVP,
+    /// `<= 1 MiB` memory, `<= 50_000` fuel), and atomically registers a real `CAISSON` C7 Wasm
+    /// declassifier alongside its [`DeclassifierRule`].
+    ///
+    /// # Errors
+    /// Returns [`ProxyError::BadRequest`] on invalid Wasm bytecode/bounds or
+    /// [`ProxyError::ManifestDrift`] if `wasm_bytes` does not match `rule.wasm_blake3`.
+    pub fn register_c7_declassifier_wasm(
+        &self,
+        mut rule: DeclassifierRule,
+        wasm_bytes: &[u8],
+        max_memory_bytes: u64,
+    ) -> Result<Arc<CompiledC7Declassifier>, ProxyError> {
+        let max_fuel = rule.max_fuel.unwrap_or(CAISSON_MAX_DECLASSIFIER_FUEL);
+        let compiled = Arc::new(CompiledC7Declassifier::compile(
+            rule.id.clone(),
+            wasm_bytes,
+            rule.wasm_blake3.as_deref(),
+            rule.max_output_bytes,
+            max_memory_bytes,
+            max_fuel,
+        )?);
+        if rule.wasm_blake3.is_none() {
+            rule.wasm_blake3 = Some(compiled.wasm_blake3().to_string());
+        }
+        if rule.max_fuel.is_none() {
+            rule.max_fuel = Some(max_fuel);
+        }
+
+        let _guard = self.policy_write_lock.lock();
+        let mut pdp = (**self.taint_pdp.load()).clone();
+        pdp.register_declassifier(rule);
+        self.taint_pdp.store(Arc::new(pdp));
+
+        let mut next_map = (**self.c7_declassifiers.load()).clone();
+        next_map.insert(
+            compiled.declassifier_id().to_string(),
+            Arc::clone(&compiled),
+        );
+        self.c7_declassifiers.store(Arc::new(next_map));
+        Ok(compiled)
+    }
+
+    /// Returns the verified compiled `CAISSON` C7 Wasm declassifier for `declassifier_id`, if loaded.
+    #[must_use]
+    pub fn c7_declassifier(&self, declassifier_id: &str) -> Option<Arc<CompiledC7Declassifier>> {
+        self.c7_declassifiers.load().get(declassifier_id).cloned()
     }
 
     /// Resolves the trusted 32-byte Ed25519 verifying key for an inbound `BULKHEAD` `source_spiffe_id`.

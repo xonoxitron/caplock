@@ -946,7 +946,7 @@ impl PolicyState {
             }
         }
 
-        // 8. All static invariants passed — commit declassifier and rule call counters atomically,
+        // 8. All static invariants passed - commit declassifier and rule call counters atomically,
         //    rolling back prior increments if a sibling rule cap fails in a multi-rule intersection.
         if declassifier_commit.is_some() || matched.call_caps_len > 0 {
             self.commit_counters(

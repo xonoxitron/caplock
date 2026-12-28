@@ -30,6 +30,9 @@ async fn main() -> ExitCode {
         Command::AuditMcp(args) => commands::audit_mcp::run(args, theme).await,
         Command::Demo(args) => commands::demo::run(args, theme).await,
         Command::Bench(args) => commands::bench::run(args, theme).await,
+        Command::Init(args) => commands::init::run(&args, theme),
+        Command::Mcp(args) => commands::mcp::run(&args),
+        Command::Report(args) => commands::report::run(&args, theme),
         Command::Policy { action } => commands::policy::run(action, theme),
         Command::Receipt { action } => commands::receipt::run(action, theme),
     };

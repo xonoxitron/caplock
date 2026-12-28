@@ -1,4 +1,4 @@
-//! `caplock token mint|attenuate|verify` — Biscuit-style monotonic capability tokens (`<0.05 ms`).
+//! `caplock token mint|attenuate|verify` - Biscuit-style monotonic capability tokens (`<0.05 ms`).
 
 use std::collections::BTreeSet;
 use std::fs;

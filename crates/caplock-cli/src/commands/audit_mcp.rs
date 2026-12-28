@@ -1,4 +1,4 @@
-//! `caplock audit-mcp` — Live & offline MCP security auditor for 2027 exploit classes.
+//! `caplock audit-mcp` - Live & offline MCP security auditor for 2027 exploit classes.
 
 use std::fs;
 use std::path::Path;
@@ -104,8 +104,7 @@ pub async fn run(args: AuditMcpArgs, theme: Theme) -> Result<()> {
 /// Combines [`McpSecurityAuditor::audit_mcp_config_json`] with deep inspection of inline
 /// `headers` static key leaks, unauthenticated remote endpoints, inline `oauth_metadata` DCR/PKCE,
 /// and inline `tools` prompt-injection & Unicode TR39 traps.
-#[allow(clippy::too_many_lines)]
-fn audit_config_file(
+pub(crate) fn audit_config_file(
     path: &Path,
     pin_registry: Option<&McpManifestPinRegistry>,
 ) -> Result<McpAuditReport> {
@@ -113,27 +112,29 @@ fn audit_config_file(
         .with_context(|| format!("failed reading MCP config `{}`", path.display()))?;
     let json: Value = serde_json::from_str(&raw)
         .with_context(|| format!("invalid JSON in MCP config `{}`", path.display()))?;
-    if !json.is_object() {
-        bail!(
-            "MCP config `{}` must be a JSON object (`mcpServers` or `tools/list` payload)",
-            path.display()
-        );
-    }
     let label = path.display().to_string();
+    audit_config_value(&label, &json, pin_registry)
+}
+
+/// Audits an in-memory MCP config JSON object (`mcpServers` / `servers`) or raw `tools/list` payload.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn audit_config_value(
+    label: &str,
+    json: &Value,
+    pin_registry: Option<&McpManifestPinRegistry>,
+) -> Result<McpAuditReport> {
+    if !json.is_object() {
+        bail!("MCP config `{label}` must be a JSON object (`mcpServers` or `tools/list` payload)");
+    }
 
     // Direct `tools/list` payload format (`{ "tools": [...] }` or `{ "result": { "tools": [...] } }`)
     if json.get("tools").is_some() || json.get("result").and_then(|r| r.get("tools")).is_some() {
-        let payload = json.get("result").unwrap_or(&json);
-        return McpSecurityAuditor::analyze_tools_list_payload(
-            &label,
-            payload,
-            pin_registry,
-            false,
-        )
-        .map_err(|e| anyhow!("tools/list audit failed: {e}"));
+        let payload = json.get("result").unwrap_or(json);
+        return McpSecurityAuditor::analyze_tools_list_payload(label, payload, pin_registry, false)
+            .map_err(|e| anyhow!("tools/list audit failed: {e}"));
     }
 
-    let mut report = McpSecurityAuditor::audit_mcp_config_json(&label, &json, pin_registry);
+    let mut report = McpSecurityAuditor::audit_mcp_config_json(label, json, pin_registry);
 
     if let Some(servers) = json
         .get("mcpServers")
@@ -311,7 +312,7 @@ fn render_report(report: &McpAuditReport, theme: Theme) {
             .as_deref()
             .map_or_else(String::new, |s| format!(" [{s}]"));
         let msg = format!(
-            "#{:<2} {:?}{} — {}",
+            "#{:<2} {:?}{} - {}",
             idx + 1,
             finding.kind,
             subj,
@@ -326,10 +327,10 @@ fn render_report(report: &McpAuditReport, theme: Theme) {
     }
 
     if report.passed {
-        theme.footer("MCP AUDIT PASSED — Zero HIGH/CRITICAL exposures detected");
+        theme.footer("MCP AUDIT PASSED - Zero HIGH/CRITICAL exposures detected");
     } else {
         theme.footer(&format!(
-            "MCP AUDIT COMPLETE — Risk {}/100 ({} findings). Wrap behind `caplock wrap --enforce` + BuildTrustBundle/v1 pinning.",
+            "MCP AUDIT COMPLETE - Risk {}/100 ({} findings). Wrap behind `caplock wrap --enforce` + BuildTrustBundle/v1 pinning.",
             report.risk_score,
             report.findings.len()
         ));

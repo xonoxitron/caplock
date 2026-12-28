@@ -4,7 +4,7 @@ This document is the authoritative wire-level reference for all cryptographic en
 
 ---
 
-## 1. `IntentSeal/v1` — Out-of-Band Hop-0 Human & FROST Quorum Envelope
+## 1. `IntentSeal/v1` - Out-of-Band Hop-0 Human & FROST Quorum Envelope
 
 Verified by **`intentseal-verify`** (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`).
 
@@ -121,7 +121,7 @@ All Tier-2/3 mutating, secret-touching, or external-egress tool invocations requ
 ```
 
 ### Verification Rules
-1. `call_digest` MUST equal `SHA-256(RFC8785_JCS({agent_checksum, canonical_args, exp, nonce, target_uri, tool_name}))` — any parameter substitution after permit minting triggers `EBDP_SUBSTITUTION` and fires `ContainmentTrigger/v1`.
+1. `call_digest` MUST equal `SHA-256(RFC8785_JCS({agent_checksum, canonical_args, exp, nonce, target_uri, tool_name}))` - any parameter substitution after permit minting triggers `EBDP_SUBSTITUTION` and fires `ContainmentTrigger/v1`.
 2. `permit_id` and `nonce` MUST be absent from the proxy's replay ring buffer and inserted atomically before forwarding.
 3. `now <= exp` and `epoch_watermark.tenant_epoch` MUST not be superseded by an active revocation covering `branch_prefix`.
 
@@ -136,11 +136,11 @@ Every data value, tool response, and agent context carries a deterministic label
 - **Confidentiality Mask (`taint_C: u32`):** 32 independent secret compartments (e.g., `PII`, `IAM`, `KMS`, `PROD_DB`, `SSH`, `FIN`, `SOURCE`, `LLM_KEY`).
   - Join operation: bitwise OR ($C_1 \sqcup C_2 = C_1 \mid C_2$).
 - **Integrity Level (`taint_I: u16`):** Monotonically degrading trust hierarchy:
-  - `0x0001` — `ROOT` (Hardware-signed `IntentSeal/v1` / verified system policy)
-  - `0x0002` — `SIGNED` (Cryptographically signed `BuildTrustBundle/v1` / internal signed artifact)
-  - `0x0004` — `INT_DB` (Authenticated internal database / structured internal service)
-  - `0x0008` — `UNTRUSTED` (External web, email, GitHub issues, third-party RAG, unpinned MCP)
-  - `0x8000` — `TAINT_VIOLATION` (Explicitly poisoned / quarantined flow)
+  - `0x0001` - `ROOT` (Hardware-signed `IntentSeal/v1` / verified system policy)
+  - `0x0002` - `SIGNED` (Cryptographically signed `BuildTrustBundle/v1` / internal signed artifact)
+  - `0x0004` - `INT_DB` (Authenticated internal database / structured internal service)
+  - `0x0008` - `UNTRUSTED` (External web, email, GitHub issues, third-party RAG, unpinned MCP)
+  - `0x8000` - `TAINT_VIOLATION` (Explicitly poisoned / quarantined flow)
   - Join operation: bitwise OR ($I_1 \sqcup I_2 = I_1 \mid I_2$), with effective integrity determined by the highest-degradation bit set (unknown high bits `0x0010..=0x4000` fail-closed as `UNTRUSTED`).
 
 ### 4.2 Hard Context Split Invariant (Anti-Confused-Deputy Law)

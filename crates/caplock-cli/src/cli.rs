@@ -5,16 +5,16 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-/// CAPLOCK — Cryptographic Agentic Authority & Information-Flow Control Mesh.
+/// CAPLOCK - Cryptographic Agentic Authority & Information-Flow Control Mesh.
 #[derive(Debug, Parser)]
 #[command(
     name = "caplock",
     version,
-    about = "CAPLOCK — Cross-OS Cryptographic Agentic Authority, FIDES Taint IFC & <50 ms Epoch Revocation Mesh",
+    about = "CAPLOCK - Cross-OS Cryptographic Agentic Authority, FIDES Taint IFC & <50 ms Epoch Revocation Mesh",
     long_about = "Zero kernel drivers · Zero runtime LLMs · Cross-OS pure Rust TCB.\n\
                   Enforces out-of-band FROST IntentSeal/v1 mandates, <0.05 ms Biscuit capability attenuation,\n\
-                  single-use EBDP/v1 call-hash permits, FIDES (C,I) dynamic taint IFC, keyless LLM spend caps,\n\
-                  and <50 ms recursive Epoch-Tree revocation with bidirectional BULKHEAD UDS bridging."
+                  single-use EBDP/v1 call-hash permits, FIDES (C,I) dynamic taint IFC, real wasmi C7 declassifiers,\n\
+                  DNS-rebinding SSRF defense, keyless LLM spend caps, and <50 ms recursive Epoch-Tree revocation."
 )]
 pub struct Cli {
     /// Emit structured machine-readable JSON output on stdout.
@@ -71,11 +71,20 @@ pub enum Command {
     #[command(name = "audit-mcp")]
     AuditMcp(AuditMcpArgs),
 
-    /// Run the self-contained live End-to-End 2027 Agentic Defense Demo (all 7 defenses live).
+    /// Run the self-contained live End-to-End 2027 Agentic Defense Demo (all 9 defenses live).
     Demo(DemoArgs),
 
     /// Run built-in micro-benchmarks and live loopback proxy latency benchmarks (`--json`).
     Bench(BenchArgs),
+
+    /// Generate battle-tested starter `caplock.toml` policies (`ai-agent`, `mcp-host`, `k8s-egress`, `zero-trust-dev`).
+    Init(InitArgs),
+
+    /// Run the native zero-dependency stdio JSON-RPC 2.0 MCP server for AI coding agents.
+    Mcp(McpArgs),
+
+    /// Generate a zero-JS Dark/Light HTML+SVG Policy, MCP Audit & Cryptographic Receipt Report.
+    Report(ReportArgs),
 
     /// Validate declarative `caplock.toml` Policy-as-Code files and `IntentSeal/v1` reload seals.
     Policy {
@@ -1010,6 +1019,95 @@ pub struct ReceiptVerifyArgs {
     pub allow_unchained: bool,
 
     /// Enable strict `in-toto` DSSE v1.0 envelope payload, `ocsf_sha256`, and DSSE signature verification.
+    #[arg(long)]
+    pub verify_dsse: bool,
+
+    /// Optional output path for writing a zero-JS Dark/Light HTML+SVG forensic audit ledger report.
+    #[arg(long)]
+    pub html_out: Option<PathBuf>,
+}
+
+/// Starter policy preset for `caplock init --preset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitPresetArg {
+    /// Strict autonomous coding/tool-using AI agent policy (`coding-agent`).
+    #[value(name = "ai-agent", alias = "coding-agent")]
+    AiAgent,
+    /// Hardened MCP server gateway policy (`strict-mcp`).
+    #[value(name = "mcp-host", alias = "strict-mcp")]
+    McpHost,
+    /// Kubernetes / cloud sidecar egress & IMDS defense policy (`enterprise-soc2`).
+    #[value(name = "k8s-egress", alias = "enterprise-soc2")]
+    K8sEgress,
+    /// Air-gapped local developer workstation policy (`airgapped-llm`).
+    #[value(name = "zero-trust-dev", alias = "airgapped-llm")]
+    ZeroTrustDev,
+}
+
+/// Arguments for `caplock init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Starter policy preset (`ai-agent`, `mcp-host`, `k8s-egress`, or `zero-trust-dev`).
+    #[arg(long, value_enum, default_value_t = InitPresetArg::AiAgent)]
+    pub preset: InitPresetArg,
+
+    /// Output path for the generated `caplock.toml` file (defaults to `./caplock.toml`).
+    #[arg(long, short = 'o')]
+    pub out: Option<PathBuf>,
+
+    /// Overwrite an existing output file if present.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print the generated `caplock.toml` to stdout without writing a file.
+    #[arg(long)]
+    pub stdout: bool,
+}
+
+/// Arguments for `caplock mcp`.
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Workspace root directory confining all file reads performed by MCP tools (defaults to cwd).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Arguments for `caplock report`.
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// Render a self-contained zero-JS Dark/Light HTML+SVG report.
+    #[arg(long)]
+    pub html: bool,
+
+    /// Optional declarative `caplock.toml` policy file to summarize in the report.
+    #[arg(long)]
+    pub policy: Option<PathBuf>,
+
+    /// Optional `ActionReceipt/v1` NDJSON audit log to visualize and verify.
+    #[arg(long)]
+    pub receipts: Option<PathBuf>,
+
+    /// 32-byte Ed25519 verifying key (64-hex or file path) authenticating `--receipts`.
+    #[arg(long)]
+    pub pubkey: Option<String>,
+
+    /// Optional local MCP config JSON file to audit and include in the report.
+    #[arg(long)]
+    pub mcp_config: Option<PathBuf>,
+
+    /// Output path for writing the generated HTML or JSON report (prints to stdout if omitted).
+    #[arg(long, short = 'o')]
+    pub out: Option<PathBuf>,
+
+    /// Optional custom report title.
+    #[arg(long)]
+    pub title: Option<String>,
+
+    /// Allow legacy v0.1/v0.2 unchained receipts when verifying `--receipts`.
+    #[arg(long)]
+    pub allow_unchained: bool,
+
+    /// Enable strict `in-toto` DSSE v1.0 verification when verifying `--receipts`.
     #[arg(long)]
     pub verify_dsse: bool,
 }

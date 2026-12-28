@@ -1,4 +1,4 @@
-//! `caplock policy validate` — Offline validation of declarative `caplock.toml` policies
+//! `caplock policy validate` - Offline validation of declarative `caplock.toml` policies
 //! and optional `IntentSeal/v1` (`CAPLOCK_POLICY_UPDATE`) signature verification.
 
 use std::path::Path;
@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _, Result};
 use caplock_proxy::{
-    parse_and_compile_policy_toml, verify_policy_intent_seal, DEFAULT_PROXY_SPIFFE_ID,
+    parse_and_compile_policy_toml_with_base_dir, verify_policy_intent_seal, DEFAULT_PROXY_SPIFFE_ID,
 };
 use intentseal_verify::IntentSealV1;
 use serde::Serialize;
@@ -92,7 +92,7 @@ fn cross_verify_bundle_pins(
 fn run_validate(args: &PolicyValidateArgs, theme: Theme) -> Result<()> {
     let raw_toml = read_regular_file_to_string(&args.policy, "policy file")?;
 
-    let compiled = parse_and_compile_policy_toml(&raw_toml)
+    let compiled = parse_and_compile_policy_toml_with_base_dir(&raw_toml, args.policy.parent())
         .map_err(|e| anyhow::anyhow!("policy validation failed: {e}"))?;
 
     let mut seal_verified = false;

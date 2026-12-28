@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="CAPLOCK — Cryptographic Agentic Authority and IFC Mesh">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="CAPLOCK - Cryptographic Agentic Authority and IFC Mesh">
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0B0F19"/>
@@ -152,7 +152,7 @@
     <text x="2" y="182"
           font-family="'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif"
           font-size="20.5" font-weight="500" letter-spacing="0.4" fill="#CBD5E1">
-      CAPLOCK — Cryptographic Agentic Authority &amp; IFC Mesh
+      CAPLOCK - Cryptographic Agentic Authority &amp; IFC Mesh
     </text>
 
     <!-- Spec Telemetry Pills -->

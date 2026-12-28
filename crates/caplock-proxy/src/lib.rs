@@ -25,11 +25,13 @@ pub mod metrics;
 pub mod policy;
 pub mod receipts;
 pub mod server;
+pub mod ssrf;
 pub mod state;
 pub mod stream;
 pub mod trace;
 pub mod uds;
 pub mod velocity;
+pub mod wasm_declassifier;
 
 pub use audit_mcp::{
     analyze_oauth_metadata, audit_mcp_endpoint, contains_unicode_tr39_trap,
@@ -56,18 +58,19 @@ pub use gossip_sync::{
 };
 pub use headers::{
     extract_single_baggage_lineage_member, merge_w3c_baggage, scrub_secret_bytes, scrub_secret_str,
-    validate_incoming_headers, H_DECLASSIFIER_DIGEST,
+    validate_incoming_headers, H_DECLASSIFIER_DIGEST, H_DECLASSIFIER_VERIFIED,
 };
 pub use metrics::{
     ProxyMetrics, SseStreamGuard, LATENCY_BUCKET_BOUNDS_US, PROMETHEUS_CONTENT_TYPE,
 };
 pub use policy::{
-    compute_policy_digest, parse_and_compile_policy_toml, verify_policy_intent_seal,
-    CompiledGossipPolicy, CompiledPolicy, CompiledPolicyCanary, PolicyCanary, PolicyCheatSection,
-    PolicyDeclassifier, PolicyDocument, PolicyGossipSection, PolicyLeaseSection,
-    PolicyProxySection, PolicyReloadRequest, PolicyReloadSummary, PolicySealReplayGuard,
-    PolicySpendSection, PolicyTaintRule, PolicyTaintSection, PolicyUpstreamsSection,
-    PolicyVelocitySection, MAX_POLICY_REPLAY_ENTRIES, POLICY_SCHEMA_V1,
+    compute_policy_digest, parse_and_compile_policy_toml,
+    parse_and_compile_policy_toml_with_base_dir, verify_policy_intent_seal, CompiledGossipPolicy,
+    CompiledPolicy, CompiledPolicyCanary, PolicyCanary, PolicyCheatSection, PolicyDeclassifier,
+    PolicyDocument, PolicyEgressSection, PolicyGossipSection, PolicyImdsBlockSpec,
+    PolicyLeaseSection, PolicyProxySection, PolicyReloadRequest, PolicyReloadSummary,
+    PolicySealReplayGuard, PolicySpendSection, PolicyTaintRule, PolicyTaintSection,
+    PolicyUpstreamsSection, PolicyVelocitySection, MAX_POLICY_REPLAY_ENTRIES, POLICY_SCHEMA_V1,
 };
 pub use receipts::{
     action_receipt_signing_jcs, compute_receipt_ref, compute_signed_receipt_digest,
@@ -82,10 +85,15 @@ pub use receipts::{
 pub use server::{
     build_router, resolve_mcp_tool_name, CaplockProxy, RunningProxy, HEADER_AGENT_CHECKSUM,
     HEADER_ARG_TAINT_I, HEADER_CAPTOKEN, HEADER_CONTEXT_CLASS, HEADER_DECLASSIFIER,
-    HEADER_DECLASSIFIER_DIGEST, HEADER_EBDP, HEADER_EPOCH_PREFIX, HEADER_ESTIMATED_COST_MICROUSD,
-    HEADER_MANIFEST_DIGEST, HEADER_MCP_SERVER, HEADER_MCP_SESSION_ID, HEADER_SPEND_MICROUSD,
-    HEADER_SPIFFE_ID, HEADER_TAINT_C, HEADER_TAINT_I, HEADER_TARGET_URI, HEADER_TOOL,
-    HEADER_TRACE_ID, HEADER_UPSTREAM, MAX_BODY_BYTES,
+    HEADER_DECLASSIFIER_DIGEST, HEADER_DECLASSIFIER_VERIFIED, HEADER_EBDP, HEADER_EPOCH_PREFIX,
+    HEADER_ESTIMATED_COST_MICROUSD, HEADER_MANIFEST_DIGEST, HEADER_MCP_SERVER,
+    HEADER_MCP_SESSION_ID, HEADER_SPEND_MICROUSD, HEADER_SPIFFE_ID, HEADER_TAINT_C, HEADER_TAINT_I,
+    HEADER_TARGET_URI, HEADER_TOOL, HEADER_TRACE_ID, HEADER_UPSTREAM, MAX_BODY_BYTES,
+};
+pub use ssrf::{
+    blocked_ssrf_ip_reason, extract_embedded_ipv4, is_cloud_imds_host, is_cloud_imds_ip,
+    strip_ipv6_brackets, DnsLookup, EgressMode, EgressPolicy, Ipv4Cidr, Ipv6Cidr,
+    PinnedOutboundTarget, SsrfGuard, SsrfReqwestResolver, SystemDnsLookup,
 };
 pub use state::{
     DashMapSessionCounters, KeylessVault, ProxyConfig, ProxyMode, ProxyState, ShadowFinding,
@@ -109,6 +117,12 @@ pub use uds::{
 pub use velocity::{
     VelocityCheckResult, VelocityLimitKind, VelocityLimiter, VelocityPolicy, VelocityScope,
     DEFAULT_MAX_VELOCITY_BUCKETS,
+};
+pub use wasm_declassifier::{
+    build_reference_c7_enum_declassifier_wasm, compute_wasm_blake3, verify_c7_wasm_bytecode,
+    C7TransduceOutcome, C7WasmGateReport, CompiledC7Declassifier, CAISSON_C7_ABI_VERSION_EXPORT,
+    CAISSON_C7_TRANSDUCE_EXPORT, CAISSON_MAX_DECLASSIFIER_MEMORY_PAGES,
+    CAISSON_MAX_DECLASSIFIER_WASM_BYTES,
 };
 
 /// Default local listen address for the CAPLOCK L7 MCP and Keyless LLM proxy.

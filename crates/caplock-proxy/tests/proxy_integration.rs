@@ -1853,7 +1853,7 @@ async fn scenario_12_cost_zero_header_bypass_ssrf_allowlist_and_malformed_ebdp_w
         &trigger_sock,
         ProxyMode::Enforce,
     )
-    // Tiny $0.001 cap (1,000 micro-USD) — default gpt-5 pricing for 256 output tokens is >= 3,840 micro-USD!
+    // Tiny $0.001 cap (1,000 micro-USD) - default gpt-5 pricing for 256 output tokens is >= 3,840 micro-USD!
     .with_default_spend_limit(SpendLimit::from_usd(0.001).expect("tiny limit"));
     let state = ProxyState::new(cfg).expect("state");
     state

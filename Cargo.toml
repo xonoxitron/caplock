@@ -10,9 +10,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.86"
 license = "Apache-2.0"
 authors = ["Matteo Pisani (@xonoxitron)"]
 repository = "https://github.com/xonoxitron/caplock"
@@ -22,11 +22,11 @@ categories = ["cryptography", "network-programming", "authentication"]
 
 [workspace.dependencies]
 # Internal workspace crates
-intentseal-verify = { path = "crates/intentseal-verify", version = "0.4.0" }
-caplock-token = { path = "crates/caplock-token", version = "0.4.0" }
-caplock-taint = { path = "crates/caplock-taint", version = "0.4.0" }
-caplock-epoch = { path = "crates/caplock-epoch", version = "0.4.0" }
-caplock-proxy = { path = "crates/caplock-proxy", version = "0.4.0" }
+intentseal-verify = { path = "crates/intentseal-verify", version = "0.5.0" }
+caplock-token = { path = "crates/caplock-token", version = "0.5.0" }
+caplock-taint = { path = "crates/caplock-taint", version = "0.5.0" }
+caplock-epoch = { path = "crates/caplock-epoch", version = "0.5.0" }
+caplock-proxy = { path = "crates/caplock-proxy", version = "0.5.0" }
 
 # Core serialization & RFC 8785 JCS
 serde = { version = "1.0", features = ["derive"] }
@@ -65,8 +65,11 @@ dashmap = "6"
 roaring = "0.12"
 regex = "1.12"
 
-# Async networking, HTTP/L7 proxy & testing
+# Async networking, HTTP/L7 proxy, pure-Rust Wasm C7 sandbox & testing
 tokio = { version = "1.48", features = ["full"] }
+wasmparser = { version = "0.228", default-features = false, features = ["std", "validate", "features"] }
+wasm-encoder = { version = "0.228", default-features = false, features = ["std"] }
+wasmi = { version = "2.0", default-features = false, features = ["stable", "std", "validate", "deterministic"] }
 axum = "0.8"
 hyper = { version = "1.6", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
@@ -100,6 +103,18 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.dev.package.wasmi_core]
+opt-level = 3
+
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+
+[profile.dev.package.wasmparser]
 opt-level = 3
 
 [profile.release]

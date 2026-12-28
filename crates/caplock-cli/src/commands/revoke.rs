@@ -1,4 +1,4 @@
-//! `caplock revoke` — Signed NDJSON `KillSignal/v1` transmission over live Unix socket (`<50 ms`).
+//! `caplock revoke` - Signed NDJSON `KillSignal/v1` transmission over live Unix socket (`<50 ms`).
 
 use std::time::{Duration, Instant};
 
