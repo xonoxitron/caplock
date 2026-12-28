@@ -9,7 +9,7 @@
 //! - Exposes 6 deterministic tools (`validate_policy`, `simulate_request`, `audit_mcp_config`,
 //!   `inspect_biscuit`, `verify_receipt_chain`, `init_policy`) and 6 `caplock://` resources.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,7 +68,7 @@ pub fn run(args: &McpArgs) -> Result<()> {
 
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     serve_mcp_stdio(&mut reader, &mut writer, &workspace_root)
 }

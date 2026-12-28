@@ -40,7 +40,6 @@ anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env"] }
 owo-colors = "4.4"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Pure-Rust cryptography & encoding (aligned on rand_core 0.6 / digest 0.10)
 blake3 = "1.8"

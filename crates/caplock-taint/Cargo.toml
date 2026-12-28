@@ -11,12 +11,12 @@ repository.workspace = true
 [dependencies]
 serde.workspace = true
 blake3.workspace = true
-siphasher.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+siphasher.workspace = true
 
 [lints]
 workspace = true
