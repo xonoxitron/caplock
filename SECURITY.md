@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-CAPLOCK is currently in pre-1.0 active development (`0.1.x`). Security fixes are backported to the active `main` branch and the latest tagged minor release.
+CAPLOCK is currently on active release `0.5.x` (`v0.5.0`). Security fixes are backported to the active `main` branch and the latest tagged minor release.
 
 | Version | Supported |
 | --- | :---: |
-| `main` (`0.1.x`) | Yes |
-| `< 0.1.0` | No |
+| `main` (`0.5.x`) | Yes |
+| `< 0.5.0` | No |
 
 ## Reporting a Vulnerability
 
